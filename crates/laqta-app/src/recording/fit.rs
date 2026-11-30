@@ -68,7 +68,7 @@ async fn encode_to_target(
         audio_kbps: if info.audio_codec.is_some() { ts.recording.encode.audio_kbps } else { 0 },
     };
     let plan = fit_plan(target, recorded).ok_or(notices::FIT_IMPOSSIBLE)?;
-    transcode(app, codec, recording, temp, plan).await?;
+    transcode(app, ts, codec, recording, temp, plan).await?;
     let first = size_of(app, temp).await?;
     if first <= target {
         return Ok(());
@@ -76,13 +76,18 @@ async fn encode_to_target(
     let scaled = (target as f64 * target as f64 / first as f64 * RETRY_MARGIN) as u64;
     let plan = fit_plan(scaled, recorded).ok_or(notices::FIT_STILL_OVER)?;
     let _ = files::remove(app.ports.spawner.as_ref(), temp.to_path_buf()).await;
-    transcode(app, codec, recording, temp, plan).await?;
+    transcode(app, ts, codec, recording, temp, plan).await?;
     if size_of(app, temp).await? <= target { Ok(()) } else { Err(notices::FIT_STILL_OVER) }
 }
 
 /// One software encode of `from` into `to` at `plan`. The output keeps the format of `codec`.
-async fn transcode(app: &App, codec: VideoCodec, from: &Path, to: &Path, plan: FitPlan) -> Result<(), &'static str> {
-    let spec = TranscodeSpec { codec: Some(codec.software()), fit: Some(plan), ..TranscodeSpec::default() };
+async fn transcode(app: &App, ts: &TaskSettings, codec: VideoCodec, from: &Path, to: &Path, plan: FitPlan) -> Result<(), &'static str> {
+    let spec = TranscodeSpec {
+        codec: Some(codec.software()),
+        fit: Some(plan),
+        audio_mono: ts.recording.encode.audio_mono,
+        ..TranscodeSpec::default()
+    };
     app.ports.media.transcode(from, to, spec).await.map_err(failed)
 }
 

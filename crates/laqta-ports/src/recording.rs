@@ -149,6 +149,8 @@ pub struct TranscodeSpec {
     /// Extract one frame (thumbnail) at `start_secs` instead of converting.
     pub single_frame: bool,
     pub extra_args: String,
+    /// Mix the sound down to one channel.
+    pub audio_mono: bool,
     /// Encode to this plan's bitrates and height instead of `quality` and `width`.
     pub fit: Option<FitPlan>,
 }

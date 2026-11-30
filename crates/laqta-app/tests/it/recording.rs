@@ -1311,7 +1311,8 @@ impl Media for FileMedia {
         Box::pin(async move { Ok(handle) })
     }
     fn transcode(&self, _input: &Path, output: &Path, spec: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
-        self.note(format!("transcode {:?} fit={}", spec.codec, spec.fit.is_some()));
+        let mono = if spec.audio_mono { " mono" } else { "" };
+        self.note(format!("transcode {:?} fit={}{mono}", spec.codec, spec.fit.is_some()));
         if self.transcode_fails {
             return Box::pin(async { Err(PortError::Failed("the encoder stopped".into())) });
         }
@@ -1581,6 +1582,25 @@ fn a_recording_over_the_target_is_fitted_in_place() {
             media.noted(),
             vec!["start X264 4x4".to_owned(), "stop".to_owned(), "probe".to_owned(), "transcode Some(X264) fit=true".to_owned()]
         );
+    });
+}
+
+#[test]
+fn a_mono_recording_is_fitted_in_mono() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let media = FileMedia::of(3_000_000);
+        let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+        let with_target = |s: &mut Settings| {
+            custom_region(s);
+            s.defaults.recording.encode.target_size_mb = 1;
+            s.defaults.recording.encode.audio_mono = true;
+        };
+        let mut h = harness_with(tmp.path(), with_target, swap);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        h.app.recording_stop();
+        settle(&mut h);
+        assert!(media.noted().contains(&"transcode Some(X264) fit=true mono".to_owned()), "{:?}", media.noted());
     });
 }
 

@@ -252,7 +252,7 @@ fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option
             a.flag(&["-an"]);
         } else {
             let audio_kbps = spec.fit.as_ref().map_or(EncodeOptions::default().audio_kbps, |fit| fit.audio_kbps);
-            audio_encoder(&mut a, codec, audio_kbps, false);
+            audio_encoder(&mut a, codec, audio_kbps, spec.audio_mono);
         }
         if let Some(fps) = spec.fps {
             a.opt("-r", fps);
@@ -2065,6 +2065,7 @@ mod tests {
             width: Some(640),
             single_frame: false,
             extra_args: String::new(),
+            audio_mono: false,
             fit: None,
         };
         let args = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mp4"));
@@ -2161,11 +2162,11 @@ mod tests {
     }
 
     #[test]
-    fn opus_stays_within_one_channels_limit_in_stereo_too() {
-        let mut s = spec(VideoCodec::Vp9, Quality::Default);
-        s.encode.audio_kbps = 320;
-        let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
-        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "320k", "-ac", "2"]), "{args:?}");
+    fn a_fit_keeps_the_mono_choice_at_any_rate() {
+        let fit = laqta_domain::record::FitPlan { video_kbps: 900, audio_kbps: 320, height: None };
+        let spec = TranscodeSpec { codec: Some(VideoCodec::Vp9), audio_mono: true, fit: Some(fit), ..TranscodeSpec::default() };
+        let args = transcode_args(&spec, Path::new("/a.webm"), Path::new("/b.webm"));
+        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "256k", "-ac", "1"]), "{args:?}");
     }
 
     #[test]
