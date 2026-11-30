@@ -56,6 +56,40 @@ pub(crate) fn manifest_files(home: &Path, nmh: &Path, exists: impl Fn(&Path) -> 
     files
 }
 
+/// Whether macOS runs the app from a read-only copy at a random path, as it does with one opened
+/// straight from a download. The path is gone once the app quits.
+pub(crate) fn is_translocated(program: &Path) -> bool {
+    program.components().any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+/// The host program a manifest names.
+fn manifest_program(manifest: &str) -> Option<PathBuf> {
+    let text = manifest.lines().find_map(|line| line.trim_start().strip_prefix("\"path\": \""))?;
+    let mut program = String::new();
+    let mut chars = text.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(PathBuf::from(program)),
+            '\\' => program.push(chars.next()?),
+            other => program.push(other),
+        }
+    }
+}
+
+/// The manifests already there whose host is gone, as (path, contents) that name `nmh` instead.
+/// `read` gives a file's text and `gone` says whether a program was moved or removed.
+pub(crate) fn stale_manifests(
+    home: &Path,
+    nmh: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+    gone: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, String)> {
+    // Every folder counts as used here: only manifests that are there are looked at.
+    let files = manifest_files(home, nmh, |_| true).into_iter();
+    let stale = |program: PathBuf| is_translocated(&program) || gone(&program);
+    files.filter(|(path, _)| read(path).as_deref().and_then(manifest_program).is_some_and(stale)).collect()
+}
+
 /// The manifest Chromium-based browsers read: callers are named by extension origin.
 pub(crate) fn chromium_manifest(nmh: &Path) -> String {
     manifest(nmh, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
@@ -95,7 +129,7 @@ mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use super::{browser_dirs, chromium_manifest, firefox_manifest, json_string, manifest_files};
+    use super::{browser_dirs, chromium_manifest, firefox_manifest, is_translocated, json_string, manifest_files, stale_manifests};
 
     const HOME: &str = "/Users/ana";
     const SUPPORT: &str = "/Users/ana/Library/Application Support";
@@ -163,6 +197,28 @@ mod tests {
         );
         assert_eq!(files[0].1, chromium_manifest(Path::new("/opt/nmh")));
         assert_eq!(files[2].1, firefox_manifest(Path::new("/opt/nmh")));
+    }
+
+    #[test]
+    fn only_manifests_whose_host_is_gone_are_rewritten() {
+        let nmh = Path::new("/Applications/Laqta.app/Contents/MacOS/laqta-nmh");
+        let moved = Path::new("/private/var/folders/x/T/AppTranslocation/1B2/d/Laqta.app/Contents/MacOS/laqta-nmh");
+        assert!(is_translocated(moved) && !is_translocated(nmh));
+        let chrome = PathBuf::from(format!("{SUPPORT}/Google/Chrome/NativeMessagingHosts/com.laqta.nmh.json"));
+        let vivaldi = PathBuf::from(format!("{SUPPORT}/Vivaldi/NativeMessagingHosts/com.laqta.nmh.json"));
+        let firefox = PathBuf::from(format!("{SUPPORT}/Mozilla/NativeMessagingHosts/com.laqta.nmh.json"));
+        let read = |path: &Path| match path {
+            // Still mounted, but gone once the app quits.
+            p if p == chrome => Some(chromium_manifest(moved)),
+            p if p == vivaldi => Some(chromium_manifest(Path::new("/opt/works \"here\"/nmh"))),
+            p if p == firefox => Some(firefox_manifest(Path::new("/Users/ana/Old/Laqta.app/nmh"))),
+            _ => None,
+        };
+        let gone = |program: &Path| program == Path::new("/Users/ana/Old/Laqta.app/nmh");
+        assert_eq!(
+            stale_manifests(Path::new(HOME), nmh, read, gone),
+            [(chrome.clone(), chromium_manifest(nmh)), (firefox.clone(), firefox_manifest(nmh))]
+        );
     }
 
     #[test]

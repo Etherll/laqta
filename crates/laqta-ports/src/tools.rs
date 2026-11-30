@@ -161,4 +161,9 @@ pub trait ShellIntegration: Send + Sync {
     fn uninstall(&self) -> Result<(), PortError>;
     /// Registers the browser native-messaging host manifest (Chrome and Firefox) for `nmh`.
     fn install_native_messaging(&self, nmh: &std::path::Path) -> Result<(), PortError>;
+    /// Points installed entries whose program is gone at `executable`; adds nothing that is not
+    /// installed. Runs at each start of an installed copy.
+    fn repair(&self, _executable: &std::path::Path) -> Result<(), PortError> {
+        Ok(())
+    }
 }

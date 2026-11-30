@@ -17,7 +17,7 @@ use std::path::Path;
 use laqta_ports::{Autostart, PortError};
 
 #[cfg(windows)]
-use crate::integration::OpenKey;
+use crate::integration::{OpenKey, is_gone, quoted_program};
 
 #[cfg(windows)]
 const VALUE_NAME: &str = "Laqta";
@@ -339,6 +339,12 @@ impl WindowsAutostart {
         }
     }
 
+    /// Whether there is a Run value whose program is gone.
+    fn run_value_stale(&self) -> Result<bool, PortError> {
+        let Some(key) = OpenKey::open(&self.run_key)? else { return Ok(false) };
+        Ok(key.get_string(Some(VALUE_NAME))?.as_deref().and_then(quoted_program).is_some_and(|program| is_gone(&program)))
+    }
+
     fn write_run_value(&self, executable: &Path) -> Result<(), PortError> {
         OpenKey::create(&self.run_key)?.set_string(Some(VALUE_NAME), &run_command(executable))
     }
@@ -421,6 +427,13 @@ impl Autostart for WindowsAutostart {
     fn set_enabled_elevated(&self, enabled: bool, elevated: bool, executable: &Path) -> Result<(), PortError> {
         self.set(enabled, elevated, executable)
     }
+
+    /// Points a Run value whose program is gone (Laqta was moved) at this copy: Windows skips it at
+    /// sign-in, while Settings would still show it as on. A logon task that starts Laqta is left as
+    /// the only entry; one that is out of date is written again by an elevated start.
+    fn migrate(&self, executable: &Path) -> Result<(), PortError> {
+        if self.run_value_stale()? && !task_exists() { self.write_run_value(executable) } else { Ok(()) }
+    }
 }
 
 #[cfg(test)]
@@ -431,6 +444,38 @@ mod tests {
         Entry, choose_entry, create_task_args, decode_output, delete_task_args, in_protected_folder, query_task_args, run_command,
         task_file_bytes, task_starts, task_user, task_xml, xml_escape,
     };
+
+    /// Laqta was moved: its Run value is out of date. One that works, or is off, is not.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_value_whose_program_is_gone_is_stale() {
+        use laqta_ports::Autostart;
+
+        use super::{OpenKey, VALUE_NAME, WindowsAutostart, task_exists};
+
+        let dir = std::env::temp_dir().join(format!("laqta-{}-run-value", std::process::id()));
+        std::fs::create_dir_all(dir.join("old")).expect("dir");
+        let autostart = WindowsAutostart { run_key: format!(r"Software\LaqtaTestRun-{}", std::process::id()) };
+        let (exe, gone) = (dir.join("laqta.exe"), dir.join("old").join("laqta.exe"));
+        std::fs::write(&exe, "").expect("exe");
+        // A failed run of a process with the same id may have left one.
+        OpenKey::delete_tree(&autostart.run_key).expect("clean start");
+        assert!(!autostart.run_value_stale().expect("off"));
+        autostart.migrate(&exe).expect("off");
+        assert!(OpenKey::open(&autostart.run_key).expect("open").is_none(), "off stays off");
+        autostart.write_run_value(&exe).expect("write");
+        assert!(!autostart.run_value_stale().expect("works"));
+        autostart.write_run_value(&gone).expect("write");
+        assert!(autostart.run_value_stale().expect("gone"));
+
+        // A logon task on this machine starts Laqta instead, and the value is left as it is.
+        let expected = if task_exists() { run_command(&gone) } else { run_command(&exe) };
+        autostart.migrate(&exe).expect("migrate");
+        let value = OpenKey::open(&autostart.run_key).expect("open").expect("key").get_string(Some(VALUE_NAME)).expect("read");
+        assert_eq!(value, Some(expected));
+        OpenKey::delete_tree(&autostart.run_key).expect("clean up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn schtasks_output_reads_in_utf16_or_8_bit() {

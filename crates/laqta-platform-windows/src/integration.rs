@@ -16,8 +16,8 @@ use laqta_ports::ShellIntegration;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -101,6 +101,62 @@ fn remove_send_to(dir: &Path) -> Result<(), PortError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(&path, e)),
     }
+}
+
+/// The program a command line starts, when it is quoted as Laqta writes it: `"C:\Laqta\laqta.exe" "%1"`.
+pub(crate) fn quoted_program(command: &str) -> Option<PathBuf> {
+    let (program, _) = command.strip_prefix('"')?.split_once('"')?;
+    (!program.is_empty()).then(|| PathBuf::from(program))
+}
+
+/// The program `send_to_script` wrote into a script.
+fn send_to_program(script: &str) -> Option<PathBuf> {
+    let program = quoted_program(script.strip_prefix("@start \"\" ")?)?;
+    Some(PathBuf::from(program.to_string_lossy().replace("%%", "%")))
+}
+
+/// The host program a manifest names.
+fn manifest_program(manifest: &str) -> Option<PathBuf> {
+    let text = manifest.lines().find_map(|line| line.trim_start().strip_prefix("\"path\": \""))?;
+    let mut program = String::new();
+    let mut chars = text.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(PathBuf::from(program)),
+            '\\' => program.push(chars.next()?),
+            other => program.push(other),
+        }
+    }
+}
+
+/// Whether `program` is a full path with no file behind it, in a folder that is there: the copy of
+/// Laqta an entry was made by has been moved or removed. Without the folder it may be on a drive that
+/// is not connected now.
+pub(crate) fn is_gone(program: &Path) -> bool {
+    program.is_absolute()
+        && fs::metadata(program).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && program.parent().is_some_and(Path::is_dir)
+}
+
+/// Rewrites the file at `path` when the program it names is gone. A missing file stays missing.
+fn repair_text(path: &Path, program: impl Fn(&str) -> Option<PathBuf>, contents: impl Fn() -> String) -> Result<(), PortError> {
+    match fs::read_to_string(path) {
+        Ok(text) if program(&text).is_some_and(|program| is_gone(&program)) => write_text(path, &contents()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+/// Points the Send To script in `dir` at `executable` when the program it starts is gone.
+fn repair_send_to(dir: &Path, executable: &Path) -> Result<(), PortError> {
+    repair_text(&dir.join(SEND_TO_FILE), send_to_program, || send_to_script(executable))
+}
+
+/// Points the host manifests in `dir` at `nmh` when the host they name is gone.
+fn repair_host_manifests(dir: &Path, nmh: &Path) -> Result<(), PortError> {
+    let chrome = repair_text(&dir.join(CHROME_MANIFEST), manifest_program, || chrome_manifest(nmh));
+    chrome.and(repair_text(&dir.join(FIREFOX_MANIFEST), manifest_program, || firefox_manifest(nmh)))
 }
 
 /// Writes the Chrome and Firefox manifests into `dir`, returning their paths.
@@ -230,6 +286,31 @@ impl OpenKey {
         Ok(true)
     }
 
+    /// The REG_SZ value `name`, or the default value for `None`. Nothing when it is missing or of
+    /// another type.
+    pub(crate) fn get_string(&self, name: Option<&str>) -> Result<Option<String>, PortError> {
+        let name = name.map(wide);
+        let name_ptr = name.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
+        let (mut kind, mut size) = (REG_VALUE_TYPE::default(), 0u32);
+        // SAFETY: `name_ptr` is null or points into `name`, which lives for the call. With no data
+        // pointer the call only reports the type and the size in bytes.
+        let status = unsafe { RegQueryValueExW(self.0, name_ptr, None, Some(&mut kind), None, Some(&mut size)) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        status.ok().map_err(|e| registry("query", e))?;
+        if kind != REG_SZ {
+            return Ok(None);
+        }
+        let mut bytes = vec![0u8; size as usize];
+        // SAFETY: as above; `bytes` holds `size` bytes, the most the call writes.
+        let status = unsafe { RegQueryValueExW(self.0, name_ptr, None, None, Some(bytes.as_mut_ptr()), Some(&mut size)) };
+        status.ok().map_err(|e| registry("query", e))?;
+        bytes.truncate(size as usize);
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+        Ok(Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_owned()))
+    }
+
     /// Sets the REG_SZ value `name`, or the default value for `None`.
     pub(crate) fn set_string(&self, name: Option<&str>, data: &str) -> Result<(), PortError> {
         let name = name.map(wide);
@@ -339,6 +420,46 @@ impl ShellIntegration for WindowsShellIntegration {
         register_host(&host_key(&self.software, r"Google\Chrome"), &chrome)?;
         register_host(&host_key(&self.software, "Mozilla"), &firefox)
     }
+
+    /// Run every step even when one fails, then report the first failure. An extension that another
+    /// program has taken over stays with it: only Laqta's own keys are looked at.
+    fn repair(&self, executable: &Path) -> Result<(), PortError> {
+        let mut steps = Vec::new();
+        for target in ["*", "Directory"] {
+            let key = verb_key(&self.software, target);
+            steps.push(repair_command(&key, "command", executable, |exe| (key.clone(), Some("Icon"), exe.display().to_string())));
+        }
+        for (_, prog_id, _) in FILE_TYPES {
+            let key = class_key(&self.software, prog_id);
+            steps.push(repair_command(&key, r"shell\open\command", executable, |exe| {
+                (format!(r"{key}\DefaultIcon"), None, format!("\"{}\",0", exe.display()))
+            }));
+        }
+        steps.push(self.send_to_dir.clone().and_then(|dir| repair_send_to(&dir, executable)));
+        let nmh = executable.with_file_name("laqta-nmh.exe");
+        if nmh.is_file() {
+            steps.push(self.nmh_dir.clone().and_then(|dir| repair_host_manifests(&dir, &nmh)));
+        }
+        steps.into_iter().collect()
+    }
+}
+
+/// Points the command below `key` at `executable` when the program it starts is gone, and with it the
+/// icon `icon` names as (key, value, data). A command that is not there stays away.
+#[cfg(windows)]
+fn repair_command(
+    key: &str,
+    command: &str,
+    executable: &Path,
+    icon: impl Fn(&Path) -> (String, Option<&'static str>, String),
+) -> Result<(), PortError> {
+    let Some(command) = OpenKey::open(&format!(r"{key}\{command}"))? else { return Ok(()) };
+    if !command.get_string(None)?.as_deref().and_then(quoted_program).is_some_and(|program| is_gone(&program)) {
+        return Ok(());
+    }
+    command.set_string(None, &format!("\"{}\" \"%1\"", executable.display()))?;
+    let (key, value, data) = icon(executable);
+    OpenKey::create(&key)?.set_string(value, &data)
 }
 
 #[cfg(windows)]
@@ -372,8 +493,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        FILE_TYPES, chrome_manifest, class_key, firefox_manifest, host_key, json_string, remove_send_to, send_to_script, verb_key,
-        write_host_manifests, write_send_to,
+        FILE_TYPES, chrome_manifest, class_key, firefox_manifest, host_key, json_string, manifest_program, quoted_program, remove_send_to,
+        repair_host_manifests, repair_send_to, send_to_program, send_to_script, verb_key, write_host_manifests, write_send_to,
     };
 
     fn scratch(name: &str) -> PathBuf {
@@ -421,6 +542,94 @@ mod tests {
     #[test]
     fn send_to_script_doubles_percent_signs_in_the_path() {
         assert_eq!(send_to_script(Path::new(r"C:\50%off\laqta.exe")), "@start \"\" \"C:\\50%%off\\laqta.exe\" %*\r\n");
+    }
+
+    #[test]
+    fn the_program_is_read_back_from_what_laqta_writes() {
+        let exe = Path::new(r"C:\50%off\Laqta Apps\laqta.exe");
+        assert_eq!(quoted_program(&format!("\"{}\" \"%1\"", exe.display())).as_deref(), Some(exe));
+        assert_eq!(quoted_program(r"C:\Laqta\laqta.exe -silent"), None);
+        assert_eq!(send_to_program(&send_to_script(exe)).as_deref(), Some(exe));
+        assert_eq!(manifest_program(&chrome_manifest(exe)).as_deref(), Some(exe));
+        assert_eq!(manifest_program(&firefox_manifest(exe)).as_deref(), Some(exe));
+        assert_eq!(manifest_program("{}"), None);
+    }
+
+    /// Laqta was moved: the script and the manifests follow it, and only the ones that are there.
+    #[test]
+    fn files_whose_program_is_gone_are_repaired_and_others_are_kept() {
+        let dir = scratch("integration-repair");
+        fs::create_dir_all(&dir).expect("dir");
+        let (exe, other) = (dir.join("laqta.exe"), dir.join("other.exe"));
+        fs::write(&exe, "").expect("exe");
+        fs::write(&other, "").expect("other");
+        repair_send_to(&dir, &exe).expect("nothing there");
+        repair_host_manifests(&dir, &exe).expect("nothing there");
+        // Without its folder it may be on a drive that is not connected, so the script waits for it.
+        let away = dir.join("drive").join("laqta.exe");
+        write_send_to(&dir, &away).expect("send to");
+        repair_send_to(&dir, &exe).expect("keep");
+        assert_eq!(fs::read_to_string(dir.join("Laqta.cmd")).expect("script"), send_to_script(&away));
+        remove_send_to(&dir).expect("remove");
+        fs::create_dir_all(dir.join("old")).expect("old folder");
+        assert!(!dir.join("Laqta.cmd").exists() && !dir.join("com.laqta.nmh.json").exists());
+
+        write_send_to(&dir, &dir.join("old").join("laqta.exe")).expect("send to");
+        let (chrome, firefox) = write_host_manifests(&dir, &dir.join("old").join("nmh.exe")).expect("manifests");
+        for program in [&exe, &other] {
+            repair_send_to(&dir, program).expect("send to");
+            repair_host_manifests(&dir, program).expect("manifests");
+            assert_eq!(fs::read_to_string(dir.join("Laqta.cmd")).expect("script"), send_to_script(&exe));
+            assert_eq!(fs::read_to_string(&chrome).expect("chrome"), chrome_manifest(&exe));
+            assert_eq!(fs::read_to_string(&firefox).expect("firefox"), firefox_manifest(&exe));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same in the registry, below a key of the test's own.
+    #[cfg(windows)]
+    #[test]
+    fn registry_entries_whose_program_is_gone_are_repaired_and_others_are_kept() {
+        use laqta_ports::ShellIntegration;
+
+        use super::{OpenKey, WindowsShellIntegration};
+
+        let dir = scratch("integration-registry");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::create_dir_all(dir.join("old")).expect("old folder");
+        let root = format!(r"Software\LaqtaTest-{}", std::process::id());
+        let integration =
+            WindowsShellIntegration { software: root.clone(), send_to_dir: Ok(dir.join("sendto")), nmh_dir: Ok(dir.join("nmh")) };
+        let (exe, other) = (dir.join("laqta.exe"), dir.join("other.exe"));
+        fs::write(&exe, "").expect("exe");
+        fs::write(&other, "").expect("other");
+        let read = |key: &str, name: Option<&str>| {
+            OpenKey::open(&format!(r"{root}\Classes\{key}")).expect("open").and_then(|key| key.get_string(name).expect("read"))
+        };
+        // A failed run of a process with the same id may have left one.
+        OpenKey::delete_tree(&root).expect("clean start");
+        integration.repair(&exe).expect("nothing installed");
+        assert!(OpenKey::open(&format!(r"{root}\Classes")).expect("open").is_none(), "repair installs nothing");
+
+        integration.install(&dir.join("old").join("laqta.exe")).expect("install");
+        // Another program took this extension over.
+        OpenKey::create(&format!(r"{root}\Classes\.sxcu")).expect("ext").set_string(None, "Other.sxcu").expect("ext");
+        for program in [&exe, &other] {
+            integration.repair(program).expect("repair");
+            let command = Some(format!("\"{}\" \"%1\"", exe.display()));
+            for target in ["*", "Directory"] {
+                assert_eq!(read(&format!(r"{target}\shell\Laqta\command"), None), command);
+                assert_eq!(read(&format!(r"{target}\shell\Laqta"), Some("Icon")), Some(exe.display().to_string()));
+            }
+            for (_, prog_id, _) in FILE_TYPES {
+                assert_eq!(read(&format!(r"{prog_id}\shell\open\command"), None), command);
+                assert_eq!(read(&format!(r"{prog_id}\DefaultIcon"), None), Some(format!("\"{}\",0", exe.display())));
+            }
+            assert_eq!(read(".sxcu", None), Some("Other.sxcu".to_owned()));
+            assert_eq!(fs::read_to_string(dir.join("sendto").join("Laqta.cmd")).expect("script"), send_to_script(&exe));
+        }
+        OpenKey::delete_tree(&root).expect("clean up");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

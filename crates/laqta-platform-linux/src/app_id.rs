@@ -6,11 +6,12 @@
 //! windows (their Wayland app id) and the tray all name.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use futures_lite::future;
+use futures_lite::{StreamExt, future};
 
-use crate::autostart::{exec_value, launcher, write_file, xdg_dir};
+use crate::autostart::{cannot_start, exec_value, launcher, remove_if_exists, with_program, write_file, xdg_dir};
 
 /// The reverse-DNS id: the desktop entry's file name and the id the portals key permissions on.
 pub const APP_ID: &str = "io.github.etherll.Laqta";
@@ -73,7 +74,7 @@ fn with_icon(entry: &str) -> Option<String> {
 }
 
 /// How long registration may take before startup carries on without it.
-const BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const BUDGET: Duration = Duration::from_secs(2);
 
 /// The desktop entry for `APP_ID`. Hidden from menus: it only names the app for the portals.
 /// The shell integration writes a full, visible entry to the same file when the user turns it on.
@@ -81,30 +82,58 @@ pub(crate) fn desktop_file_path(data_home: &Path) -> PathBuf {
     data_home.join("applications").join(format!("{APP_ID}.desktop"))
 }
 
+const MINIMAL_COMMENT: &str = "Comment=Screen capture, recording and upload";
+
 fn minimal_entry(executable: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Laqta\nComment=Screen capture, recording and upload\nExec={}\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\nCategories=Graphics;Utility;\n",
+        "[Desktop Entry]\nType=Application\nName=Laqta\n{MINIMAL_COMMENT}\nExec={}\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\nCategories=Graphics;Utility;\n",
         exec_value(executable, "")
     )
 }
 
 /// Whether a package installed an entry for the id in one of `data_dirs` (`XDG_DATA_DIRS`, colon
-/// separated). The user's hidden entry would shadow it, so none is written then.
-fn system_entry(data_dirs: &str) -> bool {
-    data_dirs.split(':').filter(|d| d.starts_with('/')).any(|d| desktop_file_path(Path::new(d)).is_file())
+/// separated). The user's hidden entry would shadow it, so none is written then. Some setups list
+/// `data_home` there too; the entry in it is the user's, not a package's.
+fn system_entry(data_home: &Path, data_dirs: &str) -> bool {
+    let own = std::fs::canonicalize(desktop_file_path(data_home)).ok();
+    data_dirs
+        .split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| desktop_file_path(Path::new(d)))
+        .any(|entry| entry.is_file() && (own.is_none() || std::fs::canonicalize(&entry).ok() != own))
+}
+
+/// Whether `entry` is the hidden one `minimal_entry` makes, whichever program it starts.
+fn is_minimal(entry: &str) -> bool {
+    let has = |line: &str| entry.lines().any(|l| l == line);
+    has("NoDisplay=true") && has(MINIMAL_COMMENT) && !entry.contains("[Desktop Action ")
 }
 
 /// Writes the minimal entry unless an entry for the id is already there, in which case it only
-/// makes sure the entry names the app icon. Returns whether it wrote anything (the desktop's
-/// application cache then needs a refresh).
-fn ensure_entry(data_home: &Path, executable: &Path, data_dirs: &str) -> bool {
+/// makes sure the entry names the app icon and a program that exists. Returns whether it wrote
+/// anything (the desktop's application cache then needs a refresh). Only an `installed` copy takes
+/// over the entry the shell integration made, as that one also opens the user's files.
+fn ensure_entry(data_home: &Path, executable: &Path, data_dirs: &str, installed: bool) -> bool {
     let path = desktop_file_path(data_home);
-    if !path.is_file() && system_entry(data_dirs) {
+    if !path.is_file() && system_entry(data_home, data_dirs) {
         return false;
     }
     if let Ok(old) = std::fs::read_to_string(&path) {
-        let Some(new) = with_icon(&old) else { return false };
-        return write_file(&path, &new, 0o644).is_ok();
+        // Written before the package was installed: it would keep hiding the package's entry.
+        if is_minimal(&old) && system_entry(data_home, data_dirs) {
+            return remove_if_exists(&path).is_ok();
+        }
+        let iconed = with_icon(&old);
+        let takes_over = installed || is_minimal(&old);
+        let repaired = takes_over.then(|| with_program(iconed.as_deref().unwrap_or(&old), executable, cannot_start)).flatten();
+        let Some(new) = repaired.or(iconed) else { return false };
+        return match write_file(&path, &new, 0o644) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("desktop entry {} not updated: {e}", path.display());
+                false
+            }
+        };
     }
     match write_file(&path, &minimal_entry(executable), 0o644) {
         Ok(()) => true,
@@ -115,13 +144,20 @@ fn ensure_entry(data_home: &Path, executable: &Path, data_dirs: &str) -> bool {
     }
 }
 
-/// Makes sure the desktop entry exists and registers `APP_ID` with the portals. Best effort and
-/// bounded: on failure the portals behave as before and the reason is logged.
-pub fn register(executable: &Path) {
+/// Whether this copy is an installed release build, which owns the visible entry.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Says whether this copy is an installed release build. Call before `register`.
+pub fn set_installed(installed: bool) {
+    INSTALLED.store(installed, Ordering::SeqCst);
+}
+
+/// Makes sure the desktop entry and the icons exist. Best effort.
+pub(crate) fn ensure_installed(executable: &Path) {
     let data_home = xdg_dir("XDG_DATA_HOME", ".local/share");
     let icons = install_icons(&data_home);
     let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
-    if ensure_entry(&data_home, &launcher(executable), &data_dirs) | icons {
+    if ensure_entry(&data_home, &launcher(executable), &data_dirs, INSTALLED.load(Ordering::SeqCst)) | icons {
         // KDE looks entries up in its service cache; refresh it so the new one is found now.
         for tool in ["kbuildsycoca6", "kbuildsycoca5"] {
             if std::process::Command::new(tool).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok() {
@@ -129,15 +165,98 @@ pub fn register(executable: &Path) {
             }
         }
     }
+}
+
+/// Makes sure the desktop entry exists and registers `APP_ID` with the portals. Best effort and
+/// bounded: on failure the portals behave as before and the reason is logged.
+pub fn register(executable: &Path) {
+    ensure_installed(executable);
     let Ok(id) = ashpd::AppID::try_from(APP_ID) else {
         tracing::warn!("{APP_ID} is not a valid app id");
         return;
     };
-    let registered = future::block_on(future::or(async { Some(ashpd::register_host_app(id).await) }, async {
+    future::block_on(registered(ashpd::register_host_app(id.clone())));
+    // A portal that restarts has forgotten the id, and would treat screenshots as another app's.
+    let spawned = std::thread::Builder::new().name("laqta-portal-id".into()).spawn(move || {
+        let watch = async {
+            let connection = ashpd::zbus::Connection::session().await?;
+            keep_registered(&connection, COMES_BACK_WITHIN, async || registered(ashpd::register_host_app(id.clone())).await).await
+        };
+        if let Err(e) = async_io::block_on(watch) {
+            tracing::warn!("a portal restart will not be noticed: {e}");
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("a portal restart will not be noticed: {e}");
+    }
+}
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
+/// How long a portal that went away gets to come back by itself. After that it is started by
+/// registering, so that the first call it sees carries the id.
+const COMES_BACK_WITHIN: Duration = Duration::from_millis(500);
+
+/// A portal that lasted this long is not one that registering crashes.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How often in a row a portal that does not last is registered with, before it is left alone.
+const QUICK_RESTARTS: u32 = 5;
+
+/// Runs `register` each time another process takes over the portal, until the bus goes away or the
+/// portal keeps going down. `connection` is only watched through, never used to call the portal.
+/// `pause` is how long a portal gets to come back, doubled each time it does not last.
+pub(crate) async fn keep_registered(
+    connection: &ashpd::zbus::Connection,
+    pause: Duration,
+    register: impl AsyncFn(),
+) -> ashpd::zbus::Result<()> {
+    let bus = ashpd::zbus::fdo::DBusProxy::new(connection).await?;
+    let mut changes = bus.receive_name_owner_changed_with_args(&[(0, PORTAL)]).await?;
+    let name = ashpd::zbus::names::BusName::try_from(PORTAL)?;
+    let owner = async || bus.get_name_owner(name.clone()).await.ok();
+    let mut known = owner().await;
+    let mut quick = 0;
+    let mut last: Option<Instant> = None;
+    while changes.next().await.is_some() {
+        if owner().await.is_none() {
+            async_io::Timer::after(pause).await;
+        }
+        // The change that starting it here brings about is not another restart.
+        let now = owner().await;
+        if now.is_none() || now != known {
+            quick = if last.is_some_and(|last| last.elapsed() < STABLE_AFTER) { quick + 1 } else { 0 };
+            if quick > QUICK_RESTARTS {
+                tracing::warn!("the desktop portal keeps going down; the app id is not registered again");
+                return Ok(());
+            }
+            if quick > 0 {
+                async_io::Timer::after(pause * (1 << quick)).await;
+            }
+            register().await;
+            last = Some(Instant::now());
+            known = owner().await;
+        }
+    }
+    Ok(())
+}
+
+/// Registers `APP_ID` for `connection`, which must not have called a portal yet: the portal settles
+/// a connection's id on its first call and keeps it.
+pub(crate) async fn register_on(connection: ashpd::zbus::Connection) {
+    if let Ok(id) = ashpd::AppID::try_from(APP_ID) {
+        registered(ashpd::register_host_app_with_connection(connection, id)).await;
+    }
+}
+
+/// Runs a registration within `BUDGET` and logs how it went.
+async fn registered(registration: impl Future<Output = ashpd::Result<()>>) {
+    let result = future::or(async { Some(registration.await) }, async {
         async_io::Timer::after(BUDGET).await;
         None
-    }));
-    match registered {
+    })
+    .await;
+    match result {
         Some(Ok(())) => tracing::info!("registered with the portals as {APP_ID}"),
         Some(Err(e)) => tracing::warn!("portal app id registration failed: {e}"),
         None => tracing::warn!("portal app id registration timed out"),
@@ -155,12 +274,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("laqta-{}-app-id", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let exe = Path::new("/opt/laqta/laqta");
-        assert!(ensure_entry(&dir, exe, ""));
+        assert!(ensure_entry(&dir, exe, "", true));
         let path = desktop_file_path(&dir);
         assert!(path.ends_with("applications/io.github.etherll.Laqta.desktop"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("/opt/laqta/laqta") && text.contains("NoDisplay=true"), "{text}");
-        assert!(!ensure_entry(&dir, exe, ""), "an existing entry is left alone");
+        assert!(!ensure_entry(&dir, exe, "", true), "an existing entry is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -176,10 +295,50 @@ mod tests {
         let old = "[Desktop Entry]\nType=Application\nName=Laqta\nIcon=camera-photo\nExec=laqta\n";
         let path = desktop_file_path(&dir);
         write_file(&path, old, 0o644).unwrap();
-        assert!(ensure_entry(&dir, Path::new("/opt/laqta/laqta"), ""));
+        assert!(ensure_entry(&dir, Path::new("/opt/laqta/laqta"), "", true));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "[Desktop Entry]\nIcon=io.github.etherll.Laqta\nType=Application\nName=Laqta\nExec=laqta\n");
-        assert!(!ensure_entry(&dir, Path::new("/opt/laqta/laqta"), ""));
+        assert!(!ensure_entry(&dir, Path::new("/opt/laqta/laqta"), "", true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The portals can't see an entry whose program is gone, so registration (and with it every
+    /// shortcut) fails until the entry starts a program that exists.
+    #[test]
+    fn an_entry_whose_program_is_gone_starts_this_one() {
+        let dir = std::env::temp_dir().join(format!("laqta-{}-stale-entry", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (gone, program) = (dir.join("old build").join("laqta"), dir.join("App $1").join("laqta"));
+        write_file(&program, "", 0o755).unwrap();
+        let path = desktop_file_path(&dir);
+        let entry = |exe: &Path| {
+            let (exec, quoted) = (exec_value(exe, " %F"), exec_value(exe, ""));
+            format!("[Desktop Entry]\nName=Mine\nIcon={APP_ID}\nExec={exec}\n\n[Desktop Action upload]\nExec={quoted}\n")
+        };
+        let stale = entry(&gone).replace("Name=Mine\n", &format!("Name=Mine\nTryExec={}\n", gone.display()));
+        write_file(&path, &stale, 0o644).unwrap();
+        assert!(ensure_entry(&dir, &program, "", true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), entry(&program));
+        assert!(!ensure_entry(&dir, &program, "", true), "the repaired entry is kept");
+
+        // An entry that works is kept, whichever Laqta it starts.
+        let other = dir.join("other").join("laqta");
+        write_file(&other, "", 0o755).unwrap();
+        assert!(!ensure_entry(&dir, &other, "", true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), entry(&program));
+
+        // A copy that is not installed leaves the visible entry to the one that is, and takes over
+        // the hidden one, which only names the app.
+        write_file(&path, &stale, 0o644).unwrap();
+        assert!(!ensure_entry(&dir, &program, "", false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        write_file(&path, &minimal_entry(&gone), 0o644).unwrap();
+        assert!(ensure_entry(&dir, &program, "", false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), minimal_entry(&program));
+
+        // Kept too: a bare command, which the desktop looks up on its own `PATH`.
+        write_file(&path, &format!("[Desktop Entry]\nIcon={APP_ID}\nExec=laqta %F\n"), 0o644).unwrap();
+        assert!(!ensure_entry(&dir, &program, "", true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -190,9 +349,23 @@ mod tests {
         let (home, system) = (dir.join("home"), dir.join("usr-share"));
         write_file(&desktop_file_path(&system), "[Desktop Entry]\nName=Laqta\n", 0o644).unwrap();
         let dirs = format!("/nowhere:{}", system.display());
-        assert!(!ensure_entry(&home, Path::new("/usr/bin/laqta"), &dirs));
+        assert!(!ensure_entry(&home, Path::new("/usr/bin/laqta"), &dirs, true));
         assert!(!desktop_file_path(&home).exists(), "no hidden user entry over the packaged one");
-        assert!(ensure_entry(&home, Path::new("/usr/bin/laqta"), "/nowhere"));
+        assert!(ensure_entry(&home, Path::new("/usr/bin/laqta"), "/nowhere", true));
+
+        // A package installed later is not hidden by the entry written before it.
+        assert!(ensure_entry(&home, Path::new("/usr/bin/laqta"), &dirs, true));
+        assert!(!desktop_file_path(&home).exists());
+        // A search path that lists the user's own folder is not a package.
+        assert!(ensure_entry(&home, Path::new("/usr/bin/laqta"), &home.display().to_string(), true));
+        assert!(!ensure_entry(&home, Path::new("/usr/bin/laqta"), &format!("{}/", home.display()), true));
+        assert!(desktop_file_path(&home).exists(), "Laqta's own entry is kept");
+        assert!(ensure_entry(&home, Path::new("/usr/bin/laqta"), &dirs, true));
+        // The shell integration's own visible entry stays.
+        let visible = format!("[Desktop Entry]\nIcon={APP_ID}\nExec=laqta\n\n[Desktop Action upload]\nExec=laqta\n");
+        write_file(&desktop_file_path(&home), &visible, 0o644).unwrap();
+        assert!(!ensure_entry(&home, Path::new("/usr/bin/laqta"), &dirs, true));
+        assert!(desktop_file_path(&home).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

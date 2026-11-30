@@ -272,19 +272,26 @@ impl laqta_ports::Autostart for UserAutostart {
     }
 }
 
+/// The file this copy is kept as: the executable, or the AppImage that holds it. An AppImage's mount
+/// is read-only and changes on every run, so portable data goes beside the image.
+fn own_file() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "linux")]
+    if let Some(image) = laqta_platform_linux::appimage(&exe) {
+        return Some(image);
+    }
+    Some(exe)
+}
+
 /// `-sandbox`: a fresh temporary folder, removed on exit. `-portable`: `LaqtaData` next to the
 /// binary, as the `portable` marker file or a "portable" executable name does.
 pub(crate) fn data_dir(args: &crate::cli::Args) -> std::path::PathBuf {
-    let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_deref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe = own_file();
     if args.sandbox {
         return std::env::temp_dir().join(format!("laqta-sandbox-{}", std::process::id()));
     }
     let default = default_data_dir();
-    let chosen = match (&exe_dir, args.portable) {
-        (Some(dir), true) => dir.join("LaqtaData"),
-        _ => laqta_library::data_dir(exe.as_deref(), default.clone()),
-    };
+    let chosen = own_data_dir(exe.as_deref(), args.portable, &default);
     if chosen != default && !writable(&chosen) {
         // A portable copy on read-only media, or in a folder this account can't write.
         eprintln!("laqta: cannot write {}; keeping data in {}", chosen.display(), default.display());
@@ -293,11 +300,29 @@ pub(crate) fn data_dir(args: &crate::cli::Args) -> std::path::PathBuf {
     chosen
 }
 
+/// Where the copy kept as `file` has its data, if it can be written there.
+fn own_data_dir(file: Option<&std::path::Path>, portable: bool, default: &std::path::Path) -> std::path::PathBuf {
+    let chosen = match file.and_then(portable_dir) {
+        Some(dir) if portable => dir,
+        _ => laqta_library::data_dir(file, default.to_owned()),
+    };
+    // Up to 0.3.0 a portable AppImage kept its data in the default folder: it goes on with that
+    // profile until there is a `LaqtaData` beside it.
+    let image = file.and_then(|file| file.extension()).is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+    let has_profile = || ["settings.json", "history.db"].iter().any(|name| default.join(name).exists());
+    if cfg!(target_os = "linux") && image && !chosen.exists() && has_profile() { default.to_owned() } else { chosen }
+}
+
+/// Where a portable copy kept as `file` has its data.
+fn portable_dir(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    Some(file.parent()?.join("LaqtaData"))
+}
+
 /// True for an installed copy: not `-sandbox`, `-portable` or a portable build. Decided from the
 /// copy itself, since a portable copy on read-only media keeps its data in the default folder too.
 fn installed_copy(args: &crate::cli::Args, exe: &std::path::Path) -> bool {
     let default = default_data_dir();
-    !args.sandbox && !args.portable && laqta_library::data_dir(Some(exe), default.clone()) == default
+    !args.sandbox && !args.portable && own_data_dir(Some(exe), false, &default) == default
 }
 
 /// Hands a GPUI window's native handle to the Windows or macOS adapter. A platform answers false
@@ -627,6 +652,30 @@ fn reject_hotkeys(registered: &RegisteredBindings, rejection: &laqta_ports::Reje
     hotkeys_changed();
 }
 
+/// Marks `bindings` registered if nothing is and the platform has a session for them it did not report
+/// before. Returns whether it did.
+fn restore_hotkeys(
+    current: &mut Option<Vec<(KeyChord, Action)>>,
+    bindings: Vec<(KeyChord, Action)>,
+    hotkeys: &dyn HotkeyRegistrar,
+) -> bool {
+    if current.is_some() || !hotkeys.serves(&bindings) {
+        return false;
+    }
+    tracing::info!("the desktop's shortcuts are up");
+    let reports = hotkey_reports();
+    let mut report = reports.lock().unwrap_or_else(|e| e.into_inner());
+    *report = laqta_ui::HotkeyReport {
+        registered: bindings.iter().map(|(chord, _)| *chord).collect(),
+        system_keys: std::mem::take(&mut report.system_keys),
+        ..Default::default()
+    };
+    drop(report);
+    *current = Some(bindings);
+    hotkeys_changed();
+    true
+}
+
 /// Drops every hotkey while a shortcut is being recorded. A partial registration is cached as `None`
 /// (so the next save retries it) while its other chords stay grabbed, so the release does not go by
 /// the cache.
@@ -649,6 +698,10 @@ fn sync_hotkeys(app: &App, hotkeys: &dyn HotkeyRegistrar, registered: &Registere
     }
     let bindings = app.settings().hotkey_bindings();
     if current.as_ref() == Some(&bindings) {
+        return false;
+    }
+    // Came up after the last try gave up on it, perhaps with a dialog open: not torn down.
+    if restore_hotkeys(&mut current, bindings.clone(), hotkeys) {
         return false;
     }
     hotkeys.unregister_all();
@@ -684,8 +737,21 @@ fn sync_hotkeys(app: &App, hotkeys: &dyn HotkeyRegistrar, registered: &Registere
     *shared = report;
     drop(shared);
     hotkeys_changed();
-    *current = if retry { None } else { Some(bindings) };
+    // Refused as a whole is retried too: a portal that wasn't up yet at sign-in is there later.
+    *current = if retry || unsupported { None } else { Some(bindings) };
     unsupported
+}
+
+/// The waits before each new try at shortcuts the desktop refused as a whole while Laqta started.
+const HOTKEY_RETRIES: [std::time::Duration; 3] =
+    [std::time::Duration::from_secs(3), std::time::Duration::from_secs(10), std::time::Duration::from_secs(30)];
+
+/// Runs `refused` after each wait until it returns false. Returns whether it did.
+fn retry_hotkeys(waits: &[std::time::Duration], mut refused: impl FnMut() -> bool) -> bool {
+    waits.iter().any(|wait| {
+        std::thread::sleep(*wait);
+        !refused()
+    })
 }
 
 /// Makes the start-at-sign-in entry the kind `run_as_admin` asks for, when starting at sign-in is on:
@@ -767,6 +833,11 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     // Releases the AI models' sessions after 60 s without use (ARCHITECTURE §1.4).
     let releaser = crate::models::ModelReleaser::new(clock.clone(), spawner.clone());
     let data = data_dir(&args);
+    let installed = own_file().is_some_and(|file| installed_copy(&args, &file));
+    // A debug build leaves the sign-in entry, its default and the other entries to a release build.
+    let eligible = installed && !cfg!(debug_assertions);
+    #[cfg(target_os = "linux")]
+    laqta_platform_linux::app_id::set_installed(eligible);
     let mut platform = platform(&data)?;
     if args.sandbox {
         platform.secrets = Arc::new(stubs::MemorySecrets::default());
@@ -776,12 +847,14 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     }
     let store = Arc::new(SettingsStore::new(data.clone()));
     if let Ok(exe) = std::env::current_exe() {
-        let installed = installed_copy(&args, &exe);
-        if installed && let Err(error) = platform.autostart.migrate(&exe) {
-            tracing::warn!(%error, "could not update the start at sign-in entry");
+        if eligible {
+            if let Err(error) = platform.autostart.migrate(&exe) {
+                tracing::warn!(%error, "could not update the start at sign-in entry");
+            }
+            if let Err(error) = platform.integration.repair(&exe) {
+                tracing::warn!(%error, "could not repair the file manager and browser entries");
+            }
         }
-        // A debug build leaves the default to a release build.
-        let eligible = installed && !cfg!(debug_assertions);
         // 0.1.0 had no marker. Its first run creates the history file, and turning history off
         // writes the settings, so a profile with neither is new; one with either was used.
         let new_profile = !store.path().exists() && !data.join("history.db").exists();
@@ -910,6 +983,16 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     {
         let registered = registered.clone();
         hotkeys.on_rejected(Arc::new(move |rejection| reject_hotkeys(&registered, &rejection)));
+    }
+    {
+        // Weak, as the registrar keeps the callback.
+        let (registered, weak, app) = (registered.clone(), Arc::downgrade(&hotkeys), app.clone());
+        hotkeys.on_restored(Arc::new(move || {
+            if let Some(hotkeys) = weak.upgrade() {
+                let mut current = registered.lock().unwrap_or_else(|e| e.into_inner());
+                restore_hotkeys(&mut current, app.settings().hotkey_bindings(), hotkeys.as_ref());
+            }
+        }));
     }
 
     // Task events: the log and the history writer.
@@ -1053,7 +1136,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let spawner = spawner.clone();
         let sandbox = args.sandbox;
         // Only an installed copy owns the sign-in entry; a portable or dev copy must not point it at itself.
-        let installed = std::env::current_exe().is_ok_and(|exe| installed_copy(&args, &exe));
+        let installed = own_file().is_some_and(|file| installed_copy(&args, &file));
         let autostart = platform.autostart.clone();
         let run_as_admin = run_as_admin.clone();
         Arc::new(move |s: Settings| {
@@ -1107,12 +1190,13 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                             let _one_at_a_time = accounts.lock().unwrap_or_else(|e| e.into_inner());
                             crate::uploads::apply_accounts(&uploaders, &app_b.settings().hosts, &host_deps);
                         }
-                        if use_hotkeys {
-                            sync_hotkeys(&app_b, hotkeys.as_ref(), &registered, hotkey_dispatch);
-                        }
                         // Starting a watch lists the folder's files (all its subfolders' too), so it
                         // stays off the thread that saved the settings.
                         app_b.start_watch_folders();
+                        // Last, as a portal that hangs holds it up for seconds.
+                        if use_hotkeys {
+                            sync_hotkeys(&app_b, hotkeys.as_ref(), &registered, hotkey_dispatch);
+                        }
                     }))
                     .await;
             }));
@@ -1197,7 +1281,10 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let (app, hotkeys, registered, hotkey_dispatch, dispatch, tray) =
             (app.clone(), hotkeys.clone(), registered.clone(), hotkey_dispatch.clone(), dispatch.clone(), platform.tray.clone());
         move || {
-            if use_hotkeys && sync_hotkeys(&app, hotkeys.as_ref(), &registered, hotkey_dispatch.clone()) {
+            let full_menu = menu.clone();
+            let sync = move || use_hotkeys && sync_hotkeys(&app, hotkeys.as_ref(), &registered, hotkey_dispatch.clone());
+            let refused = sync();
+            if refused {
                 menu.tooltip = laqta_ui::presenters::tray::TOOLTIP_NO_HOTKEY.to_string();
             }
             // With no tray icon the main window is the only way in, so it opens even on a silent
@@ -1207,6 +1294,19 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 Err(e) => {
                     tracing::warn!("no tray icon ({e}); opening the main window");
                     dispatch(Action::OpenMainWindow);
+                }
+            }
+            // Linux only: there the shortcuts depend on a desktop service that may still be starting.
+            if cfg!(target_os = "linux") && refused {
+                let retry = move || {
+                    if retry_hotkeys(&HOTKEY_RETRIES, sync)
+                        && let Err(e) = tray.show(full_menu, dispatch.clone())
+                    {
+                        tracing::debug!("tray tooltip not updated: {e}");
+                    }
+                };
+                if let Err(e) = std::thread::Builder::new().name("laqta-hotkey-retry".into()).spawn(retry) {
+                    tracing::warn!("shortcuts will not be tried again: {e}");
                 }
             }
         }
@@ -1645,6 +1745,28 @@ mod tests {
         assert!(app.on.load(Ordering::SeqCst));
     }
 
+    /// Portable data goes beside the file the copy is kept as; an AppImage's mount is never that file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_is_portable_by_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::cli::Args::default();
+        let (image, default) = (dir.path().join("laqta-portable.AppImage"), dir.path().join("default"));
+        let own = dir.path().join("LaqtaData");
+        assert_eq!(own_data_dir(Some(&image), false, &default), own);
+        // Up to 0.3.0 its data went to the default folder: a profile there is kept until it has its own.
+        std::fs::create_dir(&default).unwrap();
+        std::fs::write(default.join("settings.json"), "{}").unwrap();
+        assert_eq!(own_data_dir(Some(&image), false, &default), default);
+        assert_eq!(own_data_dir(Some(&dir.path().join("Laqta.AppImage")), true, &default), default);
+        assert_eq!(own_data_dir(Some(&dir.path().join("laqta-portable")), false, &default), own, "not an AppImage");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(own_data_dir(Some(&image), false, &default), own);
+        assert!(!installed_copy(&plain, &image));
+        assert_eq!(portable_dir(&dir.path().join("Laqta.AppImage")), Some(dir.path().join("LaqtaData")));
+        assert!(own_file().is_some_and(|file| file == std::env::current_exe().unwrap()), "outside an AppImage, the executable");
+    }
+
     /// A portable copy counts as portable even where its data falls back to the default folder.
     #[test]
     fn only_a_plain_copy_counts_as_installed() {
@@ -1670,6 +1792,54 @@ mod tests {
             assert_eq!(settings.tray_click, loaded, "saved {saved}");
             assert_eq!(settings.version, SETTINGS_VERSION);
         }
+    }
+
+    /// Shortcuts refused at sign-in are tried again until the desktop takes them, then no more.
+    #[test]
+    fn refused_shortcuts_are_tried_again_until_they_register() {
+        let waits = [std::time::Duration::ZERO; 3];
+        let mut tries = 0;
+        assert!(retry_hotkeys(&waits, || {
+            tries += 1;
+            tries < 2
+        }));
+        assert_eq!(tries, 2);
+        let mut tries = 0;
+        assert!(!retry_hotkeys(&waits, || {
+            tries += 1;
+            true
+        }));
+        assert_eq!(tries, 3, "a desktop without the portal is not asked forever");
+    }
+
+    /// A session that came up late is taken as it is; one for other bindings is not.
+    #[test]
+    fn a_session_that_came_up_late_is_kept() {
+        struct Late(Vec<(KeyChord, Action)>);
+        impl HotkeyRegistrar for Late {
+            fn register(&self, _: &[(KeyChord, Action)], _: HotkeyCallback) -> Vec<(KeyChord, Result<(), PortError>)> {
+                Vec::new()
+            }
+            fn serves(&self, bindings: &[(KeyChord, Action)]) -> bool {
+                self.0 == bindings
+            }
+        }
+        let _report = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+        let chord: KeyChord = "Ctrl+1".parse().unwrap();
+        let bindings = vec![(chord, Action::PrintScreen)];
+        let late = Late(bindings.clone());
+        *hotkey_reports().lock().unwrap() = laqta_ui::HotkeyReport {
+            unsupported: Some("did not answer".into()),
+            failed: vec![(chord, "gone".into())],
+            ..Default::default()
+        };
+        let mut current = None;
+        assert!(!restore_hotkeys(&mut current, Vec::new(), &late));
+        assert!(restore_hotkeys(&mut current, bindings.clone(), &late));
+        assert_eq!(current, Some(bindings.clone()));
+        let report = hotkey_reports().lock().unwrap().clone();
+        assert_eq!((report.registered, report.failed.len(), report.unsupported), (vec![chord], 0, None));
+        assert!(!restore_hotkeys(&mut current, bindings, &late), "already registered");
     }
 
     /// Turning the shortcuts off from the tray or a hotkey goes through the save path: the next start reads it.

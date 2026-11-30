@@ -4,7 +4,7 @@
 //! files under `~/Library/Application Support`, written here.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use laqta_ports::{PortError, ShellIntegration};
 
@@ -33,22 +33,51 @@ impl ShellIntegration for MacIntegration {
         if !nmh.is_absolute() {
             return Err(PortError::Failed(format!("the native host path must be absolute: {}", nmh.display())));
         }
-        let home = std::env::home_dir()
-            .filter(|home| home.is_absolute())
-            .ok_or_else(|| PortError::Failed("could not find the home folder".into()))?;
+        if manifest::is_translocated(nmh) {
+            return Err(PortError::Failed(
+                "macOS runs Laqta from a temporary copy; move Laqta to the Applications folder, open it from there and try again".into(),
+            ));
+        }
+        let home = home()?;
         let files = manifest::manifest_files(&home, nmh, Path::is_dir);
         if files.is_empty() {
             return Err(PortError::Failed(
                 "no supported browser found; open Chrome, Edge, Brave, Vivaldi, Chromium or Firefox once, then try again".into(),
             ));
         }
-        for (path, text) in files {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|e| PortError::Failed(format!("could not create {}: {e}", dir.display())))?;
-            }
-            fs::write(&path, text).map_err(|e| PortError::Failed(format!("could not write {}: {e}", path.display())))?;
-            tracing::debug!(path = %path.display(), "wrote native messaging manifest");
-        }
-        Ok(())
+        files.iter().try_for_each(|(path, text)| write_manifest(path, text))
     }
+
+    /// Points browser manifests whose host is gone (the app was moved) at this app. Each is tried, and
+    /// the first failure is reported.
+    fn repair(&self, executable: &Path) -> Result<(), PortError> {
+        let nmh = executable.with_file_name("laqta-nmh");
+        if !running_from_bundle() || manifest::is_translocated(&nmh) || !nmh.is_file() {
+            return Ok(());
+        }
+        let stale = manifest::stale_manifests(&home()?, &nmh, |path| fs::read_to_string(path).ok(), is_gone);
+        let results: Vec<_> = stale.iter().map(|(path, text)| write_manifest(path, text)).collect();
+        results.into_iter().collect()
+    }
+}
+
+/// Whether `program` was moved or removed. The app it was in is removed as a whole, so the folder that
+/// held the app is looked at; without it the app may be on a disk that is not connected now.
+fn is_gone(program: &Path) -> bool {
+    let missing = fs::metadata(program).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let app = program.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).unwrap_or(program);
+    missing && app.parent().is_some_and(Path::is_dir)
+}
+
+fn home() -> Result<PathBuf, PortError> {
+    std::env::home_dir().filter(|home| home.is_absolute()).ok_or_else(|| PortError::Failed("could not find the home folder".into()))
+}
+
+fn write_manifest(path: &Path, text: &str) -> Result<(), PortError> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| PortError::Failed(format!("could not create {}: {e}", dir.display())))?;
+    }
+    fs::write(path, text).map_err(|e| PortError::Failed(format!("could not write {}: {e}", path.display())))?;
+    tracing::debug!(path = %path.display(), "wrote native messaging manifest");
+    Ok(())
 }
