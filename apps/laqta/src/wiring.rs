@@ -855,11 +855,11 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         tools: Arc::new(ui.clone()),
         prompt: Arc::new(ui.clone()),
         editor: Arc::new(ui.clone()),
-        media: Arc::new(crate::media::SwitchingMedia {
-            ffmpeg: Arc::new(crate::media::LazyMedia::new(data.clone(), shared_reader(ffmpeg_path.clone()), Arc::new(ui.clone()))),
-            native: platform.native_recorder.clone(),
-            stream: platform.stream.clone(),
-        }),
+        media: Arc::new(crate::media::SwitchingMedia::new(
+            Arc::new(crate::media::LazyMedia::new(data.clone(), shared_reader(ffmpeg_path.clone()), Arc::new(ui.clone()))),
+            platform.native_recorder.clone(),
+            platform.stream.clone(),
+        )),
         stream: platform.stream.clone(),
         ocr: Arc::new(crate::ocr::LazyOcr::new(
             data.clone(),

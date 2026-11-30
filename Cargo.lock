@@ -5020,6 +5020,7 @@ dependencies = [
 name = "laqta-media"
 version = "0.3.0"
 dependencies = [
+ "async-lock",
  "futures-channel",
  "futures-lite",
  "laqta-domain",

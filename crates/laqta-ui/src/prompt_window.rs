@@ -1,5 +1,8 @@
 //! The `Prompt` port's dialogs: ask for text, choose from a list, show text, confirm. Each answers
-//! once over a oneshot channel; closing the window answers `Cancelled`.
+//! once over a oneshot channel; closing the window answers `Cancelled`, and a caller that stops waiting
+//! closes the window.
+
+use std::task::Poll;
 
 use futures_channel::oneshot;
 use gpui::{
@@ -88,6 +91,18 @@ impl PromptWindow {
             }
             _ => None,
         };
+        // The caller was dropped (a recording stopped while it asked): nobody is left to answer.
+        if reply.is_some() {
+            cx.spawn_in(window, async move |this, cx| {
+                std::future::poll_fn(|task| {
+                    this.update(cx, |this, _| this.reply.as_mut().map_or(Poll::Ready(()), |reply| reply.poll_canceled(task)))
+                        .unwrap_or(Poll::Ready(()))
+                })
+                .await;
+                let _ = this.update_in(cx, |_, window, _| window.remove_window());
+            })
+            .detach();
+        }
         // Closing the window without answering drops this view, which cancels (see Drop).
         PromptWindow { title, kind, input, reply }
     }

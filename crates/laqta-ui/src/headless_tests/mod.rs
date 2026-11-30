@@ -7,6 +7,7 @@ mod editor;
 mod overlay;
 mod permissions;
 mod polish;
+mod prompt;
 mod settings;
 
 use std::path::{Path, PathBuf};

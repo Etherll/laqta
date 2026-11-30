@@ -793,6 +793,9 @@ impl RecordingHandle for GatedHandle {
 }
 
 impl Media for GatedMedia {
+    fn prepare(&self, _spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn start(
         &self,
         _input: RecordingInput,
@@ -1103,5 +1106,129 @@ fn a_workflows_recorder_backend_reaches_the_media_spec() {
         let h = harness_with(tmp.path(), custom_region, swap);
         start(&h, Action::ScreenRecorderCustomRegion).unwrap();
         assert_eq!(media.specs.lock().unwrap().last().unwrap().backend, laqta_domain::record::RecorderBackend::Ffmpeg);
+    });
+}
+
+/// A media port on first use: the encoder is still being downloaded.
+struct DownloadingMedia {
+    gate: Arc<AtomicBool>,
+    inner: FakeMedia,
+}
+
+impl Media for DownloadingMedia {
+    fn prepare(&self, _spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async move {
+            WaitFor(self.gate.clone()).await;
+            Ok(())
+        })
+    }
+    fn start(
+        &self,
+        input: RecordingInput,
+        spec: RecordSpec,
+        output: PathBuf,
+    ) -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>> {
+        self.inner.start(input, spec, output)
+    }
+    fn transcode(&self, input: &Path, output: &Path, spec: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        self.inner.transcode(input, output, spec)
+    }
+    fn probe(&self, input: &Path) -> BoxFuture<'_, Result<MediaInfo, PortError>> {
+        self.inner.probe(input)
+    }
+}
+
+#[test]
+fn nothing_is_shown_while_the_encoder_downloads() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let media = Arc::new(DownloadingMedia { gate: gate.clone(), inner: FakeMedia::default() });
+        let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+        let with_countdown = |s: &mut Settings| {
+            custom_region(s);
+            s.defaults.recording.countdown_secs = 3;
+        };
+        let mut h = harness_with(tmp.path(), with_countdown, swap);
+
+        let mut fut = h.app.dispatch(Action::ScreenRecorderCustomRegion, None);
+        assert_pending(&mut fut);
+
+        // Neither the countdown nor the border and bar, and no stream reads the screen.
+        let seen = events(&mut h);
+        assert!(seen.is_empty(), "{seen:?}");
+        assert!(h.stream.opened.lock().unwrap().is_empty());
+        gate.store(true, Ordering::SeqCst);
+        block_on(fut).unwrap();
+        h.app.recording_abort();
+        settle(&mut h);
+
+        // A drawn area: the overlay waits too.
+        gate.store(false, Ordering::SeqCst);
+        let mut fut = h.app.dispatch(Action::ScreenRecorder, None);
+        assert_pending(&mut fut);
+        assert!(!h.overlay.is_open(), "the overlay is up");
+        h.app.recording_stop();
+        block_on(fut).unwrap();
+    });
+}
+
+#[test]
+fn stop_and_abort_cancel_the_encoder_download() {
+    for abort in [false, true] {
+        in_pool(|| {
+            let tmp = TempDir::new().unwrap();
+            let media = Arc::new(DownloadingMedia { gate: Arc::new(AtomicBool::new(false)), inner: FakeMedia::default() });
+            let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+            let mut h = harness_with(tmp.path(), custom_region, swap);
+
+            let mut fut = h.app.dispatch(Action::ScreenRecorderCustomRegion, None);
+            assert_pending(&mut fut);
+            if abort {
+                h.app.recording_abort()
+            } else {
+                h.app.recording_stop()
+            }
+
+            let ended = block_on(poll_once(&mut fut));
+            assert!(matches!(ended, Some(Ok(Dispatched::Done))), "abort={abort}: the recording waits for the download: {ended:?}");
+            let failed = failures(&events(&mut h));
+            assert!(matches!(failed.as_slice(), [(AppError::Cancelled, None)]));
+            assert!(!h.app.is_recording());
+        });
+    }
+}
+
+#[test]
+fn a_missing_custom_region_fails_before_the_encoder_downloads() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let media = Arc::new(DownloadingMedia { gate: Arc::new(AtomicBool::new(false)), inner: FakeMedia::default() });
+        let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+        let h = harness_with(tmp.path(), |_| {}, swap);
+
+        let mut fut = h.app.dispatch(Action::ScreenRecorderCustomRegion, None);
+        let ended = block_on(poll_once(&mut fut));
+        assert!(matches!(ended, Some(Err(AppError::Unsupported(_)))), "a recording that cannot start waits for a download: {ended:?}");
+    });
+}
+
+#[test]
+fn the_active_window_is_the_one_at_the_start_not_after_the_download() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let media = Arc::new(DownloadingMedia { gate: gate.clone(), inner: FakeMedia::default() });
+        let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+        let h = harness_with(tmp.path(), |_| {}, swap);
+
+        let mut fut = h.app.dispatch(Action::ScreenRecorderActiveWindow, None);
+        assert_pending(&mut fut);
+        // The user goes on working in another window while it downloads.
+        *h.hover.active.lock().unwrap() = Some(HoverTarget { rect: PhysRect { x: 0, y: 0, width: 8, height: 8 }, ..window() });
+        gate.store(true, Ordering::SeqCst);
+        block_on(fut).unwrap();
+
+        assert_eq!(media.inner.calls.lock().unwrap().clone(), vec!["start X264 4x2".to_owned()]);
     });
 }

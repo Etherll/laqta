@@ -62,7 +62,7 @@ fn from_configured(path: &Path) -> Option<FfmpegPaths> {
 }
 
 /// Both binaries in `dir`, or nothing.
-fn pair_in(dir: &Path) -> Option<FfmpegPaths> {
+pub(crate) fn pair_in(dir: &Path) -> Option<FfmpegPaths> {
     let ffmpeg = dir.join(exe_name("ffmpeg"));
     let ffprobe = dir.join(exe_name("ffprobe"));
     (ffmpeg.is_file() && ffprobe.is_file()).then_some(FfmpegPaths { ffmpeg, ffprobe })

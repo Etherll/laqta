@@ -1,5 +1,5 @@
 //! Verified fetch (ARCHITECTURE §6): download to a partial file beside `dest`, check SHA-256, then
-//! rename into place. A failed or unverified download removes its own partial file.
+//! rename into place. A failed, unverified or dropped download removes its own partial file.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -47,24 +47,25 @@ async fn download(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<(), HttpError> {
-    let part = part_path(dest);
+    let part = PartFile(part_path(dest));
     if let Some(parent) = dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await.map_err(io_error)?;
     }
-    let result = match transfer(client, url, &part, progress, cancel).await {
-        Ok(actual) if actual == expected => tokio::fs::rename(&part, dest).await.map_err(io_error),
+    match transfer(client, url, &part.0, progress, cancel).await {
+        Ok(actual) if actual == expected => tokio::fs::rename(&part.0, dest).await.map_err(io_error),
         Ok(actual) => Err(HttpError::Checksum { expected: expected.to_owned(), actual }),
         Err(err) => Err(err),
-    };
-    if result.is_err() {
-        discard(&part).await;
     }
-    result
 }
 
-/// Removes a failed call's partial file. Each call has its own name, so this never touches another's.
-async fn discard(part: &Path) {
-    let _ = tokio::fs::remove_file(part).await;
+/// One call's partial file, removed when the call fails or is dropped. After the rename there is nothing left to
+/// remove. Each call has its own name, so this never touches another's.
+struct PartFile(PathBuf);
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Streams the body into `part` and returns its SHA-256 as lowercase hex.
@@ -75,7 +76,9 @@ async fn transfer(client: &Client, url: &str, part: &Path, progress: &Progress, 
         return Err(HttpError::Network(format!("HTTP {status} for {url}")));
     }
     let total = response.content_length();
-    let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
+    // Created here, not on the blocking pool: a drop in the middle of that would remove nothing and the file would
+    // appear after it.
+    let mut file = tokio::fs::File::from_std(std::fs::File::create(part).map_err(io_error)?);
     let mut hasher = Sha256::new();
     let mut received = 0u64;
     let mut last_data = Instant::now();
@@ -154,13 +157,13 @@ mod tests {
     }
 
     #[test]
-    fn discarding_one_part_file_leaves_the_other_for_the_same_destination() {
+    fn dropping_one_part_file_leaves_the_other_for_the_same_destination() {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("ort.so");
         let (mine, theirs) = (part_path(&dest), part_path(&dest));
         fs::write(&mine, b"mine").unwrap();
         fs::write(&theirs, b"theirs").unwrap();
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(discard(&mine));
+        drop(PartFile(mine.clone()));
         assert!(!mine.exists());
         assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
     }

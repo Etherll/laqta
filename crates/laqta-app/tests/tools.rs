@@ -50,6 +50,10 @@ impl Default for SpyMedia {
 }
 
 impl Media for SpyMedia {
+    fn prepare(&self, _spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn start(
         &self,
         _input: RecordingInput,

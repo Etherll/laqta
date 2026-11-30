@@ -5,13 +5,13 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock};
 
 use laqta_http::HttpError;
 use laqta_ports::PortError;
 
-use crate::locate::{FfmpegPaths, exe_name};
+use crate::locate::{FfmpegPaths, exe_name, pair_in};
 
 const RELEASE_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download";
 
@@ -65,9 +65,13 @@ pub(crate) fn download_url(pinned: Pinned) -> String {
     format!("{RELEASE_URL}/{RELEASE_TAG}/{}", pinned.file)
 }
 
+/// Held while one call downloads and extracts. Extraction runs on a thread of its own and keeps the lock when its
+/// caller is dropped, so a later call never extracts over it.
+static SETUP: LazyLock<Arc<async_lock::Mutex<()>>> = LazyLock::new(Arc::default);
+
 /// Downloads the pinned build into `<data_dir>/ffmpeg`, checks its SHA-256, and extracts FFmpeg and
 /// FFprobe into `<data_dir>/ffmpeg/bin`. `progress` is (bytes so far, total). `cancel` stops the
-/// download with `PortError::Cancelled`.
+/// download with `PortError::Cancelled`, and so does dropping the future; an extraction that has begun still finishes.
 pub async fn download_ffmpeg(
     data_dir: &Path,
     progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>,
@@ -76,9 +80,15 @@ pub async fn download_ffmpeg(
     let pinned = pinned_for_host().ok_or_else(|| PortError::Unsupported("no pinned FFmpeg build for this platform".into()))?;
     let ffmpeg_dir = data_dir.join("ffmpeg");
     let archive = ffmpeg_dir.join(pinned.file);
-    laqta_http::fetch_verified(&download_url(pinned), &archive, pinned.sha256, progress, cancel).await.map_err(http_error)?;
     let bin_dir = ffmpeg_dir.join("bin");
+    let setup = SETUP.lock_arc().await;
+    // An extraction whose caller was dropped may have finished while this call waited.
+    if let Some(paths) = pair_in(&bin_dir) {
+        return Ok(paths);
+    }
+    laqta_http::fetch_verified(&download_url(pinned), &archive, pinned.sha256, progress, cancel).await.map_err(http_error)?;
     crate::run_blocking(move || {
+        let _setup = setup;
         let paths = extract_build(&archive, pinned.kind, &bin_dir)?;
         // The archive is no longer needed once its two binaries are out.
         let _ = fs::remove_file(&archive);
@@ -119,7 +129,6 @@ pub(crate) fn extract_build(archive: &Path, kind: ArchiveKind, bin_dir: &Path) -
         if !found {
             return Err(PortError::Failed(format!("the FFmpeg archive has no bin/{}", target.entry)));
         }
-        make_executable(&target.dest)?;
     }
     Ok(FfmpegPaths { ffmpeg: targets[0].dest.clone(), ffprobe: targets[1].dest.clone() })
 }
@@ -201,6 +210,8 @@ fn write_target(source: &mut impl Read, target: &Target) -> Result<(), String> {
         let mut out = File::create(&part).map_err(|err| format!("create {}: {err}", part.display()))?;
         io::copy(source, &mut out).map_err(|err| format!("extract {}: {err}", target.entry))?;
     }
+    // Before it is placed: a binary that can be found can be run.
+    make_executable(&part).map_err(|err| err.to_string())?;
     place(&part, &target.dest).map_err(|err| format!("place {}: {err}", target.dest.display()))
 }
 
@@ -284,6 +295,26 @@ mod tests {
         assert!(PINNED_LINUX64.file.ends_with("-linux64-gpl-9.0.tar.xz"));
         assert_eq!(PINNED_WIN64.kind, ArchiveKind::Zip);
         assert_eq!(PINNED_LINUX64.kind, ArchiveKind::TarXz);
+    }
+
+    /// An extraction that outlived its caller holds `SETUP`: the next call waits for it and uses what it placed,
+    /// without a second download.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_call_waits_for_the_extraction_before_it() {
+        use futures_lite::future::{block_on, poll_once};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extraction = block_on(SETUP.lock_arc());
+        let mut next = Box::pin(download_ffmpeg(dir.path(), Arc::new(|_, _| {}), Arc::new(AtomicBool::new(false))));
+        assert!(block_on(poll_once(&mut next)).is_none());
+
+        let bin = dir.path().join("ffmpeg").join("bin");
+        fs::create_dir_all(&bin).expect("create bin");
+        for name in ["ffmpeg", "ffprobe"] {
+            fs::write(bin.join(exe_name(name)), b"").expect("write");
+        }
+        drop(extraction);
+        assert_eq!(block_on(next).expect("the binaries it waited for").ffmpeg, bin.join(exe_name("ffmpeg")));
     }
 
     #[test]
