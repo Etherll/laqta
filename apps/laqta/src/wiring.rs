@@ -530,7 +530,7 @@ fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
             return;
         }
     }
-    // The recording ends just before its file becomes a task.
+    // The file is a task by now.
     let deadline = Instant::now() + TASK_LIMIT;
     while !asked_again() && !app.unfinished_tasks().is_empty() && Instant::now() < deadline {}
 }

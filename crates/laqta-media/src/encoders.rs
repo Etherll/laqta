@@ -92,9 +92,12 @@ impl Encoders {
         Err(PortError::Unsupported("none of the encoders runs with these settings".into()))
     }
 
-    /// The render node `codec` last ran on, for a recording of any size.
-    pub(crate) fn node_for(&self, codec: VideoCodec) -> Option<String> {
-        locked(&self.nodes).get(&codec).cloned()
+    /// The render node `spec` ran on when it was checked. For a spec that was not, the node its codec last ran on.
+    pub(crate) fn node_for(&self, spec: &RecordSpec) -> Option<String> {
+        match locked(&self.outcomes).get(&ProbeKey::new(spec.codec, spec)) {
+            Some((Outcome::Works(Some(node)), _)) => Some(node.clone()),
+            _ => locked(&self.nodes).get(&spec.codec).cloned(),
+        }
     }
 
     /// The outcome for `codec` at `spec`: from the cache when it was checked before, otherwise by running the
@@ -262,8 +265,27 @@ mod tests {
         let cache = Encoders::new();
         let picked = cache.pick(&ffmpeg, Host::Linux, &nodes, &[VideoCodec::Vaapi], &spec(VideoCodec::Vaapi));
         assert_eq!(picked.unwrap(), VideoCodec::Vaapi);
-        assert_eq!(cache.node_for(VideoCodec::Vaapi).as_deref(), Some("/dev/dri/renderD129"));
-        assert_eq!(cache.node_for(VideoCodec::Nvenc), None);
+        assert_eq!(cache.node_for(&spec(VideoCodec::Vaapi)).as_deref(), Some("/dev/dri/renderD129"));
+        assert_eq!(cache.node_for(&spec(VideoCodec::Nvenc)), None);
+    }
+
+    /// The first node takes no 640 pixel wide video, so each size has a node of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_check_at_another_size_leaves_a_recordings_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = fake_ffmpeg(dir.path(), "case \"$*\" in *renderD128*s=640x*) exit 1 ;; esac\nexit 0");
+        let nodes = ["/dev/dri/renderD128".to_owned(), "/dev/dri/renderD129".to_owned()];
+        let cache = Encoders::new();
+        let large = spec(VideoCodec::Vaapi);
+        let small = RecordSpec { area: PhysRect { x: 0, y: 0, width: 640, height: 360 }, ..large.clone() };
+        for s in [&small, &large] {
+            cache.pick(&ffmpeg, Host::Linux, &nodes, &[VideoCodec::Vaapi], s).unwrap();
+        }
+        assert_eq!(cache.node_for(&small).as_deref(), Some("/dev/dri/renderD129"));
+        assert_eq!(cache.node_for(&large).as_deref(), Some("/dev/dri/renderD128"));
+        let unchecked = RecordSpec { fps: 24, ..small };
+        assert_eq!(cache.node_for(&unchecked).as_deref(), Some("/dev/dri/renderD128"), "the last one");
     }
 
     #[cfg(unix)]
@@ -273,7 +295,7 @@ mod tests {
         let ffmpeg = fake_ffmpeg(dir.path(), "exit 0");
         let cache = Encoders::new();
         cache.pick(&ffmpeg, Host::Linux, &[], &[VideoCodec::Vaapi], &spec(VideoCodec::Vaapi)).unwrap();
-        assert_eq!(cache.node_for(VideoCodec::Vaapi).as_deref(), Some(argv::VAAPI_DEVICE));
+        assert_eq!(cache.node_for(&spec(VideoCodec::Vaapi)).as_deref(), Some(argv::VAAPI_DEVICE));
     }
 
     #[cfg(unix)]

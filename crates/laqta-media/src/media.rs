@@ -47,8 +47,8 @@ impl FfmpegMedia {
         let prepared = prepare(input, &spec, host);
         let session = self.work_dir.join(format!("rec-{}-{}", std::process::id(), NEXT_SESSION.fetch_add(1, Ordering::Relaxed)));
         let paths = self.paths.clone();
-        // The render node this codec last ran on in an encoder check; the default when none was checked.
-        let vaapi_device = self.encoders.node_for(spec.codec).unwrap_or_else(|| argv::VAAPI_DEVICE.to_owned());
+        // The render node of this recording's encoder check; the default when none was checked.
+        let vaapi_device = self.encoders.node_for(&spec).unwrap_or_else(|| argv::VAAPI_DEVICE.to_owned());
         let plan = Plan { video: prepared.video, audio: prepared.audio, spec, host, vaapi_device };
         let (feed, side) = (prepared.feed, prepared.side);
         run_blocking(move || FfmpegRecorder::start(paths, plan, session, output, feed, side))

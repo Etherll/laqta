@@ -20,6 +20,7 @@ mod notices;
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -67,8 +68,16 @@ pub(crate) enum Control {
 pub(crate) struct ActiveRecording {
     id: TaskId,
     control: mpsc::UnboundedSender<Control>,
-    /// Whether it was stopped and its file is being made.
-    finishing: bool,
+}
+
+/// A stopped recording that is being finished. It outlives the slot: the next recording can start before the file of
+/// this one is a task.
+struct Finishing<'a>(&'a AtomicUsize);
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A started recording, handed to its driver.
@@ -92,9 +101,10 @@ impl App {
         self.slot().is_some()
     }
 
-    /// Whether a stopped recording's file is still being made (an animation converted, a fit to a size).
+    /// Whether a stopped recording's file is still being made (an animation converted, a fit to a size), or is not a
+    /// task yet.
     pub fn is_finishing_recording(&self) -> bool {
-        self.slot().as_ref().is_some_and(|active| active.finishing)
+        self.finishing_recordings.load(Ordering::SeqCst) > 0
     }
 
     /// Pauses the current recording, if any.
@@ -164,7 +174,7 @@ impl App {
             return None;
         }
         let id = self.task.next_id();
-        *slot = Some(ActiveRecording { id, control, finishing: false });
+        *slot = Some(ActiveRecording { id, control });
         Some(id)
     }
 
@@ -470,10 +480,10 @@ impl App {
         self.task.emit(event);
     }
 
-    fn mark_finishing(&self, id: TaskId) {
-        if let Some(active) = self.slot().as_mut().filter(|active| active.id == id) {
-            active.finishing = true;
-        }
+    /// Counts a stopped recording as being finished until the guard is dropped, which a panic does too.
+    fn finishing(&self) -> Finishing<'_> {
+        self.finishing_recordings.fetch_add(1, Ordering::SeqCst);
+        Finishing(&self.finishing_recordings)
     }
 
     /// A toast about a recording that was made, but not the way the settings ask. It stays at least six seconds: the

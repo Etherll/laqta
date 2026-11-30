@@ -148,7 +148,11 @@ pub(crate) fn is_h264(codec: VideoCodec) -> bool {
     matches!(codec, VideoCodec::X264 | VideoCodec::Nvenc | VideoCodec::Amf | VideoCodec::Qsv)
 }
 
-/// Whether the native recorder must leave `options` to FFmpeg. It writes MP4 with 192 kbit/s stereo sound
+/// The sound the native recorder writes, in kbit/s: the default quality, and the most Media Foundation's AAC encoder
+/// takes for two channels.
+pub(crate) const AUDIO_KBPS: u32 = 192;
+
+/// Whether the native recorder must leave `options` to FFmpeg. It writes MP4 with `AUDIO_KBPS` stereo sound
 /// and no frame, keyframe, size or effort settings of its own, so any of those settings is FFmpeg's to apply.
 pub(crate) fn declines(options: &EncodeOptions) -> bool {
     options.max_height != 0
@@ -157,7 +161,7 @@ pub(crate) fn declines(options: &EncodeOptions) -> bool {
         || options.sharp_text
         || matches!(options.container, Container::Mkv)
         || options.audio_mono
-        || options.audio_kbps != 192
+        || options.audio_kbps != AUDIO_KBPS
         || options.effort != Effort::Balanced
 }
 

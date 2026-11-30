@@ -24,8 +24,8 @@ use laqta_ports::fakes::{
     FakeShell, FakeToolHost, InlineSpawner, ManualClock,
 };
 use laqta_ports::{
-    AppError, BoxFuture, HostInfo, Media, MediaInfo, PortError, RecordingHandle, RecordingInput, ScreenStream, TaskEvent, TaskId,
-    TaskStatus, TranscodeSpec,
+    AppError, BoxFuture, HostInfo, Media, MediaInfo, Notifier, PortError, RecordingHandle, RecordingInput, ScreenStream, TaskEvent, TaskId,
+    TaskStatus, Toast, TranscodeSpec,
 };
 use tempfile::TempDir;
 
@@ -82,6 +82,7 @@ fn window() -> HoverTarget {
 struct Swap {
     stream: Option<Arc<dyn ScreenStream>>,
     media: Option<Arc<dyn Media>>,
+    notifier: Option<Arc<dyn Notifier>>,
 }
 
 fn harness(dir: &Path, edit: impl FnOnce(&mut Settings)) -> H {
@@ -121,7 +122,7 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
         watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
         uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
         hover: hover.clone(),
-        notifier: notifier.clone(),
+        notifier: swap.notifier.unwrap_or_else(|| notifier.clone()),
         rng: Arc::new(CountingRng::default()),
         host: HostInfo::default(),
         codecs: laqta_imaging::Codecs::builtin(),
@@ -841,6 +842,7 @@ fn finishing_is_reported_before_a_slow_stop_ends() {
         assert!(seen.iter().any(|e| matches!(e, TaskEvent::RecordingFinishing { .. })), "{seen:?}");
         assert!(!seen.iter().any(|e| matches!(e, TaskEvent::RecordingStopped { .. })), "{seen:?}");
         assert!(h.app.is_recording(), "the slot is held until the file is done");
+        assert!(h.app.is_finishing_recording(), "a quit waits for it");
 
         media.gate.store(true, Ordering::SeqCst);
         settle(&mut h);
@@ -1591,6 +1593,44 @@ fn a_fit_still_over_the_target_is_tried_once_more_with_a_lower_bitrate() {
         assert_eq!(stopped.files, 1);
         assert!(step_failures(&stopped.events).is_empty());
         assert_eq!(media.noted().iter().filter(|call| call.starts_with("transcode")).count(), 2);
+    });
+}
+
+/// Notes, at each toast, whether a quit would wait for the recording. The notice of a failed fit comes after the slot
+/// is freed and before the file is a task.
+#[derive(Default)]
+struct QuitProbe {
+    app: std::sync::OnceLock<std::sync::Weak<App>>,
+    waits: Mutex<Vec<(String, bool)>>,
+}
+
+impl Notifier for QuitProbe {
+    fn toast(&self, toast: Toast) -> Result<(), PortError> {
+        let app = self.app.get().and_then(std::sync::Weak::upgrade).unwrap();
+        self.waits.lock().unwrap().push((toast.title, app.is_finishing_recording()));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_quit_waits_until_the_stopped_recording_is_a_task() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let media = Arc::new(FileMedia { recorded: 3_000_000, duration: 10.0, probe_fails: true, ..FileMedia::default() });
+        let probe = Arc::new(QuitProbe::default());
+        let swap = Swap { media: Some(media), notifier: Some(probe.clone()), ..Swap::default() };
+        let with_target = |s: &mut Settings| {
+            custom_region(s);
+            s.defaults.recording.encode.target_size_mb = 1;
+        };
+        let mut h = harness_with(tmp.path(), with_target, swap);
+        probe.app.set(Arc::downgrade(&h.app)).unwrap();
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        h.app.recording_stop();
+        settle(&mut h);
+        let waits = probe.waits.lock().unwrap();
+        assert!(waits.contains(&("Fit to a target size".to_owned(), true)), "{waits:?}");
+        assert!(!h.app.is_finishing_recording());
     });
 }
 
