@@ -1163,11 +1163,15 @@ fn level_value(codec: VideoCodec, level: QualityLevel) -> u32 {
 fn audio_encoder(a: &mut Argv, codec: VideoCodec, kbps: u32, mono: bool) {
     let opus = matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9);
     let name = if opus { "libopus" } else { "aac" };
-    // libopus refuses more than 256 kbit/s a channel, and a microphone or a file to fit can have only one.
-    let kbps = if opus { kbps.min(256) } else { kbps };
+    // libopus refuses more than 256 kbit/s a channel, and a microphone or a file to fit can have only one: a
+    // higher rate gets two.
+    let over = opus && kbps > 256;
+    let kbps = if over && mono { 256 } else { kbps };
     a.flag(&["-c:a", name]).opt("-b:a", format!("{kbps}k"));
     if mono {
         a.flag(&["-ac", "1"]);
+    } else if over {
+        a.flag(&["-ac", "2"]);
     }
 }
 
@@ -1330,11 +1334,16 @@ mod tests {
     }
 
     #[test]
-    fn opus_in_mono_stays_within_its_limit() {
+    fn opus_stays_within_its_limit_a_channel() {
         let mut s = spec(VideoCodec::Vp9, Quality::Default);
-        (s.encode.audio_kbps, s.encode.audio_mono) = (320, true);
+        for (kbps, mono, expected) in [(320, true, ["256k", "-ac", "1"]), (320, false, ["320k", "-ac", "2"])] {
+            (s.encode.audio_kbps, s.encode.audio_mono) = (kbps, mono);
+            let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
+            assert!(seq(&args, &["-c:a", "libopus", "-b:a"]) && seq(&args, &expected), "{args:?}");
+        }
+        (s.encode.audio_kbps, s.encode.audio_mono) = (256, false);
         let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
-        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "256k", "-ac", "1"]), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-ac"), "the device's own channels: {args:?}");
     }
 
     fn quality_of(codec: VideoCodec, quality: Quality) -> Vec<String> {
@@ -2156,7 +2165,7 @@ mod tests {
         let mut s = spec(VideoCodec::Vp9, Quality::Default);
         s.encode.audio_kbps = 320;
         let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
-        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "256k"]), "{args:?}");
+        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "320k", "-ac", "2"]), "{args:?}");
     }
 
     #[test]

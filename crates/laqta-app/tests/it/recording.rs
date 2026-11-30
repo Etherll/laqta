@@ -1626,7 +1626,9 @@ fn a_quit_waits_until_the_stopped_recording_is_a_task() {
         let mut h = harness_with(tmp.path(), with_target, swap);
         probe.app.set(Arc::downgrade(&h.app)).unwrap();
         start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert!(!h.app.is_finishing_recording());
         h.app.recording_stop();
+        assert!(h.app.is_finishing_recording(), "the driver has not read the stop yet");
         settle(&mut h);
         let waits = probe.waits.lock().unwrap();
         assert!(waits.contains(&("Fit to a target size".to_owned(), true)), "{waits:?}");

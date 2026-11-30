@@ -68,6 +68,15 @@ pub(crate) enum Control {
 pub(crate) struct ActiveRecording {
     id: TaskId,
     control: mpsc::UnboundedSender<Control>,
+    /// Whether a stop was asked for. The driver can be busy (a pause) and read it later.
+    stopping: bool,
+}
+
+impl ActiveRecording {
+    fn send(&mut self, control: Control) {
+        self.stopping |= matches!(control, Control::Stop);
+        let _ = self.control.unbounded_send(control);
+    }
 }
 
 /// A stopped recording that is being finished. It outlives the slot: the next recording can start before the file of
@@ -101,10 +110,12 @@ impl App {
         self.slot().is_some()
     }
 
-    /// Whether a stopped recording's file is still being made (an animation converted, a fit to a size), or is not a
-    /// task yet.
+    /// Whether a recording was asked to stop and its file is still being made (an animation converted, a fit to a
+    /// size), or is not a task yet.
     pub fn is_finishing_recording(&self) -> bool {
-        self.finishing_recordings.load(Ordering::SeqCst) > 0
+        // In this order: the driver counts itself before it frees the slot.
+        let stopping = self.slot().as_ref().is_some_and(|active| active.stopping);
+        stopping || self.finishing_recordings.load(Ordering::SeqCst) > 0
     }
 
     /// Pauses the current recording, if any.
@@ -169,12 +180,12 @@ impl App {
     /// stop, and `None` comes back.
     fn claim(&self, control: mpsc::UnboundedSender<Control>) -> Option<TaskId> {
         let mut slot = self.slot();
-        if let Some(active) = slot.as_ref() {
-            let _ = active.control.unbounded_send(Control::Stop);
+        if let Some(active) = slot.as_mut() {
+            active.send(Control::Stop);
             return None;
         }
         let id = self.task.next_id();
-        *slot = Some(ActiveRecording { id, control });
+        *slot = Some(ActiveRecording { id, control, stopping: false });
         Some(id)
     }
 
@@ -459,8 +470,8 @@ impl App {
 
     /// Sends a control command to the recording, if one runs. Its driver does the work.
     fn send_control(&self, control: Control) {
-        if let Some(active) = self.slot().as_ref() {
-            let _ = active.control.unbounded_send(control);
+        if let Some(active) = self.slot().as_mut() {
+            active.send(control);
         }
     }
 
