@@ -3,6 +3,12 @@
 # holding the run.
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# The recording tests run in real time, up to 7 s each. Started first, they overlap with the quick
+# tests instead of holding up the end of the run.
+[[profile.default.overrides]]
+filter = "package(laqta-media) & binary(it)"
+priority = 100
+
 [profile.ci]
 # CI reports every failing test instead of stopping at the first one.
 fail-fast = false

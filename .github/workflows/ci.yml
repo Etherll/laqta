@@ -18,12 +18,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  # No debug info in CI: smaller cache, faster linking of the ~100 test binaries.
+  # No debug info in CI: smaller cache, faster linking of the test binaries.
   CARGO_PROFILE_DEV_DEBUG: "0"
   # sccache keeps compiled workspace crates in the Actions cache, so a PR only rebuilds the crates
-  # it changed (rust-cache keeps dependencies but drops workspace and vendored crates). Every job
-  # sets it up right after checkout, since cargo fails without the wrapper on PATH.
+  # it changed (rust-cache keeps dependencies but drops workspace and vendored crates). Read-only
+  # here; .github/actions/cargo-cache sets both up and lets main write.
   SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_GHA_RW_MODE: READ_ONLY
   RUSTC_WRAPPER: sccache
   # The platform contract tests drive the screen and clipboard; CI gives them a virtual display.
   LAQTA_CONTRACT: "1"
@@ -39,10 +40,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
-        # Only main saves: per-PR caches overflowed the 10 GB limit and evicted main's.
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-deny@0.20.2" }
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
@@ -58,10 +56,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
-        # Only main saves: per-PR caches overflowed the 10 GB limit and evicted main's.
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS xvfb x11-xserver-utils ffmpeg
@@ -89,10 +84,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
-        # Only main saves: per-PR caches overflowed the 10 GB limit and evicted main's.
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
       - run: sudo apt-get update && sudo apt-get install -y sway swaybg $LINUX_DEPS
@@ -123,16 +115,11 @@ jobs:
       VCPKGRS_TRIPLET: x64-windows-static-md
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: samypr100/setup-dev-drive@v4
         with: { drive-size: 12GB, workspace-copy: true }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ${{ env.DEV_DRIVE_WORKSPACE }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # SQLite for laqta-library (ADR 026).
-      - run: vcpkg install "sqlite3[fts5]:x64-windows-static-md"
-      - run: echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/cargo-cache
+        with: { workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}" }
+      - uses: ./.github/actions/windows-sqlite
       # The lint job runs on Linux, so the Windows-only code is linted here.
       - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
@@ -143,17 +130,15 @@ jobs:
     timeout-minutes: 90
     env:
       VCPKGRS_TRIPLET: x64-windows-static-md
+      # The LLD that ships with Rust, for the 40 test binaries. Releases keep link.exe.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: samypr100/setup-dev-drive@v4
         with: { drive-size: 12GB, workspace-copy: true }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ${{ env.DEV_DRIVE_WORKSPACE }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: vcpkg install "sqlite3[fts5]:x64-windows-static-md"
-      - run: echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/cargo-cache
+        with: { workspaces: "${{ env.DEV_DRIVE_WORKSPACE }}" }
+      - uses: ./.github/actions/windows-sqlite
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
       - run: cargo nextest run --workspace --profile ci
@@ -176,10 +161,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
-        # Only main saves: per-PR caches overflowed the 10 GB limit and evicted main's.
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
       # Recording and the video tools run FFmpeg.

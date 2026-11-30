@@ -168,8 +168,27 @@ gpui-component = { path = "vendor/gpui-component" }
 [profile.dev]
 debug = "line-tables-only"
 
+# No debug info for dependencies: it made up a third of target/ and slowed every link. Backtraces still
+# name their functions.
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
+
+# The override above also reaches proc macros and build scripts, where optimizing costs more than it
+# saves. These are the slowest of those crates to optimize.
+[profile.dev.package]
+syn.opt-level = 0
+quote.opt-level = 0
+proc-macro2.opt-level = 0
+bindgen.opt-level = 0
+clang-sys.opt-level = 0
+zbus_macros.opt-level = 0
+toml_edit.opt-level = 0
+thiserror-impl.opt-level = 0
+serde_derive.opt-level = 0
+serde_derive_internals.opt-level = 0
+async-trait.opt-level = 0
+gpui-pre-macros.opt-level = 0
 
 [profile.dev.package.laqta-imaging]
 opt-level = 2
@@ -182,6 +201,14 @@ opt-level = 2
 
 [profile.dev.package.laqta-platform-linux]
 opt-level = 2
+
+# Tests don't need the fast pixel loops, and optimizing these four crates took a third of the time to
+# rebuild the workspace's tests on 4 cores.
+[profile.test.package]
+laqta-imaging.opt-level = 0
+laqta-editor.opt-level = 0
+laqta-photo.opt-level = 0
+laqta-platform-linux.opt-level = 0
 
 [profile.release]
 lto = "thin"

@@ -1,5 +1,5 @@
 //! Effects in ShareX `ImageEffectsLib` `.sxie` packages, mapped to Laqta's effect enums. Each arm names a
-//! ShareX class and its JSON properties, as Json.NET writes them (see `tests/audit_effects.rs` for the
+//! ShareX class and its JSON properties, as Json.NET writes them (see `tests/it/audit_effects.rs` for the
 //! format facts):
 //! - `$type` is matched on the bare class name, one of the 51 classes. The namespace and assembly of an
 //!   older `ShareX.ImageEffectsLib.Name, ShareX.ImageEffectsLib` form are dropped by the caller.

@@ -1,0 +1,25 @@
+name: SQLite for Windows
+description: Installs the vcpkg SQLite that laqta-library links (ADR 026), from the cache when the runner image is unchanged
+
+runs:
+  using: composite
+  steps:
+    - id: image
+      shell: bash
+      run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: C:\vcpkg\installed
+        key: vcpkg-sqlite-${{ steps.image.outputs.version }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: vcpkg install "sqlite3[fts5]:x64-windows-static-md"
+    # Only main saves, as for the cargo caches.
+    - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: C:\vcpkg\installed
+        key: vcpkg-sqlite-${{ steps.image.outputs.version }}
+    - shell: bash
+      run: echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
