@@ -753,10 +753,11 @@ fn screen_filters(spec: &RecordSpec, video: &VideoInputDesc, capture: WindowsCap
 }
 
 /// The scale to `max_height`, when the area is taller than it and the codec is not an animation. The
-/// width follows the aspect ratio.
+/// width follows the aspect ratio. A screen can give less than the area (a window partly off it), which
+/// is not enlarged.
 fn height_filter(spec: &RecordSpec) -> Option<String> {
     let max = spec.encode.max_height & !1;
-    (!spec.codec.is_animation() && max > 0 && spec.area.height > max).then(|| format!("scale=-2:{max}:flags=lanczos"))
+    (!spec.codec.is_animation() && max > 0 && spec.area.height > max).then(|| format!("scale=-2:'min(ih,{max})':flags=lanczos"))
 }
 
 /// Whether unchanged frames are dropped. Never for an animation, nor below 10 fps, where there is little
@@ -1922,6 +1923,16 @@ mod tests {
             let default = quality_of(codec, Quality::Default);
             assert!(cq_flags(&default) <= 1 && !has_bitrate(&default), "{codec:?} Default: {default:?}");
         }
+    }
+
+    /// The area is taller than the limit; the screen may give less of it, so the filter looks at the frame.
+    #[test]
+    fn the_height_limit_never_enlarges() {
+        let mut s = spec(VideoCodec::X264, Quality::Default);
+        s.area.height = 1000;
+        s.encode.max_height = 720;
+        let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[]);
+        assert!(video_filters(&args).is_some_and(|f| f.starts_with("scale=-2:'min(ih,720)':flags=lanczos,")), "{args:?}");
     }
 
     #[test]
