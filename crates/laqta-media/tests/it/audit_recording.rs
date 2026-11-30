@@ -226,8 +226,8 @@ fn webp_and_apng_recordings_finish_through_the_real_pipeline() {
 /// The quality flag each hardware encoder gets must be one of that encoder's options. FFmpeg
 /// ignores an unknown codec option with only a warning (hidden by `-loglevel error`), so the
 /// quality setting would silently do nothing. QSV and AV1 VAAPI take the generic `-global_quality`
-/// (the plan's table sets it), which FFmpeg's help does not list for them. An encoder this FFmpeg
-/// build lacks is skipped.
+/// (the plan's table sets it) and VideoToolbox the generic `-q:v`, which FFmpeg's help does not list
+/// for them. An encoder this FFmpeg build lacks is skipped.
 #[test]
 fn audit_bug_hardware_quality_flag_is_an_option_of_its_encoder() {
     let mut wrong = Vec::new();
@@ -261,7 +261,9 @@ fn audit_bug_hardware_quality_flag_is_an_option_of_its_encoder() {
             &[],
             Path::new("/o.mkv"),
         );
-        let flag = args.windows(2).find(|w| w[1] == "23").map(|w| w[0].clone()).expect("a quality flag");
+        let videotoolbox = matches!(codec, VideoCodec::VtH264 | VideoCodec::VtHevc);
+        let value = if videotoolbox { "60" } else { "23" };
+        let flag = args.windows(2).find(|w| w[1] == value).map(|w| w[0].clone()).expect("a quality flag");
         let name = flag.trim_end_matches(":v");
         let help = run("ffmpeg", &["-hide_banner".into(), "-h".into(), format!("encoder={encoder}")]);
         let help = String::from_utf8_lossy(&help.stdout).into_owned();
@@ -269,9 +271,9 @@ fn audit_bug_hardware_quality_flag_is_an_option_of_its_encoder() {
             eprintln!("skipped: this ffmpeg has no {encoder}");
             continue;
         }
-        let generic = flag == "-global_quality";
+        let generic = flag == "-global_quality" || (videotoolbox && flag == "-q:v");
         if !generic && !help.lines().any(|line| line.trim_start().starts_with(&format!("{name} "))) {
-            wrong.push(format!("{encoder} gets {flag} 23, which it does not have"));
+            wrong.push(format!("{encoder} gets {flag} {value}, which it does not have"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

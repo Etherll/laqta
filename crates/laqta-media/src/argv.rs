@@ -1026,7 +1026,7 @@ fn effort_flags(a: &mut Argv, codec: VideoCodec, effort: Effort) {
 fn rate_control(a: &mut Argv, codec: VideoCodec, quality: Quality) {
     match quality {
         Quality::Bitrate(kbps) => bitrate_flags(a, codec, kbps),
-        Quality::Crf(value) => constant_quality(a, codec, u32::from(value)),
+        Quality::Crf(value) => constant_quality(a, codec, crf_value(codec, u32::from(value))),
         Quality::Level(level) => constant_quality(a, codec, level_value(codec, level)),
         Quality::Default => match codec {
             VideoCodec::Vp8 => {
@@ -1055,6 +1055,15 @@ fn bitrate_flags(a: &mut Argv, codec: VideoCodec, kbps: u32) {
     a.opt("-b:v", format!("{kbps}k"));
     if !matches!(codec, VideoCodec::VtH264 | VideoCodec::VtHevc | VideoCodec::Xvid | VideoCodec::Av1) {
         a.opt("-maxrate", format!("{}k", kbps.saturating_mul(3) / 2)).opt("-bufsize", format!("{}k", kbps.saturating_mul(2)));
+    }
+}
+
+/// A CRF as the encoder's own number. VideoToolbox counts the other way, up to 100 for the best; its line runs
+/// through the x264 numbers of the levels (see `level_value`).
+fn crf_value(codec: VideoCodec, crf: u32) -> u32 {
+    match codec {
+        VideoCodec::VtH264 | VideoCodec::VtHevc => 129_u32.saturating_sub(3 * crf),
+        _ => crf,
     }
 }
 
@@ -1912,6 +1921,16 @@ mod tests {
             assert!(has_bitrate(&bitrate), "{codec:?} Bitrate: {bitrate:?}");
             let default = quality_of(codec, Quality::Default);
             assert!(cq_flags(&default) <= 1 && !has_bitrate(&default), "{codec:?} Default: {default:?}");
+        }
+    }
+
+    #[test]
+    fn a_lower_crf_is_better_on_videotoolbox_too() {
+        for codec in [VideoCodec::VtH264, VideoCodec::VtHevc] {
+            for (crf, quality) in [(0, "100"), (19, "72"), (23, "60"), (28, "45"), (63, "1")] {
+                let args = quality_of(codec, Quality::Crf(crf));
+                assert!(seq(&args, &["-q:v", quality]), "{codec:?} {crf}: {args:?}");
+            }
         }
     }
 
