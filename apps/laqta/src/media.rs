@@ -239,11 +239,13 @@ impl SwitchingMedia {
 }
 
 impl laqta_ports::Media for SwitchingMedia {
-    /// FFmpeg is made ready for what the native recorder refuses, and after the native recorder failed to start:
+    /// FFmpeg is made ready for what the native recorder refuses, for a fit to a size, and after the native recorder failed to start:
     /// `start` cannot ask for FFmpeg, so recording again does.
     fn prepare(&self, spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
         Box::pin(async move {
-            if self.native_for(&spec).await.is_some() && !self.native_failed.load(Ordering::SeqCst) {
+            // A fit after the stop is FFmpeg's work, and a question then would hold the finished file.
+            let fits = spec.encode.target_size_mb > 0;
+            if !fits && self.native_for(&spec).await.is_some() && !self.native_failed.load(Ordering::SeqCst) {
                 return Ok(());
             }
             let result = self.ffmpeg.prepare(spec).await;
@@ -443,6 +445,19 @@ mod tests {
             assert_eq!(prepared.is_none(), asks, "{backend:?}, takes {takes}");
             assert_eq!(ui.asked.load(Ordering::SeqCst), usize::from(asks), "{backend:?}, takes {takes}");
         }
+    }
+
+    /// The native recorder records, and FFmpeg fits the file to the target size afterwards.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn ffmpeg_is_asked_for_before_a_native_recording_that_is_fitted() {
+        let root = tempfile::tempdir().unwrap();
+        let (ffmpeg, ui) = without_ffmpeg(root.path().to_path_buf());
+        let media = SwitchingMedia::new(Arc::new(ffmpeg), Some(Arc::new(Native { takes: true })), Arc::new(FakeScreenStream::default()));
+        let mut fitted = spec(RecorderBackend::Native);
+        fitted.encode.target_size_mb = 10;
+        assert!(block_on(poll_once(media.prepare(fitted))).is_none(), "it waits for the answer");
+        assert_eq!(ui.asked.load(Ordering::SeqCst), 1);
     }
 
     /// The native recorder takes the recording and cannot start it, and FFmpeg is not here: the recording fails at
