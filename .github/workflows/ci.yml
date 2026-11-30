@@ -130,8 +130,6 @@ jobs:
     timeout-minutes: 90
     env:
       VCPKGRS_TRIPLET: x64-windows-static-md
-      # The LLD that ships with Rust, for the 40 test binaries. Releases keep link.exe.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@v4
       - uses: samypr100/setup-dev-drive@v4
