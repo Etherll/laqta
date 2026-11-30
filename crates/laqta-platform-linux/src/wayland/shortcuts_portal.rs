@@ -1385,7 +1385,7 @@ mod portal_tests {
         async_io::block_on(crate::app_id::register_on(shared.clone()));
         thread::spawn(move || {
             async_io::block_on(crate::app_id::keep_registered(&watch, None, Duration::from_millis(500), async || {
-                crate::app_id::register_on(shared.clone()).await
+                crate::app_id::register_on(shared.clone()).await;
             }))
         });
         thread::sleep(Duration::from_millis(300));
@@ -1531,6 +1531,26 @@ mod portal_tests {
         assert!(shortcuts.serves(&bindings()));
         assert!(!shortcuts.serves(&[]), "other bindings are not served");
         shortcuts.unregister_all();
+        portal.stop();
+    }
+
+    /// The portal had not seen the app's entry yet: screenshots get the app id once it has.
+    #[test]
+    fn a_failed_first_registration_is_made_later() {
+        let Some(bus) = Bus::start("id-later") else { return };
+        let desktop = Arc::new(Desktop::default());
+        let portal = Portal::start(&bus, &desktop);
+        let shared = async_io::block_on(zbus::connection::Builder::address(bus.address.as_str()).build()).expect("connect");
+        assert!(!async_io::block_on(crate::app_id::register_on(shared.clone())));
+        let tries = AtomicUsize::new(0);
+        let register = async || {
+            // Seen by the second try.
+            desktop.entry_found.store(tries.fetch_add(1, Ordering::SeqCst) > 0, Ordering::SeqCst);
+            crate::app_id::register_on(shared.clone()).await
+        };
+        async_io::block_on(crate::app_id::register_later(&[Duration::from_millis(10); 3], register));
+        assert_eq!(desktop.registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(tries.load(Ordering::SeqCst), 2, "no more tries after it worked");
         portal.stop();
     }
 

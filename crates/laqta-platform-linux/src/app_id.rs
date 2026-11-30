@@ -177,14 +177,21 @@ pub fn register(executable: &Path) {
         return;
     };
     let before = portal_owner();
-    future::block_on(registered(ashpd::register_host_app(id.clone())));
+    let done = future::block_on(registered(ashpd::register_host_app(id.clone())));
     // The portal that has the id. One that replaces it before it is watched counts as a restart.
     let known = before.or_else(portal_owner);
     // A portal that restarts has forgotten the id, and would treat screenshots as another app's.
     let spawned = std::thread::Builder::new().name("laqta-portal-id".into()).spawn(move || {
         let watch = async {
+            if !done {
+                // The portal may not have seen a desktop entry that was just written.
+                register_later(&REGISTER_AGAIN, async || registered(ashpd::register_host_app(id.clone())).await).await;
+            }
             let connection = ashpd::zbus::Connection::session().await?;
-            keep_registered(&connection, known, COMES_BACK_WITHIN, async || registered(ashpd::register_host_app(id.clone())).await).await
+            keep_registered(&connection, known, COMES_BACK_WITHIN, async || {
+                registered(ashpd::register_host_app(id.clone())).await;
+            })
+            .await
         };
         if let Err(e) = async_io::block_on(watch) {
             tracing::warn!("a portal restart will not be noticed: {e}");
@@ -192,6 +199,19 @@ pub fn register(executable: &Path) {
     });
     if let Err(e) = spawned {
         tracing::warn!("a portal restart will not be noticed: {e}");
+    }
+}
+
+/// The waits before each new try at a first registration that failed.
+const REGISTER_AGAIN: [Duration; 3] = [Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30)];
+
+/// Runs `register` after each wait until it succeeds.
+pub(crate) async fn register_later(waits: &[Duration], register: impl AsyncFn() -> bool) {
+    for wait in waits {
+        async_io::Timer::after(*wait).await;
+        if register().await {
+            return;
+        }
     }
 }
 
@@ -268,25 +288,27 @@ pub(crate) async fn keep_registered(
 }
 
 /// Registers `APP_ID` for `connection`, which must not have called a portal yet: the portal settles
-/// a connection's id on its first call and keeps it.
-pub(crate) async fn register_on(connection: ashpd::zbus::Connection) {
-    if let Ok(id) = ashpd::AppID::try_from(APP_ID) {
-        registered(ashpd::register_host_app_with_connection(connection, id)).await;
+/// a connection's id on its first call and keeps it. Returns whether it succeeded.
+pub(crate) async fn register_on(connection: ashpd::zbus::Connection) -> bool {
+    match ashpd::AppID::try_from(APP_ID) {
+        Ok(id) => registered(ashpd::register_host_app_with_connection(connection, id)).await,
+        Err(_) => false,
     }
 }
 
-/// Runs a registration within `BUDGET` and logs how it went.
-async fn registered(registration: impl Future<Output = ashpd::Result<()>>) {
+/// Runs a registration within `BUDGET` and logs how it went. Returns whether it succeeded.
+async fn registered(registration: impl Future<Output = ashpd::Result<()>>) -> bool {
     let result = future::or(async { Some(registration.await) }, async {
         async_io::Timer::after(BUDGET).await;
         None
     })
     .await;
-    match result {
+    match &result {
         Some(Ok(())) => tracing::info!("registered with the portals as {APP_ID}"),
         Some(Err(e)) => tracing::warn!("portal app id registration failed: {e}"),
         None => tracing::warn!("portal app id registration timed out"),
     }
+    matches!(result, Some(Ok(())))
 }
 
 #[cfg(test)]
