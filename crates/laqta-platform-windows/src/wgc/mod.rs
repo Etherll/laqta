@@ -60,6 +60,14 @@ pub(crate) struct NativeRecorder;
 
 #[cfg(windows)]
 impl Media for NativeRecorder {
+    /// Refuses the settings `start` would refuse, so the app can get FFmpeg ready instead. The screen and the sound
+    /// source are only known in `start`.
+    fn prepare(&self, spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        let microphone = spec.audio.iter().any(|device| !device.loopback);
+        let result = check(&spec).and_then(|()| if microphone { Err(PortError::Unsupported(SYSTEM_SOUND_ONLY.into())) } else { Ok(()) });
+        Box::pin(std::future::ready(result))
+    }
+
     fn start(
         &self,
         input: RecordingInput,

@@ -152,6 +152,12 @@ pub struct TranscodeSpec {
 }
 
 pub trait Media: Send + Sync {
+    /// Gets what a recording with `spec` needs before `start`: an encoder that is not on this computer is asked for and
+    /// downloaded here, never in `start`. The Recording session calls it before it shows anything on screen, so
+    /// `spec.area` is not set yet and the audio devices and the camera may have no names. It can take minutes;
+    /// dropping the future cancels it.
+    fn prepare(&self, spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>>;
+    /// Starts recording. It is not dropped midway, so it never waits for the user or the network.
     fn start(&self, input: RecordingInput, spec: RecordSpec, output: PathBuf)
     -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>>;
     fn transcode(&self, input: &Path, output: &Path, spec: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>>;

@@ -751,6 +751,9 @@ impl crate::RecordingHandle for FakeHandle {
 }
 
 impl crate::Media for FakeMedia {
+    fn prepare(&self, _spec: laqta_domain::record::RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn start(
         &self,
         _input: crate::RecordingInput,

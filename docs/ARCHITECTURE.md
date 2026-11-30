@@ -55,8 +55,8 @@ internal panel and one 4K external monitor.
   onnxruntime library, the OCR and background-removal models, the FFmpeg process, and the font
   database. The SQLite connection is the exception: it opens at start, so a bad history file
   fails early, and the next call after a release opens it again. Models, onnxruntime and FFmpeg
-  are downloaded on first use through `laqta-http`'s verified fetch. The first-use model and
-  onnxruntime downloads report their progress as toasts.
+  are downloaded on first use through `laqta-http`'s verified fetch. The first-use
+  downloads report their progress as toasts.
 - **Release timers.** Each owner of a lazy resource arms one one-shot release timer while it
   holds the resource (60 s after the last use; 10 s for the loaded models, which are the largest
   and so are held the shortest). With nothing held, no timer exists and the
@@ -272,6 +272,10 @@ ADR 029).
   session fills the backend from the effective task settings of that recording, so a shortcut with
   its own recording section picks its own recorder; the `Media` adapter in `apps/laqta` reads
   `spec.backend` and holds no copy of the setting.
+- Getting the recorder ready comes first, after only an area that isn't drawn: `Media::prepare`
+  asks for and downloads a missing encoder while nothing of the recording is on screen, and a stop
+  or abort cancels it. `Media::start` runs with the border, the bar and the stream open, so it
+  never waits for the user or the network.
 - Inside: region selection through the Region session (for the region area only; the other
   areas use the active window, the custom region or the last area), the countdown, the
   fixed-duration stop, opening a `ScreenStream` on one rect (several selected rects are
@@ -313,7 +317,7 @@ instead of checking flags (ADR 018).
 | `HoverSource` | Win32 + UI Automation (Windows); X11; sway and KWin (Wayland). AT-SPI elements wrap every Linux backend | Region session tests | Region session |
 | `Overlay` | GPUI | Region session tests | Region session |
 | `EditorHost` (opens the annotation editor after capture) | GPUI | Task tests | Task |
-| `Media` (record a stream, transcode a file) | FFmpeg (`laqta-media`), the native Windows recorder (Windows.Graphics.Capture, in `laqta-platform-windows`) | Recording session tests | Recording session, windowed tools |
+| `Media` (get the recorder ready, record a stream, transcode a file) | FFmpeg (`laqta-media`), the native Windows recorder (Windows.Graphics.Capture, in `laqta-platform-windows`) | Recording session tests | Recording session, windowed tools |
 | `Destination`, `Shortener`, `Sharer` | one per host in `laqta-upload` | Task tests (`Sharer` has none yet) | Task |
 | `Uploaders` (look up hosts by id, download a URL) | `laqta-upload` | Task tests | Task, dispatcher |
 | `Prompt` (ask for text, choose from a list, show text, confirm; also the file and folder pickers, the after-capture and before-upload windows, and the save dialog) | GPUI | Task tests | Task, `laqta-upload` |

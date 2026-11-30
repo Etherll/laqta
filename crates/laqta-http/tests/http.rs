@@ -239,6 +239,46 @@ fn fetch_verified_stops_when_cancelled() {
 }
 
 #[test]
+fn a_dropped_download_leaves_no_partial_file() {
+    let _serial = serial();
+    // A server that sends part of the body and then nothing: the transfer is still running when it is dropped.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/model.bin", listener.local_addr().expect("address"));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        let _ = socket.read(&mut [0; 4096]);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nthe first bytes").expect("write");
+        let _ = held.recv();
+    });
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("model.bin");
+    let (reports, progress) = recorder();
+
+    let expected = "0".repeat(64);
+    let mut download = Box::pin(fetch_verified(&url, &dest, &expected, progress, Arc::new(AtomicBool::new(false))));
+    assert!(block_on(futures_lite::future::poll_once(&mut download)).is_none());
+    let until = |done: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    assert!(until(&|| !reports.lock().unwrap_or_else(PoisonError::into_inner).is_empty()), "the transfer started");
+    assert!(part_left(&dest), "the partial file is there while it runs");
+
+    drop(download);
+
+    assert!(until(&|| !part_left(&dest)), "the partial file is removed");
+    assert!(!dest.exists());
+    drop(release);
+    server.join().expect("server");
+}
+
+#[test]
 fn run_computes_its_output_on_the_runtime_thread() {
     let _serial = serial();
     // The future must be Send and 'static so SFTP and the loopback listener can hand it over.

@@ -50,6 +50,11 @@ impl FfmpegMedia {
 }
 
 impl Media for FfmpegMedia {
+    /// Nothing to get: the binaries are already here.
+    fn prepare(&self, _spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn start(
         &self,
         input: RecordingInput,

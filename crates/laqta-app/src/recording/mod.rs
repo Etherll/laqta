@@ -1,4 +1,5 @@
-//! The Recording session (ARCHITECTURE §2.2 and §4.4). A start action picks the area (a drawn region, the active
+//! The Recording session (ARCHITECTURE §2.2 and §4.4). A start action gets the recorder ready (`Media::prepare`, which
+//! may download the encoder, so nothing is on screen yet; an area that is not drawn is taken before it), picks the area (a drawn region, the active
 //! window, the custom region or the last recording's area), counts down, opens the screen stream and starts the
 //! encoder. A driver future (`drive.rs`) then owns the encoder: it takes pause, resume, stop and abort commands,
 //! ticks every second, and watches the encoder. The finished file goes to Task.
@@ -9,8 +10,8 @@
 //! After the claim, every start ends in a `RecordingFailed` or a running recording, and the slot is always freed.
 //! `RecordingStarted` comes as soon as the countdown is over, before the stream opens: it is the event that closes the
 //! countdown window, which must be gone before anything is captured. A start that fails after it ends in
-//! `RecordingFailed`. A stop or abort that arrives while the area is chosen or the stream opens (a portal dialog nobody
-//! answers) cancels that step instead of waiting for it.
+//! `RecordingFailed`. A stop or abort that arrives while the recorder is prepared, the area is chosen or the stream
+//! opens (a portal dialog nobody answers) cancels that step instead of waiting for it.
 
 mod drive;
 
@@ -154,8 +155,8 @@ impl App {
         Some(id)
     }
 
-    /// Chooses the area, counts down, opens the stream and starts the encoder. `None` means a stop or abort arrived
-    /// first, so nothing started.
+    /// Gets the recorder ready, draws the area, counts down, opens the stream and starts the encoder. `None` means a
+    /// stop or abort arrived first, so nothing started.
     async fn begin(
         &self,
         id: TaskId,
@@ -165,20 +166,50 @@ impl App {
         ts: TaskSettings,
     ) -> Result<Option<Live>, AppError> {
         let (codec, fps) = if gif { (ts.recording.gif_codec, ts.recording.gif_fps) } else { (ts.recording.codec, ts.recording.fps) };
-        // Whether the area is drawn, so a stop while choosing has an overlay of this recording's to close.
+        // Whether the area is drawn: a stop while choosing then has an overlay of this recording's to close.
         let draws = match area {
             Area::Region => true,
             Area::LastRecording => self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner).is_none(),
             Area::ActiveWindow | Area::CustomRegion => false,
         };
-        let Some(chosen) = unless_stopped(&mut commands, self.choose_area(area, &ts)).await else {
-            // Dropping the choice leaves a drawn area's overlay open.
-            if draws {
-                self.ports.overlay.close();
-            }
+        // An area that is not drawn is the one at the moment of the request, so it is taken before the wait below; a
+        // recording with none (no custom region is set) ends here, with nothing downloaded.
+        let known = if draws {
+            None
+        } else {
+            let Some(chosen) = unless_stopped(&mut commands, self.choose_area(area, &ts)).await else {
+                return Ok(None);
+            };
+            Some(chosen?)
+        };
+        // While nothing is on screen: it may download the encoder, which takes minutes.
+        let mut spec = RecordSpec {
+            area: PhysRect::default(),
+            codec,
+            fps,
+            quality: ts.recording.quality,
+            show_cursor: ts.recording.show_cursor,
+            audio: requested_audio(&ts),
+            custom_args: ts.recording.custom_args.clone(),
+            camera: ts.recording.camera.enabled.then(|| ts.recording.camera.clone()),
+            gif_max_width: ts.recording.gif_max_width,
+            backend: ts.recording.backend,
+        };
+        let Some(prepared) = unless_stopped(&mut commands, self.ports.media.prepare(spec.clone())).await else {
             return Ok(None);
         };
-        let rect = chosen?;
+        prepared.map_err(AppError::from)?;
+        let rect = match known {
+            Some(rect) => rect,
+            None => {
+                let Some(chosen) = unless_stopped(&mut commands, self.choose_area(area, &ts)).await else {
+                    // Dropping the choice leaves a drawn area's overlay open.
+                    self.ports.overlay.close();
+                    return Ok(None);
+                };
+                chosen?
+            }
+        };
         if stop_requested(&mut commands) {
             return Ok(None);
         }
@@ -254,18 +285,9 @@ impl App {
             self.ports.spawner.run_blocking(Box::new(move || drop(input))).await;
             return Ok(None);
         }
-        let spec = RecordSpec {
-            area: rect,
-            codec,
-            fps,
-            quality: ts.recording.quality,
-            show_cursor: ts.recording.show_cursor,
-            audio: devices,
-            custom_args: ts.recording.custom_args.clone(),
-            camera: self.camera(&ts).await,
-            gif_max_width: ts.recording.gif_max_width,
-            backend: ts.recording.backend,
-        };
+        spec.area = rect;
+        spec.audio = devices;
+        spec.camera = self.camera(&ts).await;
         let handle = self.ports.media.start(input, spec, output.clone()).await.map_err(AppError::from)?;
         if stop_requested(&mut commands) {
             // The stop came while the encoder started. It is not dropped midway; it is stopped here, and its file goes.
@@ -331,17 +353,14 @@ impl App {
         selection.rects.into_iter().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no area was selected".to_owned()))
     }
 
-    /// The audio inputs the settings ask for: the microphone (its name from the stream's device list) and the
-    /// system sound.
+    /// The audio inputs the settings ask for, the microphone with its name from the stream's device list.
     async fn audio_devices(&self, ts: &TaskSettings) -> Vec<AudioDevice> {
-        let mut devices = Vec::new();
-        if let Some(id) = ts.recording.microphone.as_deref().filter(|id| !id.is_empty()) {
+        let mut devices = requested_audio(ts);
+        if let Some(microphone) = devices.iter_mut().find(|device| !device.loopback) {
             let listed = self.ports.stream.audio_devices().await.unwrap_or_default();
-            let name = listed.into_iter().find(|device| device.id == id).map_or_else(|| id.to_owned(), |device| device.name);
-            devices.push(AudioDevice { id: id.to_owned(), name, loopback: false });
-        }
-        if ts.recording.record_system_audio {
-            devices.push(AudioDevice { id: LOOPBACK.to_owned(), name: LOOPBACK.to_owned(), loopback: true });
+            if let Some(found) = listed.into_iter().find(|device| device.id == microphone.id) {
+                microphone.name = found.name;
+            }
         }
         devices
     }
@@ -400,6 +419,18 @@ impl App {
         }
         self.emit(TaskEvent::RecordingFailed { id, error, partial });
     }
+}
+
+/// The microphone and the system sound, as the settings ask for them. The microphone's name is its id.
+fn requested_audio(ts: &TaskSettings) -> Vec<AudioDevice> {
+    let mut devices = Vec::new();
+    if let Some(id) = ts.recording.microphone.as_deref().filter(|id| !id.is_empty()) {
+        devices.push(AudioDevice { id: id.to_owned(), name: id.to_owned(), loopback: false });
+    }
+    if ts.recording.record_system_audio {
+        devices.push(AudioDevice { id: LOOPBACK.to_owned(), name: LOOPBACK.to_owned(), loopback: true });
+    }
+    devices
 }
 
 /// The area with an even width and height: an odd side loses its last pixel. An area with a zero side is an error.

@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+async-lock.workspace = true
 futures-lite.workspace = true
 futures-channel.workspace = true
 lzma-rs.workspace = true

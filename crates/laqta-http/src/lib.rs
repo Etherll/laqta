@@ -142,7 +142,7 @@ async fn send_request(request: Request, progress: Option<Progress>) -> Result<Re
 /// (lowercase hex, `sha256_hex`) matches. On a mismatch the download is deleted and `Checksum` is
 /// returned. `cancel` is polled between chunks and while waiting for data; a cancelled download
 /// returns `Cancelled`. A download that receives no data for 60 s returns `Timeout`. Dropping the
-/// future also stops the transfer and leaves `<dest>.part` behind.
+/// future also stops the transfer and removes `<dest>.part`.
 pub async fn fetch_verified(
     url: &str,
     dest: &Path,
