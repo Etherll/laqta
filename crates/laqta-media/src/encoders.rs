@@ -1,6 +1,6 @@
 //! Which encoders this machine can run (ADR 018). Each candidate runs once with the encoder arguments a
 //! recording would use, at its output size and rate, and the first that finishes in time wins. Outcomes are
-//! kept, refusals for a while, so the settings page and each recording do not run the same check again.
+//! kept for a while, so the settings page and each recording do not run the same check again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,8 @@ use crate::ffmpeg_command;
 
 /// How long one check may run before it is killed and its encoder counts as refused.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
-/// How long a refusal is kept. It can pass: a busy GPU, a full set of encoder sessions, a driver update.
-const REFUSAL_KEPT: Duration = Duration::from_secs(60);
+/// How long an outcome is kept. Either can change: a busy GPU, a full set of encoder sessions, a driver update.
+const OUTCOME_KEPT: Duration = Duration::from_secs(60);
 /// How often a running check is looked at.
 const POLL: Duration = Duration::from_millis(20);
 /// The folder whose `renderD<number>` entries are the VA-API render nodes.
@@ -57,6 +57,8 @@ enum Outcome {
 pub(crate) struct Encoders {
     /// How long one check may run before it is killed.
     limit: Duration,
+    /// How long an outcome is kept.
+    kept: Duration,
     /// Checked outcomes, refusals included. Locked only for a lookup or an insert, never while FFmpeg runs.
     outcomes: Mutex<HashMap<ProbeKey, (Outcome, Instant)>>,
     /// The render node each VA-API encoder last ran on, whatever the size it was checked at.
@@ -65,7 +67,7 @@ pub(crate) struct Encoders {
 
 impl Encoders {
     pub(crate) fn new() -> Self {
-        Encoders { limit: PROBE_LIMIT, outcomes: Mutex::default(), nodes: Mutex::default() }
+        Encoders { limit: PROBE_LIMIT, kept: OUTCOME_KEPT, outcomes: Mutex::default(), nodes: Mutex::default() }
     }
 
     /// The first of `candidates` that runs `spec` on `host`, with `nodes` as the VA-API render nodes to try.
@@ -105,7 +107,7 @@ impl Encoders {
     fn outcome(&self, ffmpeg: &Path, nodes: &[String], codec: VideoCodec, spec: &RecordSpec) -> Result<Outcome, PortError> {
         let key = ProbeKey::new(codec, spec);
         if let Some((found, at)) = locked(&self.outcomes).get(&key)
-            && (*found != Outcome::Refused || at.elapsed() < REFUSAL_KEPT)
+            && at.elapsed() < self.kept
         {
             return Ok(found.clone());
         }
@@ -249,7 +251,7 @@ mod tests {
     fn a_hung_check_is_killed_at_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         let ffmpeg = fake_ffmpeg(dir.path(), "exec sleep 30");
-        let cache = Encoders { limit: Duration::from_millis(200), outcomes: Mutex::default(), nodes: Mutex::default() };
+        let cache = Encoders { limit: Duration::from_millis(200), ..Encoders::new() };
         let started = Instant::now();
         let result = cache.pick(&ffmpeg, Host::Linux, &[], &[VideoCodec::X264], &spec(VideoCodec::X264));
         assert!(matches!(result, Err(PortError::Unsupported(_))), "{result:?}");
@@ -314,6 +316,20 @@ mod tests {
         let crf = RecordSpec { quality: Quality::Crf(20), ..s };
         cache.pick(&ffmpeg, Host::Linux, &[], &[VideoCodec::X264], &crf).unwrap();
         assert_eq!(runs(&count), 2);
+    }
+
+    /// Another program can take the GPU's encoder after it worked here.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_that_worked_is_checked_again_after_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = dir.path().join("busy");
+        let ffmpeg = fake_ffmpeg(dir.path(), &format!("test ! -e '{}'", busy.display()));
+        let cache = Encoders { kept: Duration::ZERO, ..Encoders::new() };
+        let pick = || cache.pick(&ffmpeg, Host::Linux, &[], &[VideoCodec::Nvenc], &spec(VideoCodec::Nvenc));
+        assert_eq!(pick().unwrap(), VideoCodec::Nvenc);
+        std::fs::write(&busy, b"").unwrap();
+        assert!(matches!(pick(), Err(PortError::Unsupported(_))));
     }
 
     #[cfg(unix)]
