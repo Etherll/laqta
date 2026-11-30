@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use laqta_domain::record::{Quality, RecordSpec, VideoCodec};
+use laqta_domain::record::{Effort, EncodeOptions, GifDither, HwVendor, Quality, QualityLevel, RecordSpec, VideoCodec, VideoFormat};
 use laqta_ports::recording::{OsScreen, TranscodeSpec};
 
 /// Every run starts with these: overwrite the output, and print only errors.
@@ -15,10 +15,12 @@ const SEGMENT_FORMAT: &str = "matroska";
 /// header (checked with ffmpeg 9.0.2 on a SIGKILL after 2 s).
 const CLUSTER_MS: &str = "500";
 /// The VAAPI render node used when none is configured.
-const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
-/// VP8 and VP9 without a set quality use constant-quality CRF with `-b:v 0`.
+pub(crate) const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+/// VP8 and VP9 without a set quality use this CRF.
 const VPX_DEFAULT_CRF: u8 = 30;
-const AUDIO_BITRATE: &str = "192k";
+/// VP8 has no pure constant quality: its CRF is a floor under this bitrate. With `-b:v 0`, which VP9
+/// wants, VP8 starves the picture (luma SSIM 0.95, checked with ffmpeg 9.1).
+const VP8_CEILING: &str = "20M";
 /// Colour tags written on the video stream of the encoders `bt709` names. Screen frames are Rec. 709
 /// (sRGB primaries), but FFmpeg leaves them unset, so players guess from the frame size and some
 /// pick BT.601, which shifts colours.
@@ -88,17 +90,18 @@ pub enum AudioInputDesc {
 }
 
 /// The recording command for one segment, for the host this build runs on. Windows captures with
-/// `ddagrab`. Use `record_args_on` to pick the `gdigrab` fallback or another host.
+/// `ddagrab`. Use `record_args_on` to pick the `gdigrab` fallback, another host, or another VA-API node.
 pub fn record_args(spec: &RecordSpec, video: &VideoInputDesc, audio: &[AudioInputDesc], output: &Path) -> Vec<String> {
-    record_args_on(Host::current(), WindowsCapture::Ddagrab, spec, video, audio, output)
+    record_args_on(Host::current(), WindowsCapture::Ddagrab, VAAPI_DEVICE, spec, video, audio, output)
 }
 
-/// The recording command for `host`, with the given Windows capture tool. A stdin input (raw frames
-/// or PCM) ends with EOF, so `-shortest` is added, and `amix` ends with the shortest input. At most
-/// one input may use stdin.
+/// The recording command for `host`, with the given Windows capture tool and VA-API render node. A stdin
+/// input (raw frames or PCM) ends with EOF, so `-shortest` is added, and `amix` ends with the shortest
+/// input. At most one input may use stdin.
 pub fn record_args_on(
     host: Host,
     capture: WindowsCapture,
+    vaapi: &str,
     spec: &RecordSpec,
     video: &VideoInputDesc,
     audio: &[AudioInputDesc],
@@ -110,30 +113,53 @@ pub fn record_args_on(
     let stdin_fed = stdin_fed(video, audio);
     let mut a = Argv::default();
     a.flag(&COMMON);
-    device_options(&mut a, codec, video, capture);
+    device_options(&mut a, codec, video, capture, vaapi);
     video_input(&mut a, spec, video, capture);
     for input in audio {
         audio_input(&mut a, host, input);
     }
+    let skip = skips_unchanged(spec, video, audio);
+    // Input 0 is the screen, unless the graph makes it.
+    let screen = screen_source(spec, video, capture);
+    let first_audio = usize::from(screen.is_none());
     let camera = spec.camera.as_ref().filter(|c| c.enabled && camera_device(host, c).is_some());
     if let Some(cam) = camera {
         camera_input(&mut a, host, cam);
-        let index = 1 + audio.len();
-        a.flag(&["-filter_complex"]).push(camera_graph(spec, cam, index, &input_filters(video, capture), codec));
+        let index = first_audio + audio.len();
+        let screen = screen.map_or_else(|| "[0:v]".to_owned(), |source| format!("{source},"));
+        a.flag(&["-filter_complex"]).push(camera_graph(spec, cam, &screen, index, video, capture, skip));
         a.flag(&["-map", "[vout]"]);
+    } else if let Some(source) = screen {
+        let filters = screen_filters(spec, video, capture, skip).join(",");
+        a.flag(&["-filter_complex"]).push(format!("{source},{filters}[vout]")).flag(&["-map", "[vout]"]);
     } else {
-        let filters: Vec<&str> = input_filters(video, capture).into_iter().chain(codec_filters(codec)).collect();
+        let filters = screen_filters(spec, video, capture, skip);
         if !filters.is_empty() {
             a.opt("-vf", filters.join(","));
         }
         a.flag(&["-map", "0:v"]);
     }
-    map_audio(&mut a, audio.len(), stdin_fed);
-    encoder(&mut a, codec, spec.quality);
+    map_audio(&mut a, first_audio, audio.len(), stdin_fed);
+    encoder(&mut a, codec, spec.quality, &spec.encode, gop_frames(spec));
     if !audio.is_empty() {
-        audio_encoder(&mut a, codec);
+        audio_encoder(&mut a, codec, spec.encode.audio_kbps, spec.encode.audio_mono);
     }
-    if stdin_fed && !audio.is_empty() {
+    if skip {
+        // Dropped frames leave gaps in time, so the frame rate of the file varies.
+        a.flag(&["-fps_mode", "vfr"]);
+        // `-g` counts frames, and fewer frames are left.
+        if spec.encode.keyframe_secs > 0 {
+            a.opt("-force_key_frames", format!("expr:gte(t,n_forced*{})", spec.encode.keyframe_secs));
+            // These make plain I-frames of forced keyframes otherwise, which no player can seek to.
+            match codec.vendor() {
+                Some(HwVendor::Nvenc) => a.flag(&["-forced-idr", "1"]),
+                Some(HwVendor::Amf | HwVendor::Qsv) => a.flag(&["-forced_idr", "1"]),
+                _ => &mut a,
+            };
+        }
+    }
+    // With skipped frames the recording ends without it (see `skips_unchanged`).
+    if stdin_fed && !audio.is_empty() && !skip {
         a.flag(&["-shortest"]);
         // PCM on a pipe of its own arrives in real time beside the frames. `-shortest` holds
         // output back (10 s by default) while the video encoder is behind, and FFmpeg then stops
@@ -151,20 +177,37 @@ pub fn record_args_on(
 }
 
 /// The command that converts a finished file: a transcode, a trim, a scale, or a single thumbnail
-/// frame. With no codec named, the output's extension picks one (see `codec_for_extension`).
+/// frame. With no codec named, the output's extension picks one (see `codec_for_extension`). A
+/// transcode with `fit` runs at the fitted bitrate, height and audio rate.
 pub fn transcode_args(spec: &TranscodeSpec, input: &Path, output: &Path) -> Vec<String> {
+    transcode_run(spec, input, output, None)
+}
+
+/// One run of a two-pass transcode (see `two_pass`). Pass 1 writes its analysis to the pass log `log`, a
+/// bare file name in the working directory (x265 splits its parameters at the colon of a Windows path),
+/// and no output. Pass 2 reads the log and writes `output`. Both take the same settings, and the caller
+/// removes the log afterwards.
+pub fn transcode_pass_args(spec: &TranscodeSpec, input: &Path, output: &Path, log: &str, pass: u8) -> Vec<String> {
+    transcode_run(spec, input, output, Some((pass, log)))
+}
+
+/// Whether a transcode that fits a size runs two passes with this codec. The others run one pass at the fitted bitrate.
+pub fn two_pass(codec: VideoCodec) -> bool {
+    matches!(codec, VideoCodec::X264 | VideoCodec::X265 | VideoCodec::Vp8 | VideoCodec::Vp9)
+}
+
+fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option<(u8, &str)>) -> Vec<String> {
     let codec = transcode_codec(spec, output);
-    let input = input.to_string_lossy().into_owned();
-    let output = output.to_string_lossy().into_owned();
+    let first_pass = matches!(pass, Some((1, _)));
     let mut a = Argv::default();
     a.flag(&COMMON);
-    if codec == VideoCodec::Vaapi {
+    if codec.vendor() == Some(HwVendor::Vaapi) {
         a.flag(&["-vaapi_device", VAAPI_DEVICE]);
     }
     if let Some(start) = spec.start_secs {
         a.opt("-ss", seconds(start));
     }
-    a.flag(&["-i"]).push(input);
+    a.flag(&["-i"]).push(input.to_string_lossy().into_owned());
     if spec.single_frame {
         if let Some(width) = spec.width {
             a.opt("-vf", scale(width));
@@ -175,12 +218,42 @@ pub fn transcode_args(spec: &TranscodeSpec, input: &Path, output: &Path) -> Vec<
     } else {
         // A file from elsewhere keeps its own colour description: no BT.709 conversion or tags, which
         // are for Laqta's own RGB screen frames.
-        let filters: Vec<String> = spec.width.map(scale).into_iter().chain(pixel_filters(codec).into_iter().map(String::from)).collect();
+        let mut filters: Vec<String> = spec.width.map(scale).into_iter().collect();
+        if let Some(height) = spec.fit.as_ref().and_then(|fit| fit.height) {
+            filters.push(format!("scale=-2:{height}:flags=lanczos"));
+        }
+        filters.extend(pixel_filters(codec).into_iter().map(String::from));
         if !filters.is_empty() {
             a.opt("-vf", filters.join(","));
         }
-        video_encoder(&mut a, codec, spec.quality);
-        audio_encoder(&mut a, codec);
+        // A fit transcode runs at the fitted bitrate; otherwise at the spec's quality.
+        let quality = spec.fit.as_ref().map_or(spec.quality, |fit| Quality::Bitrate(fit.video_kbps));
+        // A fit is made once and nothing waits on a frame, so the encoder takes its time.
+        let effort = if spec.fit.is_some() { Effort::Smaller } else { Effort::Balanced };
+        video_encoder(&mut a, codec, quality, &EncodeOptions { effort, ..EncodeOptions::default() }, 0);
+        match pass {
+            // libx265 reads no `-pass`.
+            Some((pass, log)) if codec == VideoCodec::X265 => {
+                a.opt("-x265-params", format!("pass={pass}:stats={log}"));
+            }
+            Some((pass, log)) => {
+                a.opt("-pass", pass).opt("-passlogfile", log);
+            }
+            None => {}
+        }
+        if spec.fit.is_some() && matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
+            // The last one counts: libvpx refuses a second pass in real time.
+            a.flag(&["-deadline", "good"]);
+        }
+        if spec.fit.is_some() && !first_pass {
+            mp4_flags(&mut a, codec, output);
+        }
+        if first_pass {
+            a.flag(&["-an"]);
+        } else {
+            let audio_kbps = spec.fit.as_ref().map_or(EncodeOptions::default().audio_kbps, |fit| fit.audio_kbps);
+            audio_encoder(&mut a, codec, audio_kbps, false);
+        }
         if let Some(fps) = spec.fps {
             a.opt("-r", fps);
         }
@@ -188,10 +261,15 @@ pub fn transcode_args(spec: &TranscodeSpec, input: &Path, output: &Path) -> Vec<
     if let Some(duration) = spec.duration_secs.filter(|_| !spec.single_frame) {
         a.opt("-t", seconds(duration));
     }
+    if first_pass {
+        // The analysis run writes no file, and leaves out the extra arguments, which are for the output.
+        a.flag(&["-f", "null", "-"]);
+        return a.finish();
+    }
     for arg in split_args(&spec.extra_args) {
         a.push(arg);
     }
-    a.push(output);
+    a.push(output.to_string_lossy().into_owned());
     a.finish()
 }
 
@@ -257,21 +335,23 @@ fn gif_prefilter(spec: &TranscodeSpec) -> String {
 /// Converts a lossless intermediate to a WebP or APNG animation in one run. Any other codec falls
 /// back to APNG. Both stream: their memory stays flat with the clip's length. A GIF is two runs
 /// instead (`palette_args`, then `paletteuse_args`). The container is named, so `output` may carry
-/// any extension (the recorder writes to a `.part` name first).
-pub fn animation_args(codec: VideoCodec, input: &Path, output: &Path) -> Vec<String> {
-    let input = input.to_string_lossy().into_owned();
-    let output = output.to_string_lossy().into_owned();
+/// any extension (the recorder writes to a `.part` name first). `gif_max_width` scales the animation
+/// (see `gif_scale_width`), and `webp_quality` sets a WebP's quality.
+pub fn animation_args(spec: &RecordSpec, input: &Path, output: &Path) -> Vec<String> {
     let mut a = Argv::default();
-    a.flag(&COMMON).flag(&["-i"]).push(input);
-    match codec {
+    a.flag(&COMMON).flag(&["-i"]).push(input.to_string_lossy().into_owned());
+    if let Some(width) = gif_scale_width(spec) {
+        a.opt("-vf", gif_scale(width));
+    }
+    match spec.codec {
         VideoCodec::WebP => {
-            a.flag(&["-c:v", "libwebp_anim", "-loop", "0", "-lossless", "0", "-q:v", "75", "-f", "webp"]);
+            a.flag(&["-c:v", "libwebp_anim", "-loop", "0", "-lossless", "0"]).opt("-q:v", spec.encode.webp_quality).flag(&["-f", "webp"]);
         }
         _ => {
             a.flag(&["-plays", "0", "-f", "apng"]);
         }
     }
-    a.push(output);
+    a.push(output.to_string_lossy().into_owned());
     a.finish()
 }
 
@@ -296,40 +376,90 @@ fn gif_filters(fps: u32, scale_to: Option<u32>) -> String {
 }
 
 /// The first GIF run: one palette for the whole clip, written as a single-frame PNG. `palettegen`
-/// keeps only a histogram, so the clip is not held in memory. `scale_to` is `gif_scale_width`; the second run
-/// (`paletteuse_args`) must get the same value.
-pub fn palette_args(input: &Path, fps: u32, scale_to: Option<u32>, output: &Path) -> Vec<String> {
+/// keeps only a histogram, so the clip is not held in memory. The colour count comes from `spec`
+/// (`gif_colors`, 256 by default), and the width from `gif_scale_width`. The second run
+/// (`paletteuse_args`) takes the same `spec`.
+pub fn palette_args(input: &Path, spec: &RecordSpec, output: &Path) -> Vec<String> {
+    let colours = match spec.encode.gif_colors {
+        256 => String::new(),
+        count => format!("max_colors={count}:"),
+    };
     let mut a = Argv::default();
     a.flag(&COMMON).flag(&["-i"]).push(input.to_string_lossy().into_owned());
-    a.opt("-vf", format!("{},palettegen=stats_mode=diff", gif_filters(fps, scale_to)));
+    a.opt("-vf", format!("{},palettegen={colours}stats_mode=diff", gif_filters(spec.fps, gif_scale_width(spec))));
     a.flag(&["-update", "1"]).push(output.to_string_lossy().into_owned());
     a.finish()
 }
 
-/// The second GIF run: maps `input` through the palette in `palette`. One graph with `split`
-/// feeding both `palettegen` and `paletteuse` would buffer every frame (about 9 MB each at
+/// The second GIF run: maps `input` through the palette in `palette`, dithered as `spec` asks. One graph
+/// with `split` feeding both `palettegen` and `paletteuse` would buffer every frame (about 9 MB each at
 /// 1920x1188); two runs keep the memory flat. The container is named, so `output` may carry any
-/// extension. `scale_to` is the same value the palette run got.
-pub fn paletteuse_args(input: &Path, palette: &Path, fps: u32, scale_to: Option<u32>, output: &Path) -> Vec<String> {
+/// extension.
+pub fn paletteuse_args(input: &Path, palette: &Path, spec: &RecordSpec, output: &Path) -> Vec<String> {
     let mut a = Argv::default();
     a.flag(&COMMON).flag(&["-i"]).push(input.to_string_lossy().into_owned());
     a.flag(&["-i"]).push(palette.to_string_lossy().into_owned());
     // `diff_mode=rectangle` redraws only the changed rectangle of each frame, which keeps a mostly still screen small.
     a.opt(
         "-filter_complex",
-        format!("[0:v]{}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle", gif_filters(fps, scale_to)),
+        format!(
+            "[0:v]{}[x];[x][1:v]paletteuse={}:diff_mode=rectangle",
+            gif_filters(spec.fps, gif_scale_width(spec)),
+            gif_dither(spec.encode.gif_dither)
+        ),
     );
     a.flag(&["-f", "gif"]).push(output.to_string_lossy().into_owned());
     a.finish()
 }
 
-/// Joins the segments in `list` (a file of `file '<name>'` lines in the same folder) into `output`.
-/// `format` names the container when it is not the extension of `output`.
-pub fn concat_args(list: &str, output: &str, format: Option<&str>) -> Vec<String> {
+/// The `paletteuse` option for a GIF recording's dither. Bayer is the default.
+fn gif_dither(dither: GifDither) -> &'static str {
+    match dither {
+        GifDither::None => "dither=none",
+        GifDither::Bayer => "dither=bayer:bayer_scale=5",
+        GifDither::FloydSteinberg => "dither=floyd_steinberg",
+    }
+}
+
+/// `mp4_tags` when `output` is an MP4.
+fn mp4_flags(a: &mut Argv, codec: VideoCodec, output: &Path) {
+    if output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
+        mp4_tags(a, Some(codec));
+    }
+}
+
+/// The MP4 index at the front, so the file plays while it is still being read, and the HEVC tag Apple
+/// players and browsers need.
+fn mp4_tags(a: &mut Argv, codec: Option<VideoCodec>) {
+    a.flag(&["-movflags", "+faststart"]);
+    if codec.and_then(VideoCodec::format) == Some(VideoFormat::Hevc) {
+        a.flag(&["-tag:v", "hvc1"]);
+    }
+}
+
+/// Whether the user's own arguments choose the video encoder, so the recording may not hold its codec.
+pub fn overrides_video_codec(custom_args: &str) -> bool {
+    split_args(custom_args)
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-c" | "-codec" | "-vcodec") || arg.starts_with("-c:v") || arg.starts_with("-codec:v"))
+}
+
+/// Joins the segments in `list` (a file of `file '<name>'` lines in the same folder) into `output`, which
+/// holds `codec`. `format` names the container when it is not the extension of `output`. An MP4 gets its
+/// index at the front (`+faststart`), so it can play while it is still being read. HEVC in an MP4 is
+/// tagged `hvc1`, which Apple players and browsers need. Matroska has no such tag. Without a `codec` nothing is tagged.
+pub fn concat_args(list: &str, output: &str, format: Option<&str>, codec: Option<VideoCodec>) -> Vec<String> {
+    let mp4 = match format {
+        Some(format) => format == "mp4",
+        None => Path::new(output).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+    };
     let mut a = Argv::default();
     a.flag(&COMMON).flag(&["-f", "concat", "-safe", "0", "-i"]).push(list).flag(&["-c", "copy"]);
     if let Some(format) = format {
         a.flag(&["-f", format]);
+    }
+    if mp4 {
+        mp4_tags(&mut a, codec);
     }
     a.push(output);
     a.finish()
@@ -454,38 +584,64 @@ pub fn stdin_fed(video: &VideoInputDesc, audio: &[AudioInputDesc]) -> bool {
         || audio.iter().any(|input| matches!(input, AudioInputDesc::Pcm { pipe, .. } if pipe == "-"))
 }
 
-/// Options that must come before the inputs: the D3D11 device for `ddagrab`, and the VAAPI device.
-fn device_options(a: &mut Argv, codec: VideoCodec, video: &VideoInputDesc, capture: WindowsCapture) {
+/// Options that must come before the inputs: the D3D11 device for `ddagrab`, and the VA-API device
+/// for every VAAPI encoder (the transcode path uses the same device).
+fn device_options(a: &mut Argv, codec: VideoCodec, video: &VideoInputDesc, capture: WindowsCapture, vaapi: &str) {
     if let (VideoInputDesc::Target(OsScreen::Windows { adapter_index, .. }), WindowsCapture::Ddagrab) = (video, capture) {
         a.opt("-init_hw_device", format!("d3d11va=dx:{adapter_index}")).flag(&["-filter_hw_device", "dx"]);
+        // FFmpeg hands the only device of a type to an encoder that can use one, and NVENC or AMF then opens on
+        // the display's GPU, which can be another maker's. With two, the encoder finds its own GPU, as it did
+        // in the encoder check.
+        a.opt("-init_hw_device", format!("d3d11va=unused:{adapter_index}"));
     }
-    if codec == VideoCodec::Vaapi {
-        a.flag(&["-vaapi_device", VAAPI_DEVICE]);
+    if codec.vendor() == Some(HwVendor::Vaapi) {
+        a.flag(&["-vaapi_device"]).push(vaapi);
+    }
+}
+
+/// The `ddagrab` filter that captures the screen. Empty for a screen that is not a Windows one.
+fn ddagrab(spec: &RecordSpec, video: &VideoInputDesc) -> String {
+    let VideoInputDesc::Target(OsScreen::Windows { output_index, offset_x, offset_y, width, height, .. }) = video else {
+        return String::new();
+    };
+    let cursor = u8::from(spec.show_cursor);
+    format!(
+        "ddagrab=output_idx={output_index}:framerate={}:offset_x={offset_x}:offset_y={offset_y}:video_size={width}x{height}:draw_mouse={cursor}",
+        spec.fps
+    )
+}
+
+/// The filter that makes the screen inside the filter graph, for a monitor on a second GPU. `-filter_hw_device` only
+/// reaches filters there: as a `lavfi` input `ddagrab` always captures from the first GPU, so it would record another
+/// monitor or fail. Every other screen is an input, `None` here.
+fn screen_source(spec: &RecordSpec, video: &VideoInputDesc, capture: WindowsCapture) -> Option<String> {
+    match (video, capture) {
+        (VideoInputDesc::Target(OsScreen::Windows { adapter_index: 1.., .. }), WindowsCapture::Ddagrab) => Some(ddagrab(spec, video)),
+        _ => None,
     }
 }
 
 fn video_input(a: &mut Argv, spec: &RecordSpec, video: &VideoInputDesc, capture: WindowsCapture) {
+    if screen_source(spec, video, capture).is_some() {
+        return;
+    }
     let cursor = if spec.show_cursor { "1" } else { "0" };
     let fps = spec.fps;
     match video {
-        VideoInputDesc::Target(OsScreen::Windows { output_index, offset_x, offset_y, width, height, desktop_x, desktop_y, .. }) => {
-            match capture {
-                WindowsCapture::Ddagrab => {
-                    a.flag(&["-f", "lavfi", "-i"]).push(format!(
-                    "ddagrab=output_idx={output_index}:framerate={fps}:offset_x={offset_x}:offset_y={offset_y}:video_size={width}x{height}:draw_mouse={cursor}"
-                ));
-                }
-                WindowsCapture::Gdigrab => {
-                    a.flag(&["-f", "gdigrab"])
-                        .opt("-framerate", fps)
-                        .opt("-offset_x", desktop_x)
-                        .opt("-offset_y", desktop_y)
-                        .opt("-video_size", format!("{width}x{height}"))
-                        .opt("-draw_mouse", cursor)
-                        .flag(&["-i", "desktop"]);
-                }
+        VideoInputDesc::Target(OsScreen::Windows { width, height, desktop_x, desktop_y, .. }) => match capture {
+            WindowsCapture::Ddagrab => {
+                a.flag(&["-f", "lavfi", "-i"]).push(ddagrab(spec, video));
             }
-        }
+            WindowsCapture::Gdigrab => {
+                a.flag(&["-f", "gdigrab"])
+                    .opt("-framerate", fps)
+                    .opt("-offset_x", desktop_x)
+                    .opt("-offset_y", desktop_y)
+                    .opt("-video_size", format!("{width}x{height}"))
+                    .opt("-draw_mouse", cursor)
+                    .flag(&["-i", "desktop"]);
+            }
+        },
         VideoInputDesc::Target(OsScreen::X11 { display, x, y, width, height }) => {
             a.flag(&["-f", "x11grab"])
                 .opt("-framerate", fps)
@@ -531,30 +687,98 @@ fn input_filters(video: &VideoInputDesc, capture: WindowsCapture) -> Vec<&'stati
     }
 }
 
-/// Whether the encoder gets `BT709_TAGS`, and so `BT709_SCALE` ahead of it: the software encoders,
-/// which take `yuv420p`, and VAAPI, which takes NV12 uploaded to the device. NVENC, AMF and QSV are
-/// left untagged. They take the frame as it is and convert RGB to YUV inside the driver, with a
-/// matrix FFmpeg cannot choose, so a tag there could say something the pixels do not.
+/// Whether the encoder gets `BT709_TAGS`, and so `BT709_SCALE` ahead of it. Every hardware and software
+/// video encoder does, so the file says what its pixels are. Only the GIF, WebP and APNG intermediate is
+/// left out: it is lossless RGB with no colour matrix.
 fn bt709(codec: VideoCodec) -> bool {
-    use VideoCodec::{Av1, Vaapi, Vp8, Vp9, X264, X265, Xvid};
-    matches!(codec, X264 | X265 | Vp8 | Vp9 | Av1 | Xvid | Vaapi)
+    !codec.is_animation()
 }
 
-/// Filters that the encoder needs, at the end of the video chain. The BT.709 conversion comes first,
-/// then the encoder's pixel format (`yuv420p`, or for VAAPI NV12 uploaded to the device), then the
-/// frame stamp.
-fn codec_filters(codec: VideoCodec) -> Vec<&'static str> {
+/// The pixel format an encoder takes. `yuv444p` is the sharp text option, for the encoders that can keep
+/// the chroma at full size. The hardware encoders take NV12, and the software ones `yuv420p`.
+fn pixel_format(codec: VideoCodec, sharp: bool) -> &'static str {
     match codec {
-        VideoCodec::Vaapi => vec![BT709_SCALE, "format=nv12", BT709_STAMP, "hwupload"],
-        codec if bt709(codec) => vec![BT709_SCALE, "format=yuv420p", BT709_STAMP],
-        _ => Vec::new(),
+        VideoCodec::X264 | VideoCodec::X265 | VideoCodec::Nvenc | VideoCodec::NvencHevc if sharp => "yuv444p",
+        _ if codec.vendor().is_some() => "nv12",
+        _ => "yuv420p",
     }
 }
 
-/// The encoder's pixel format without any colour conversion, for transcodes: VAAPI needs NV12
-/// uploaded to the device; the other encoders convert on their own.
-fn pixel_filters(codec: VideoCodec) -> Vec<&'static str> {
-    if codec == VideoCodec::Vaapi { vec!["format=nv12", "hwupload"] } else { Vec::new() }
+/// The pixel format the filters work in: the encoder's, but planar while `mpdecimate` runs. It takes no
+/// NV12, and FFmpeg would convert for it and never back, which a VA-API upload refuses.
+fn filter_format(codec: VideoCodec, sharp: bool, skip: bool) -> &'static str {
+    match pixel_format(codec, sharp) {
+        "nv12" if skip => "yuv420p",
+        format => format,
+    }
+}
+
+/// The colour conversion from the screen's RGB frame to the encoder's pixel format: the BT.709 matrix
+/// first, then the format. Empty for the animation intermediate.
+fn colour_filters(codec: VideoCodec, sharp: bool, skip: bool) -> Vec<String> {
+    if !bt709(codec) {
+        return Vec::new();
+    }
+    vec![BT709_SCALE.to_owned(), format!("format={}", filter_format(codec, sharp, skip))]
+}
+
+/// The filters after the colour conversion: `mpdecimate` when unchanged frames are skipped (before any
+/// upload), then the BT.709 frame stamp, then the upload for VAAPI.
+fn finish_filters(codec: VideoCodec, sharp: bool, skip: bool, fps: u32) -> Vec<String> {
+    if !bt709(codec) {
+        return Vec::new();
+    }
+    let mut filters = Vec::new();
+    if skip {
+        filters.push(format!("mpdecimate=max={}", max_skipped(fps)));
+        if codec.vendor().is_some() {
+            // What `filter_format` left out.
+            filters.push(format!("format={}", pixel_format(codec, sharp)));
+        }
+    }
+    filters.push(BT709_STAMP.to_owned());
+    if codec.vendor() == Some(HwVendor::Vaapi) {
+        filters.push("hwupload".to_owned());
+    }
+    filters
+}
+
+/// The filters that bring a recording's frame to the encoder, for a recording without a camera.
+fn screen_filters(spec: &RecordSpec, video: &VideoInputDesc, capture: WindowsCapture, skip: bool) -> Vec<String> {
+    let mut filters: Vec<String> = input_filters(video, capture).into_iter().map(String::from).collect();
+    filters.extend(height_filter(spec));
+    filters.extend(colour_filters(spec.codec, spec.encode.sharp_text, skip));
+    filters.extend(finish_filters(spec.codec, spec.encode.sharp_text, skip, spec.fps));
+    filters
+}
+
+/// The scale to `max_height`, when the area is taller than it and the codec is not an animation. The
+/// width follows the aspect ratio.
+fn height_filter(spec: &RecordSpec) -> Option<String> {
+    let max = spec.encode.max_height & !1;
+    (!spec.codec.is_animation() && max > 0 && spec.area.height > max).then(|| format!("scale=-2:{max}:flags=lanczos"))
+}
+
+/// Whether unchanged frames are dropped. Never for an animation, nor below 10 fps, where there is little
+/// to drop (`mpdecimate=max=0` would mean no limit). Nor where only `-shortest` ends the recording: a
+/// sound device beside frames on stdin, or a screen the OS captures beside sound on stdin. An encoder that
+/// looks some frames ahead is seconds behind when few frames come, so `-shortest` would cut those off.
+fn skips_unchanged(spec: &RecordSpec, video: &VideoInputDesc, audio: &[AudioInputDesc]) -> bool {
+    let ends_by_itself = match video {
+        VideoInputDesc::RawFrames { .. } => !audio.iter().any(|input| matches!(input, AudioInputDesc::Device { .. })),
+        VideoInputDesc::Target(_) => !stdin_fed(video, audio),
+    };
+    spec.encode.skip_unchanged && !spec.codec.is_animation() && max_skipped(spec.fps) >= 2 && ends_by_itself
+}
+
+/// The most frames dropped in a row: a fifth of a second, which is also the most a segment can end early by.
+fn max_skipped(fps: u32) -> u32 {
+    fps / 5
+}
+
+/// The keyframe interval in frames (`-g`), or 0 for the encoder's own choice.
+fn gop_frames(spec: &RecordSpec) -> u32 {
+    if spec.codec.is_animation() { 0 } else { spec.encode.keyframe_secs.saturating_mul(spec.fps) }
 }
 
 /// The camera device FFmpeg opens: the setting, or the first V4L2 device on Linux. Windows needs a
@@ -568,10 +792,10 @@ fn camera_device(host: Host, cam: &laqta_domain::record::CameraOverlay) -> Optio
     }
 }
 
-/// The camera input, after the screen and the audio inputs (so audio keeps indices 1..).
+/// The camera input, after the screen and the audio inputs (so audio keeps indices 1..). There is no
+/// `-thread_queue_size`: FFmpeg 9.1 rejects it on an input.
 fn camera_input(a: &mut Argv, host: Host, cam: &laqta_domain::record::CameraOverlay) {
     let device = camera_device(host, cam).unwrap_or_default();
-    a.flag(&["-thread_queue_size", "512"]);
     match host {
         Host::Linux => {
             a.flag(&["-f", "v4l2", "-i"]).push(device);
@@ -586,16 +810,28 @@ fn camera_input(a: &mut Argv, host: Host, cam: &laqta_domain::record::CameraOver
     }
 }
 
-/// The video graph with the camera: the screen through its input filters, the camera scaled to
-/// `size_percent` of the recording's width and masked to its shape, overlaid at the corner, then the
-/// codec's filters. The result is `[vout]`.
-fn camera_graph(spec: &RecordSpec, cam: &laqta_domain::record::CameraOverlay, index: usize, input: &[&str], codec: VideoCodec) -> String {
+/// The video graph with the camera: the screen, the camera scaled to `size_percent` of the recording's
+/// width and masked to its shape, overlaid at the corner, then the encoder's filters. `screen` starts the
+/// graph: the label of the screen's input, or its source and a comma. The result is `[vout]`. The screen goes to yuv420p before the overlay, since `overlay` works in YUV and the
+/// conversion FFmpeg would insert is BT.601. The tail then sets the encoder's format and stamp.
+fn camera_graph(
+    spec: &RecordSpec,
+    cam: &laqta_domain::record::CameraOverlay,
+    screen: &str,
+    index: usize,
+    video: &VideoInputDesc,
+    capture: WindowsCapture,
+    skip: bool,
+) -> String {
     use laqta_domain::record::{CameraShape, Corner};
+    let codec = spec.codec;
     let width = (spec.area.width * u32::from(cam.size_percent.clamp(5, 100)) / 100).max(16) & !1;
-    // `overlay` works in YUV, and the conversion FFmpeg would insert in front of it is BT.601, so the
-    // screen is converted with the BT.709 matrix first. The overlaid frame is already `yuv420p`.
-    let colour: &[&str] = if bt709(codec) { &[BT709_SCALE, "format=yuv420p", BT709_STAMP] } else { &[] };
-    let base: Vec<&str> = input.iter().chain(colour).copied().collect();
+    // `overlay` works in 4:2:0 unless told, which would blur the text that 4:4:4 keeps sharp.
+    let full_chroma = pixel_format(codec, spec.encode.sharp_text) == "yuv444p";
+    let mut base: Vec<String> = input_filters(video, capture).into_iter().map(String::from).collect();
+    if bt709(codec) {
+        base.extend([BT709_SCALE.to_owned(), format!("format={}", if full_chroma { "yuv444p" } else { "yuv420p" })]);
+    }
     let base = if base.is_empty() { "null".to_owned() } else { base.join(",") };
     let shape = match cam.shape {
         CameraShape::Circle => format!(
@@ -613,152 +849,346 @@ fn camera_graph(spec: &RecordSpec, cam: &laqta_domain::record::CameraOverlay, in
         Corner::BottomLeft => (format!("{m}"), format!("main_h-overlay_h-{m}")),
         Corner::BottomRight => (format!("main_w-overlay_w-{m}"), format!("main_h-overlay_h-{m}")),
     };
-    let tail = if codec == VideoCodec::Vaapi { ",format=nv12,hwupload" } else { "" };
-    format!("[0:v]{base}[base];[{index}:v]{shape}[cam];[base][cam]overlay={x}:{y}:shortest=1{tail}[vout]")
+    let mut tail: Vec<String> = height_filter(spec).into_iter().collect();
+    if bt709(codec) {
+        tail.push(format!("format={}", filter_format(codec, spec.encode.sharp_text, skip)));
+    }
+    tail.extend(finish_filters(codec, spec.encode.sharp_text, skip, spec.fps));
+    let chroma = if full_chroma { ":format=yuv444" } else { "" };
+    let mut chain = vec![format!("[base][cam]overlay={x}:{y}:shortest=1{chroma}")];
+    chain.extend(tail);
+    format!("{screen}{base}[base];[{index}:v]{shape}[cam];{}[vout]", chain.join(","))
 }
 
-/// Maps the video, then the audio: one input as is, several through `amix`. A stdin input ends
+/// Maps the audio, `count` inputs from `first`: one input as is, several through `amix`. A stdin input ends
 /// `amix` with the shortest input, so a stopped PCM stream ends the file.
-fn map_audio(a: &mut Argv, count: usize, stdin_fed: bool) {
+fn map_audio(a: &mut Argv, first: usize, count: usize, stdin_fed: bool) {
     match count {
         0 => {}
         1 => {
-            a.flag(&["-map", "1:a"]);
+            a.opt("-map", format!("{first}:a"));
         }
         _ => {
-            let labels: String = (1..=count).map(|index| format!("[{index}:a]")).collect();
+            let labels: String = (first..first + count).map(|index| format!("[{index}:a]")).collect();
             let shortest = if stdin_fed { ":duration=shortest" } else { "" };
             a.flag(&["-filter_complex"]).push(format!("{labels}amix=inputs={count}{shortest}[aout]")).flag(&["-map", "[aout]"]);
         }
     }
 }
 
-/// The encoder and its quality. Software encoders also set `yuv420p`. Hardware encoders take the
-/// frame format they are given. The encoders `bt709` names also tag the stream as BT.709
-/// (`BT709_TAGS`), and `codec_filters` converts the pixels to match. The GIF, WebP and APNG
-/// intermediate is a lossless RGB H.264 with no colour matrix, so it has neither.
-fn encoder(a: &mut Argv, codec: VideoCodec, quality: Quality) {
-    video_encoder(a, codec, quality);
+/// The encoder and its quality, with the BT.709 tags for every encoder that `bt709` names. The filters
+/// convert the pixels to match. The GIF, WebP and APNG intermediate is a lossless RGB H.264 with no
+/// colour matrix, so it has no tags.
+fn encoder(a: &mut Argv, codec: VideoCodec, quality: Quality, encode: &EncodeOptions, gop: u32) {
+    video_encoder(a, codec, quality, encode, gop);
     if bt709(codec) {
         a.flag(&BT709_TAGS);
     }
 }
 
-fn video_encoder(a: &mut Argv, codec: VideoCodec, quality: Quality) {
+/// The video encoder with its effort, rate control and pixel format. `gop` is the keyframe interval in
+/// frames, 0 for none.
+fn video_encoder(a: &mut Argv, codec: VideoCodec, quality: Quality, encode: &EncodeOptions, gop: u32) {
+    if codec.is_animation() {
+        a.flag(&["-c:v", "libx264rgb", "-crf", "0", "-preset", "ultrafast"]);
+        return;
+    }
+    let quality = resolved(codec, quality);
+    a.flag(&["-c:v", encoder_name(codec)]);
     match codec {
-        VideoCodec::X264 => {
-            a.flag(&["-c:v", "libx264", "-preset", "veryfast"]);
-            crf_or_bitrate(a, quality, "-crf");
-            a.flag(&["-pix_fmt", "yuv420p"]);
-        }
-        VideoCodec::X265 => {
-            a.flag(&["-c:v", "libx265", "-preset", "veryfast"]);
-            crf_or_bitrate(a, quality, "-crf");
-            a.flag(&["-pix_fmt", "yuv420p"]);
-        }
-        VideoCodec::Vp8 => {
-            a.flag(&["-c:v", "libvpx"]);
-            vpx_quality(a, quality);
-            a.flag(&["-deadline", "realtime", "-pix_fmt", "yuv420p"]);
-        }
         VideoCodec::Vp9 => {
-            a.flag(&["-c:v", "libvpx-vp9", "-row-mt", "1"]);
-            vpx_quality(a, quality);
-            a.flag(&["-deadline", "realtime", "-pix_fmt", "yuv420p"]);
-        }
-        VideoCodec::Av1 => {
-            a.flag(&["-c:v", "libsvtav1", "-preset", "10"]);
-            crf_or_bitrate(a, quality, "-crf");
-            a.flag(&["-pix_fmt", "yuv420p"]);
+            a.flag(&["-row-mt", "1"]);
         }
         VideoCodec::Xvid => {
-            a.flag(&["-c:v", "mpeg4", "-vtag", "xvid"]);
-            xvid_quality(a, quality);
-            a.flag(&["-pix_fmt", "yuv420p"]);
+            a.flag(&["-vtag", "xvid"]);
         }
-        VideoCodec::Nvenc => {
-            a.flag(&["-c:v", "h264_nvenc", "-preset", "p4"]);
-            crf_or_bitrate(a, quality, "-cq");
-        }
-        VideoCodec::NvencHevc => {
-            a.flag(&["-c:v", "hevc_nvenc", "-preset", "p4"]);
-            crf_or_bitrate(a, quality, "-cq");
-        }
-        VideoCodec::Amf => {
-            a.flag(&["-c:v", "h264_amf"]);
-            // AMF has no `-qp`: constant quality is the CQP rate control with a QP per frame type.
-            match quality {
-                Quality::Crf(value) => {
-                    a.flag(&["-rc", "cqp"]);
-                    a.opt("-qp_i", value);
-                    a.opt("-qp_p", value);
-                }
-                other => crf_or_bitrate(a, other, "-qp_i"),
-            }
-        }
-        VideoCodec::Qsv => {
-            // QSV reads the generic `-global_quality` (ICQ); it has no private quality option.
-            a.flag(&["-c:v", "h264_qsv"]);
-            crf_or_bitrate(a, quality, "-global_quality");
-        }
-        VideoCodec::Vaapi => {
-            a.flag(&["-c:v", "h264_vaapi"]);
-            crf_or_bitrate(a, quality, "-qp");
-        }
-        VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng => {
-            a.flag(&["-c:v", "libx264rgb", "-crf", "0", "-preset", "ultrafast"]);
-        }
+        _ => {}
     }
-}
-
-fn audio_encoder(a: &mut Argv, codec: VideoCodec) {
+    effort_flags(a, codec, encode.effort);
+    rate_control(a, codec, quality);
     if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
-        a.flag(&["-c:a", "libopus", "-b:a", AUDIO_BITRATE]);
-    } else {
-        a.flag(&["-c:a", "aac", "-b:a", AUDIO_BITRATE]);
+        a.flag(&["-deadline", "realtime"]);
+    }
+    if encode.sharp_text {
+        match codec {
+            VideoCodec::Nvenc => {
+                a.flag(&["-profile:v", "high444p"]);
+            }
+            VideoCodec::NvencHevc => {
+                a.flag(&["-profile:v", "rext"]);
+            }
+            _ => {}
+        }
+    }
+    if gop > 0 {
+        a.opt("-g", gop);
+    }
+    // The software encoders take their pixel format here. The hardware ones get theirs from the filters.
+    if codec.vendor().is_none() {
+        a.opt("-pix_fmt", pixel_format(codec, encode.sharp_text));
     }
 }
 
-/// `Crf` goes to `flag` (`-crf`, `-cq` or `-qp`). `Bitrate` is `-b:v` in kbit/s. `Default` adds
-/// nothing and keeps the encoder's own default.
-fn crf_or_bitrate(a: &mut Argv, quality: Quality, flag: &str) {
-    match quality {
-        Quality::Crf(value) => {
-            a.opt(flag, value);
-        }
-        Quality::Bitrate(kbps) => {
-            a.opt("-b:v", format!("{kbps}k"));
-        }
-        Quality::Default => {}
+/// The FFmpeg encoder name for each codec.
+fn encoder_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::X264 => "libx264",
+        VideoCodec::X265 => "libx265",
+        VideoCodec::Vp8 => "libvpx",
+        VideoCodec::Vp9 => "libvpx-vp9",
+        VideoCodec::Av1 => "libsvtav1",
+        VideoCodec::Xvid => "mpeg4",
+        VideoCodec::Nvenc => "h264_nvenc",
+        VideoCodec::NvencHevc => "hevc_nvenc",
+        VideoCodec::NvencAv1 => "av1_nvenc",
+        VideoCodec::Amf => "h264_amf",
+        VideoCodec::AmfHevc => "hevc_amf",
+        VideoCodec::AmfAv1 => "av1_amf",
+        VideoCodec::Qsv => "h264_qsv",
+        VideoCodec::QsvHevc => "hevc_qsv",
+        VideoCodec::QsvAv1 => "av1_qsv",
+        VideoCodec::Vaapi => "h264_vaapi",
+        VideoCodec::VaapiHevc => "hevc_vaapi",
+        VideoCodec::VaapiAv1 => "av1_vaapi",
+        VideoCodec::VtH264 => "h264_videotoolbox",
+        VideoCodec::VtHevc => "hevc_videotoolbox",
+        VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng => "libx264rgb",
     }
 }
 
-/// libvpx needs `-b:v 0` for constant quality. Without a set quality it uses CRF 30.
-fn vpx_quality(a: &mut Argv, quality: Quality) {
+/// A hardware encoder's Default is Balanced. A software encoder keeps its own default.
+fn resolved(codec: VideoCodec, quality: Quality) -> Quality {
     match quality {
-        Quality::Crf(value) => {
+        Quality::Default if codec.vendor().is_some() => Quality::Level(QualityLevel::Balanced),
+        other => other,
+    }
+}
+
+/// The speed preset for an effort. Balanced is each encoder's usual preset, so a default encode is unchanged.
+/// libvpx has no preset: Balanced leaves its own default in place.
+fn effort_flags(a: &mut Argv, codec: VideoCodec, effort: Effort) {
+    match codec {
+        VideoCodec::X264 | VideoCodec::X265 => {
+            let preset = match effort {
+                Effort::Faster => "superfast",
+                Effort::Balanced => "veryfast",
+                Effort::Smaller => "fast",
+            };
+            a.opt("-preset", preset);
+        }
+        VideoCodec::Av1 => {
+            let preset = match effort {
+                Effort::Faster => 12,
+                Effort::Balanced => 10,
+                Effort::Smaller => 8,
+            };
+            a.opt("-preset", preset);
+        }
+        VideoCodec::Vp8 | VideoCodec::Vp9 => match effort {
+            Effort::Faster => {
+                a.opt("-cpu-used", 8);
+            }
+            Effort::Balanced => {}
+            Effort::Smaller => {
+                a.opt("-cpu-used", 4);
+            }
+        },
+        VideoCodec::Nvenc | VideoCodec::NvencHevc | VideoCodec::NvencAv1 => {
+            let preset = match effort {
+                Effort::Faster => "p2",
+                Effort::Balanced => "p4",
+                Effort::Smaller => "p6",
+            };
+            a.opt("-preset", preset);
+        }
+        VideoCodec::Amf | VideoCodec::AmfHevc | VideoCodec::AmfAv1 => {
+            let mode = match effort {
+                Effort::Faster => "speed",
+                Effort::Balanced => "balanced",
+                Effort::Smaller => "quality",
+            };
+            a.opt("-quality", mode);
+        }
+        VideoCodec::Qsv | VideoCodec::QsvHevc | VideoCodec::QsvAv1 => {
+            let preset = match effort {
+                Effort::Faster => "veryfast",
+                Effort::Balanced => "medium",
+                Effort::Smaller => "slow",
+            };
+            a.opt("-preset", preset);
+        }
+        _ => {}
+    }
+}
+
+/// One rate-control mode: a bitrate, a constant quality from a level or a CRF value, or the encoder's own
+/// default. A hardware encoder never gets Default here, since `resolved` made it Balanced.
+fn rate_control(a: &mut Argv, codec: VideoCodec, quality: Quality) {
+    match quality {
+        Quality::Bitrate(kbps) => bitrate_flags(a, codec, kbps),
+        Quality::Crf(value) => constant_quality(a, codec, u32::from(value)),
+        Quality::Level(level) => constant_quality(a, codec, level_value(codec, level)),
+        Quality::Default => match codec {
+            VideoCodec::Vp8 => {
+                a.flag(&["-b:v", VP8_CEILING]).opt("-crf", VPX_DEFAULT_CRF);
+            }
+            VideoCodec::Vp9 => {
+                a.flag(&["-b:v", "0"]).opt("-crf", VPX_DEFAULT_CRF);
+            }
+            _ => {}
+        },
+    }
+}
+
+/// A target bitrate in kbit/s. The peak is 1.5 times it and the buffer 2 times, except where the encoder
+/// takes neither (VideoToolbox, MPEG-4 part 2 and SVT-AV1).
+fn bitrate_flags(a: &mut Argv, codec: VideoCodec, kbps: u32) {
+    match codec {
+        VideoCodec::Nvenc | VideoCodec::NvencHevc | VideoCodec::NvencAv1 => {
+            a.flag(&["-rc", "vbr"]);
+        }
+        VideoCodec::Vaapi | VideoCodec::VaapiHevc | VideoCodec::VaapiAv1 => {
+            a.flag(&["-rc_mode", "VBR"]);
+        }
+        _ => {}
+    }
+    a.opt("-b:v", format!("{kbps}k"));
+    if !matches!(codec, VideoCodec::VtH264 | VideoCodec::VtHevc | VideoCodec::Xvid | VideoCodec::Av1) {
+        a.opt("-maxrate", format!("{}k", kbps.saturating_mul(3) / 2)).opt("-bufsize", format!("{}k", kbps.saturating_mul(2)));
+    }
+}
+
+/// Constant quality at `value`, clamped to the encoder's range, with the flag each encoder reads it from.
+fn constant_quality(a: &mut Argv, codec: VideoCodec, value: u32) {
+    let (low, high) = quality_range(codec);
+    let value = value.clamp(low, high);
+    match codec {
+        VideoCodec::X264 | VideoCodec::X265 | VideoCodec::Av1 => {
+            a.opt("-crf", value);
+        }
+        VideoCodec::Vp8 => {
+            a.opt("-crf", value).flag(&["-b:v", VP8_CEILING]);
+        }
+        VideoCodec::Vp9 => {
             a.opt("-crf", value).flag(&["-b:v", "0"]);
         }
-        Quality::Bitrate(kbps) => {
-            a.opt("-b:v", format!("{kbps}k"));
+        VideoCodec::Xvid => {
+            a.opt("-q:v", value);
         }
-        Quality::Default => {
-            a.flag(&["-b:v", "0"]).opt("-crf", VPX_DEFAULT_CRF);
+        VideoCodec::Nvenc | VideoCodec::NvencHevc | VideoCodec::NvencAv1 => {
+            a.flag(&["-rc", "vbr", "-b:v", "0"]).opt("-cq", value).flag(&["-spatial-aq", "1"]);
         }
+        VideoCodec::Amf | VideoCodec::AmfHevc | VideoCodec::AmfAv1 => {
+            a.flag(&["-rc", "cqp"]).opt("-qp_i", value).opt("-qp_p", value);
+        }
+        VideoCodec::Qsv | VideoCodec::QsvHevc | VideoCodec::QsvAv1 => {
+            a.opt("-global_quality", value);
+        }
+        VideoCodec::Vaapi | VideoCodec::VaapiHevc => {
+            a.flag(&["-rc_mode", "CQP"]).opt("-qp", value);
+        }
+        VideoCodec::VaapiAv1 => {
+            a.flag(&["-rc_mode", "CQP"]).opt("-global_quality", value);
+        }
+        VideoCodec::VtH264 | VideoCodec::VtHevc => {
+            a.opt("-q:v", value);
+        }
+        VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng => {}
     }
 }
 
-/// MPEG-4 part 2 has no CRF. `Crf(n)` maps to `-q:v`, clamped to the encoder's 1 to 31 scale.
-fn xvid_quality(a: &mut Argv, quality: Quality) {
-    match quality {
-        Quality::Crf(value) => {
-            a.opt("-q:v", value.clamp(1, 31));
-        }
-        Quality::Bitrate(kbps) => {
-            a.opt("-b:v", format!("{kbps}k"));
-        }
-        Quality::Default => {}
+/// The range each encoder's constant-quality value takes.
+fn quality_range(codec: VideoCodec) -> (u32, u32) {
+    match codec {
+        VideoCodec::X264
+        | VideoCodec::X265
+        | VideoCodec::Nvenc
+        | VideoCodec::NvencHevc
+        | VideoCodec::Amf
+        | VideoCodec::AmfHevc
+        | VideoCodec::Vaapi
+        | VideoCodec::VaapiHevc => (0, 51),
+        VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::NvencAv1 => (0, 63),
+        VideoCodec::AmfAv1 | VideoCodec::VaapiAv1 => (0, 255),
+        VideoCodec::Qsv | VideoCodec::QsvHevc | VideoCodec::QsvAv1 => (1, 51),
+        VideoCodec::Xvid => (1, 31),
+        VideoCodec::VtH264 | VideoCodec::VtHevc => (1, 100),
+        VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng => (0, 51),
     }
+}
+
+/// The constant-quality value of each level, per encoder, for about the same picture: luma SSIM 0.994,
+/// 0.997, 0.998 and 0.999 on 1080p screen content. Measured with ffmpeg 9.1 on software encoders, NVENC
+/// (RTX 5090) and VA-API (Radeon 610M). AMF follows VA-API, the same hardware. Quick Sync, VideoToolbox
+/// and AV1 on AMF and VA-API are estimates. VP8 and Xvid stay under these numbers at their best.
+/// The lossless animation intermediate never reads it.
+fn level_value(codec: VideoCodec, level: QualityLevel) -> u32 {
+    let row: [u32; 4] = match codec {
+        VideoCodec::X264 => [28, 23, 19, 15],
+        VideoCodec::X265 => [30, 24, 20, 16],
+        VideoCodec::Vp8 => [40, 24, 14, 6],
+        VideoCodec::Vp9 => [42, 32, 22, 12],
+        VideoCodec::Av1 => [48, 38, 28, 18],
+        VideoCodec::Xvid => [5, 3, 2, 1],
+        VideoCodec::Nvenc | VideoCodec::NvencHevc => [36, 31, 27, 22],
+        VideoCodec::Vaapi | VideoCodec::Amf => [28, 22, 17, 13],
+        VideoCodec::VaapiHevc | VideoCodec::AmfHevc => [30, 24, 19, 15],
+        VideoCodec::Qsv => [29, 24, 20, 16],
+        VideoCodec::QsvHevc => [30, 25, 21, 17],
+        VideoCodec::NvencAv1 => [50, 42, 35, 25],
+        VideoCodec::AmfAv1 | VideoCodec::VaapiAv1 => [140, 110, 80, 55],
+        VideoCodec::QsvAv1 => [34, 28, 23, 18],
+        VideoCodec::VtH264 | VideoCodec::VtHevc => [45, 60, 72, 85],
+        VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng => [0, 0, 0, 0],
+    };
+    match level {
+        QualityLevel::Small => row[0],
+        QualityLevel::Balanced => row[1],
+        QualityLevel::High => row[2],
+        QualityLevel::Best => row[3],
+    }
+}
+
+/// The audio encoder: Opus for VP8 and VP9, AAC for the rest. `mono` mixes the channels down to one.
+fn audio_encoder(a: &mut Argv, codec: VideoCodec, kbps: u32, mono: bool) {
+    let opus = matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9);
+    let name = if opus { "libopus" } else { "aac" };
+    // libopus refuses more than 256 kbit/s a channel, and a microphone or a file to fit can have only one.
+    let kbps = if opus { kbps.min(256) } else { kbps };
+    a.flag(&["-c:a", name]).opt("-b:a", format!("{kbps}k"));
+    if mono {
+        a.flag(&["-ac", "1"]);
+    }
+}
+
+/// The encoder's pixel format for transcodes: VAAPI needs NV12 uploaded to the device. The other encoders
+/// convert on their own.
+fn pixel_filters(codec: VideoCodec) -> Vec<&'static str> {
+    if codec.vendor() == Some(HwVendor::Vaapi) { vec!["format=nv12", "hwupload"] } else { Vec::new() }
+}
+
+/// The FFmpeg command that checks an encoder runs at a recording's settings. It encodes 0.3 s of black
+/// at the output size and rate, through the same encoder and filters as a recording, into nothing. It has
+/// no custom arguments and no camera. `vaapi` is the VA-API device, as for `record_args_on`.
+pub fn encoder_probe_args(vaapi: &str, spec: &RecordSpec) -> Vec<String> {
+    let codec = spec.codec;
+    let (width, height) = spec.encode.output_size(spec.area.width, spec.area.height);
+    let video = VideoInputDesc::RawFrames { width, height, fps: spec.fps };
+    let mut a = Argv::default();
+    a.flag(&COMMON);
+    device_options(&mut a, codec, &video, WindowsCapture::Ddagrab, vaapi);
+    a.flag(&["-f", "lavfi", "-i"]).push(format!("color=c=black:s={width}x{height}:r={}", spec.fps));
+    let skip = skips_unchanged(spec, &video, &[]);
+    let filters = screen_filters(spec, &video, WindowsCapture::Ddagrab, skip);
+    if !filters.is_empty() {
+        a.opt("-vf", filters.join(","));
+    }
+    encoder(&mut a, codec, spec.quality, &spec.encode, gop_frames(spec));
+    if skip {
+        a.flag(&["-fps_mode", "vfr"]);
+    }
+    a.flag(&["-t", "0.3", "-an", "-f", "null", "-"]);
+    a.finish()
 }
 
 fn animation_transcode(a: &mut Argv, codec: VideoCodec, spec: &TranscodeSpec) {
@@ -818,12 +1248,13 @@ mod tests {
             camera: None,
             gif_max_width: 1280,
             backend: laqta_domain::record::RecorderBackend::Ffmpeg,
+            encode: laqta_domain::record::EncodeOptions::default(),
         }
     }
 
     fn windows_target() -> VideoInputDesc {
         let screen = OsScreenRef::new(OsScreen::Windows {
-            adapter_index: 1,
+            adapter_index: 0,
             output_index: 2,
             offset_x: 10,
             offset_y: 20,
@@ -861,7 +1292,39 @@ mod tests {
     }
 
     fn record(host: Host, capture: WindowsCapture, s: &RecordSpec, video: &VideoInputDesc, audio: &[AudioInputDesc]) -> Vec<String> {
-        record_args_on(host, capture, s, video, audio, &out())
+        record_args_on(host, capture, VAAPI_DEVICE, s, video, audio, &out())
+    }
+
+    #[test]
+    fn unchanged_frames_are_skipped_only_where_no_time_is_lost() {
+        let mut s = spec(VideoCodec::X264, Quality::Default);
+        s.encode.skip_unchanged = true;
+        let skips = |s: &RecordSpec, video: &VideoInputDesc, audio: &[AudioInputDesc]| {
+            let args = record(Host::Linux, WindowsCapture::Ddagrab, s, video, audio);
+            let skipped = args.iter().any(|arg| arg.contains("mpdecimate=max=6"));
+            assert_eq!(seq(&args, &["-fps_mode", "vfr"]), skipped, "{args:?}");
+            assert!(!skipped || !args.contains(&"-shortest".to_owned()), "{args:?}");
+            skipped
+        };
+        assert!(skips(&s, &raw(), &[]));
+        assert!(skips(&s, &raw(), &[pcm()]));
+        assert!(skips(&s, &x11_target(), &[device("m", "Mic")]));
+        assert!(skips(&s, &windows_target(), &[device("m", "Mic")]));
+        assert!(!skips(&s, &windows_target(), &[pcm()]), "only -shortest ends the screen");
+        assert!(!skips(&s, &raw(), &[device("m", "Mic")]), "only -shortest ends the microphone");
+        s.fps = 9;
+        assert!(!skips(&s, &raw(), &[]));
+        s.fps = 30;
+        s.codec = VideoCodec::Gif;
+        assert!(!skips(&s, &raw(), &[]));
+    }
+
+    #[test]
+    fn opus_in_mono_stays_within_its_limit() {
+        let mut s = spec(VideoCodec::Vp9, Quality::Default);
+        (s.encode.audio_kbps, s.encode.audio_mono) = (320, true);
+        let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
+        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "256k", "-ac", "1"]), "{args:?}");
     }
 
     fn quality_of(codec: VideoCodec, quality: Quality) -> Vec<String> {
@@ -881,15 +1344,19 @@ mod tests {
             margin: 16,
         });
         let video = VideoInputDesc::RawFrames { width: 64, height: 48, fps: 30 };
-        let args = record_args_on(Host::Linux, WindowsCapture::Ddagrab, &s, &video, &[], Path::new("/o.mkv"));
-        assert!(seq(&args, &["-thread_queue_size", "512", "-f", "v4l2", "-i", "/dev/video0"]));
+        let args = record_args_on(Host::Linux, WindowsCapture::Ddagrab, VAAPI_DEVICE, &s, &video, &[], Path::new("/o.mkv"));
+        assert!(seq(&args, &["-f", "v4l2", "-i", "/dev/video0"]));
+        assert!(!args.iter().any(|a| a == "-thread_queue_size"), "FFmpeg 9.1 refuses it on an input");
         let graph = args.iter().skip_while(|a| *a != "-filter_complex").nth(1).expect("a filter graph");
-        assert!(graph.starts_with("[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[base];[1:v]crop="), "{graph}");
-        assert!(graph.ends_with("[base][cam]overlay=main_w-overlay_w-16:main_h-overlay_h-16:shortest=1[vout]"), "{graph}");
+        assert!(graph.starts_with("[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[base];[1:v]crop="), "{graph}");
+        assert!(
+            graph.ends_with("[base][cam]overlay=main_w-overlay_w-16:main_h-overlay_h-16:shortest=1,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[vout]"),
+            "{graph}"
+        );
         assert!(seq(&args, &["-map", "[vout]"]));
         assert!(!args.iter().any(|a| a == "-vf"));
         // Windows needs a device name; without one there is no camera.
-        let none = record_args_on(Host::Windows, WindowsCapture::Ddagrab, &s, &video, &[], Path::new("/o.mkv"));
+        let none = record_args_on(Host::Windows, WindowsCapture::Ddagrab, VAAPI_DEVICE, &s, &video, &[], Path::new("/o.mkv"));
         assert!(!none.iter().any(|a| a == "dshow" || a.starts_with("video=")));
     }
 
@@ -904,7 +1371,7 @@ mod tests {
     #[test]
     fn ddagrab_targets_adapter_and_output_with_download_filter() {
         let args = record(Host::Windows, WindowsCapture::Ddagrab, &spec(VideoCodec::X264, Quality::Default), &windows_target(), &[]);
-        assert!(seq(&args, &["-init_hw_device", "d3d11va=dx:1", "-filter_hw_device", "dx"]));
+        assert!(seq(&args, &["-init_hw_device", "d3d11va=dx:0", "-filter_hw_device", "dx", "-init_hw_device", "d3d11va=unused:0"]));
         assert!(seq(
             &args,
             &["-f", "lavfi", "-i", "ddagrab=output_idx=2:framerate=30:offset_x=10:offset_y=20:video_size=640x480:draw_mouse=1"]
@@ -920,6 +1387,43 @@ mod tests {
         let first_input = args.iter().position(|arg| arg == "-i").unwrap_or(usize::MAX);
         let device = args.iter().position(|arg| arg == "-init_hw_device").unwrap_or(usize::MAX);
         assert!(device < first_input);
+    }
+
+    /// A `lavfi` input takes no device, so it would capture a monitor of the first GPU.
+    #[test]
+    fn a_monitor_on_a_second_gpu_is_captured_in_the_graph() {
+        let mut video = windows_target();
+        if let VideoInputDesc::Target(OsScreen::Windows { adapter_index, .. }) = &mut video {
+            *adapter_index = 1;
+        }
+        let source = "ddagrab=output_idx=2:framerate=30:offset_x=10:offset_y=20:video_size=640x480:draw_mouse=1,hwdownload,format=bgra,";
+        let mut s = spec(VideoCodec::X264, Quality::Default);
+        let args = record(Host::Windows, WindowsCapture::Ddagrab, &s, &video, &[device("m", "Mic")]);
+        assert!(seq(&args, &["-init_hw_device", "d3d11va=dx:1", "-filter_hw_device", "dx"]), "{args:?}");
+        let graph = args.iter().skip_while(|arg| *arg != "-filter_complex").nth(1).expect("a filter graph");
+        assert!(graph.starts_with(source) && graph.ends_with("[vout]"), "{graph}");
+        assert!(seq(&args, &["-map", "[vout]", "-map", "0:a"]), "the sound is the first input: {args:?}");
+        assert!(!args.iter().any(|arg| arg == "lavfi" || arg == "-vf"), "{args:?}");
+
+        let two = record(Host::Windows, WindowsCapture::Ddagrab, &s, &video, &[pcm(), device("m", "Mic")]);
+        assert!(two.iter().any(|arg| arg.starts_with("[0:a][1:a]amix=inputs=2")), "{two:?}");
+
+        s.camera = Some(laqta_domain::record::CameraOverlay {
+            enabled: true,
+            device: "Cam".into(),
+            shape: laqta_domain::record::CameraShape::Rectangle,
+            corner: laqta_domain::record::Corner::TopLeft,
+            size_percent: 25,
+            margin: 8,
+        });
+        let args = record(Host::Windows, WindowsCapture::Ddagrab, &s, &video, &[device("m", "Mic")]);
+        let graph = args.iter().skip_while(|arg| *arg != "-filter_complex").nth(1).expect("a filter graph");
+        assert!(graph.starts_with(source) && graph.contains("[base];[1:v]"), "{graph}");
+
+        // `gdigrab` reads the desktop, whatever the GPU.
+        s.camera = None;
+        let args = record(Host::Windows, WindowsCapture::Gdigrab, &s, &video, &[]);
+        assert!(seq(&args, &["-map", "0:v"]) && !args.iter().any(|arg| arg.contains("ddagrab")), "{args:?}");
     }
 
     #[test]
@@ -1087,7 +1591,10 @@ mod tests {
         let x264 = quality_of(VideoCodec::X264, Quality::Crf(20));
         assert!(seq(&x264, &["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]));
         let x265 = quality_of(VideoCodec::X265, Quality::Bitrate(4000));
-        assert!(seq(&x265, &["-c:v", "libx265", "-preset", "veryfast", "-b:v", "4000k", "-pix_fmt", "yuv420p"]));
+        assert!(seq(
+            &x265,
+            &["-c:v", "libx265", "-preset", "veryfast", "-b:v", "4000k", "-maxrate", "6000k", "-bufsize", "8000k", "-pix_fmt", "yuv420p"]
+        ));
     }
 
     /// The value of the `-vf` option, if there is one.
@@ -1105,11 +1612,9 @@ mod tests {
     }
 
     #[test]
-    fn bt709_tags_and_the_bt709_conversion_come_together() {
-        let tagged =
-            [VideoCodec::X264, VideoCodec::X265, VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::Xvid, VideoCodec::Vaapi];
+    fn every_encoder_is_tagged_bt709_except_the_animation_intermediate() {
         for codec in VideoCodec::ALL {
-            let expected = tagged.contains(&codec);
+            let expected = !codec.is_animation();
             let args = quality_of(codec, Quality::Default);
             assert_eq!(seq(&args, &BT709_TAGS), expected, "{codec:?} tags: {args:?}");
             let converts = video_filters(&args).is_some_and(|vf| vf.contains(BT709_SCALE));
@@ -1147,14 +1652,15 @@ mod tests {
                 "scale=out_color_matrix=bt709:out_range=tv,format=nv12,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,hwupload"
             )
         );
-        // GPU encoders that convert RGB themselves are left alone.
+        // The GPU encoders get the same conversion and tags: they used to take BGRA and tag nothing.
         for codec in [VideoCodec::Nvenc, VideoCodec::NvencHevc, VideoCodec::Amf, VideoCodec::Qsv] {
-            assert_eq!(video_filters(&quality_of(codec, Quality::Default)), None, "{codec:?}");
+            let want = format!("{BT709_SCALE},format=nv12,{BT709_STAMP}");
+            assert_eq!(video_filters(&quality_of(codec, Quality::Default)), Some(want.as_str()), "{codec:?}");
         }
     }
 
     #[test]
-    fn camera_graph_converts_the_screen_with_bt709_before_the_overlay_exactly_when_tagged() {
+    fn camera_graph_converts_the_screen_to_yuv_before_the_overlay_and_tags_after_it() {
         use laqta_domain::record::{CameraOverlay, CameraShape, Corner};
         let camera = CameraOverlay {
             enabled: true,
@@ -1170,14 +1676,18 @@ mod tests {
             let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &raw(), &[]);
             args.iter().skip_while(|arg| *arg != "-filter_complex").nth(1).cloned().unwrap_or_default()
         };
+        // The screen is YUV before the overlay, whatever the encoder; the encoder's format and stamp come after it.
+        let base = "[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[base];";
+        let stamp = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
         let x264 = graph_for(VideoCodec::X264);
-        assert!(x264.starts_with("[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[base];"), "{x264}");
-        assert!(x264.ends_with("overlay=8:8:shortest=1[vout]"), "{x264}");
+        assert!(x264.starts_with(base), "{x264}");
+        assert!(x264.ends_with(&format!("overlay=8:8:shortest=1,format=yuv420p,{stamp}[vout]")), "{x264}");
         let nvenc = graph_for(VideoCodec::Nvenc);
-        assert!(nvenc.starts_with("[0:v]null[base];") && !nvenc.contains(BT709_SCALE), "{nvenc}");
+        assert!(nvenc.starts_with(base), "{nvenc}");
+        assert!(nvenc.ends_with(&format!("overlay=8:8:shortest=1,format=nv12,{stamp}[vout]")), "{nvenc}");
         let vaapi = graph_for(VideoCodec::Vaapi);
-        assert!(vaapi.starts_with("[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[base];"), "{vaapi}");
-        assert!(vaapi.ends_with("overlay=8:8:shortest=1,format=nv12,hwupload[vout]"), "{vaapi}");
+        assert!(vaapi.starts_with(base), "{vaapi}");
+        assert!(vaapi.ends_with(&format!("overlay=8:8:shortest=1,format=nv12,{stamp},hwupload[vout]")), "{vaapi}");
     }
 
     #[test]
@@ -1192,7 +1702,7 @@ mod tests {
     #[test]
     fn vp8_and_vp9_use_libvpx_with_realtime_deadline() {
         let vp8 = quality_of(VideoCodec::Vp8, Quality::Crf(10));
-        assert!(seq(&vp8, &["-c:v", "libvpx", "-crf", "10", "-b:v", "0", "-deadline", "realtime"]));
+        assert!(seq(&vp8, &["-c:v", "libvpx", "-crf", "10", "-b:v", VP8_CEILING, "-deadline", "realtime"]));
         let vp9 = quality_of(VideoCodec::Vp9, Quality::Default);
         assert!(seq(&vp9, &["-c:v", "libvpx-vp9", "-row-mt", "1", "-b:v", "0", "-crf", "30", "-deadline", "realtime"]));
         let vp9_bitrate = quality_of(VideoCodec::Vp9, Quality::Bitrate(2000));
@@ -1223,13 +1733,16 @@ mod tests {
     #[test]
     fn hardware_encoders_use_their_quality_flag() {
         let nvenc = quality_of(VideoCodec::Nvenc, Quality::Crf(23));
-        assert!(seq(&nvenc, &["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]));
+        assert!(seq(&nvenc, &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-b:v", "0", "-cq", "23", "-spatial-aq", "1"]));
         let hevc = quality_of(VideoCodec::NvencHevc, Quality::Bitrate(8000));
-        assert!(seq(&hevc, &["-c:v", "hevc_nvenc", "-preset", "p4", "-b:v", "8000k"]));
+        assert!(seq(
+            &hevc,
+            &["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-b:v", "8000k", "-maxrate", "12000k", "-bufsize", "16000k"]
+        ));
         let amf = quality_of(VideoCodec::Amf, Quality::Crf(22));
-        assert!(seq(&amf, &["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]));
+        assert!(seq(&amf, &["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]));
         let qsv = quality_of(VideoCodec::Qsv, Quality::Crf(24));
-        assert!(seq(&qsv, &["-c:v", "h264_qsv", "-global_quality", "24"]));
+        assert!(seq(&qsv, &["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "24"]));
         assert!(!amf.iter().any(|arg| arg == "-pix_fmt"));
     }
 
@@ -1245,7 +1758,7 @@ mod tests {
                 "scale=out_color_matrix=bt709:out_range=tv,format=nv12,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,hwupload"
             ]
         ));
-        assert!(seq(&args, &["-c:v", "h264_vaapi", "-qp", "25"]));
+        assert!(seq(&args, &["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", "25"]));
         let device = args.iter().position(|arg| arg == "-vaapi_device").unwrap_or(usize::MAX);
         let first_input = args.iter().position(|arg| arg == "-i").unwrap_or(usize::MAX);
         assert!(device < first_input);
@@ -1299,7 +1812,16 @@ mod tests {
             (VideoCodec::NvencHevc, "hevc_nvenc"),
             (VideoCodec::Amf, "h264_amf"),
             (VideoCodec::Qsv, "h264_qsv"),
+            (VideoCodec::NvencAv1, "av1_nvenc"),
+            (VideoCodec::AmfHevc, "hevc_amf"),
+            (VideoCodec::AmfAv1, "av1_amf"),
+            (VideoCodec::QsvHevc, "hevc_qsv"),
+            (VideoCodec::QsvAv1, "av1_qsv"),
             (VideoCodec::Vaapi, "h264_vaapi"),
+            (VideoCodec::VaapiHevc, "hevc_vaapi"),
+            (VideoCodec::VaapiAv1, "av1_vaapi"),
+            (VideoCodec::VtH264, "h264_videotoolbox"),
+            (VideoCodec::VtHevc, "hevc_videotoolbox"),
             (VideoCodec::Gif, "libx264rgb"),
             (VideoCodec::WebP, "libx264rgb"),
             (VideoCodec::Apng, "libx264rgb"),
@@ -1313,7 +1835,8 @@ mod tests {
 
     #[test]
     fn gif_palette_run_reads_the_clip_once_and_writes_one_png() {
-        let args = palette_args(Path::new("/work/merged.mkv"), 15, None, Path::new("/work/palette.png"));
+        let s = RecordSpec { fps: 15, gif_max_width: 0, ..spec(VideoCodec::Gif, Quality::Default) };
+        let args = palette_args(Path::new("/work/merged.mkv"), &s, Path::new("/work/palette.png"));
         assert_eq!(
             args,
             [
@@ -1335,8 +1858,8 @@ mod tests {
 
     #[test]
     fn gif_paletteuse_run_maps_the_clip_through_the_palette() {
-        let args =
-            paletteuse_args(Path::new("/work/merged.mkv"), Path::new("/work/palette.png"), 15, None, Path::new("/out/clip.gif.part"));
+        let s = RecordSpec { fps: 15, gif_max_width: 0, ..spec(VideoCodec::Gif, Quality::Default) };
+        let args = paletteuse_args(Path::new("/work/merged.mkv"), Path::new("/work/palette.png"), &s, Path::new("/out/clip.gif.part"));
         assert_eq!(
             args,
             [
@@ -1361,10 +1884,91 @@ mod tests {
     }
 
     /// A GIF spec of `width` pixels across, with the limit `max`.
+    /// The flags an encoder reads for constant quality: a mode has exactly one of them.
+    const CQ_FLAGS: [&str; 6] = ["-crf", "-cq", "-qp", "-qp_i", "-global_quality", "-q:v"];
+
+    fn cq_flags(args: &[String]) -> usize {
+        args.iter().filter(|a| CQ_FLAGS.contains(&a.as_str())).count()
+    }
+
+    fn has_bitrate(args: &[String]) -> bool {
+        args.windows(2).any(|w| w[0] == "-b:v" && w[1].ends_with('k'))
+    }
+
+    #[test]
+    fn each_quality_is_exactly_one_rate_control_mode_for_every_codec() {
+        let levels = [QualityLevel::Small, QualityLevel::Balanced, QualityLevel::High, QualityLevel::Best];
+        for codec in VideoCodec::ALL.into_iter().filter(|c| !c.is_animation()) {
+            for level in levels {
+                let args = quality_of(codec, Quality::Level(level));
+                assert_eq!(cq_flags(&args), 1, "{codec:?} {level:?}: {args:?}");
+                assert!(!has_bitrate(&args), "{codec:?} {level:?}: {args:?}");
+            }
+            let crf = quality_of(codec, Quality::Crf(23));
+            assert_eq!(cq_flags(&crf), 1, "{codec:?} Crf: {crf:?}");
+            assert!(!has_bitrate(&crf), "{codec:?} Crf: {crf:?}");
+            let bitrate = quality_of(codec, Quality::Bitrate(4000));
+            assert_eq!(cq_flags(&bitrate), 0, "{codec:?} Bitrate: {bitrate:?}");
+            assert!(has_bitrate(&bitrate), "{codec:?} Bitrate: {bitrate:?}");
+            let default = quality_of(codec, Quality::Default);
+            assert!(cq_flags(&default) <= 1 && !has_bitrate(&default), "{codec:?} Default: {default:?}");
+        }
+    }
+
+    #[test]
+    fn default_options_keep_software_video_args_as_they_were() {
+        let cases: [(VideoCodec, &[&str]); 5] = [
+            (VideoCodec::X264, &["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]),
+            (VideoCodec::X265, &["-c:v", "libx265", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]),
+            (VideoCodec::Vp8, &["-c:v", "libvpx", "-crf", "20", "-b:v", VP8_CEILING, "-deadline", "realtime", "-pix_fmt", "yuv420p"]),
+            (
+                VideoCodec::Vp9,
+                &["-c:v", "libvpx-vp9", "-row-mt", "1", "-crf", "20", "-b:v", "0", "-deadline", "realtime", "-pix_fmt", "yuv420p"],
+            ),
+            (VideoCodec::Av1, &["-c:v", "libsvtav1", "-preset", "10", "-crf", "20", "-pix_fmt", "yuv420p"]),
+        ];
+        for (codec, expected) in cases {
+            let args = quality_of(codec, Quality::Crf(20));
+            assert!(seq(&args, expected), "{codec:?}: {args:?}");
+        }
+        let xvid = quality_of(VideoCodec::Xvid, Quality::Crf(20));
+        assert!(seq(&xvid, &["-c:v", "mpeg4", "-vtag", "xvid"]), "Xvid: {xvid:?}");
+    }
+
+    #[test]
+    fn hardware_encoders_get_their_argv_on_windows_linux_and_macos() {
+        let encoders = [
+            (VideoCodec::Nvenc, "h264_nvenc"),
+            (VideoCodec::NvencHevc, "hevc_nvenc"),
+            (VideoCodec::NvencAv1, "av1_nvenc"),
+            (VideoCodec::Amf, "h264_amf"),
+            (VideoCodec::AmfHevc, "hevc_amf"),
+            (VideoCodec::AmfAv1, "av1_amf"),
+            (VideoCodec::Qsv, "h264_qsv"),
+            (VideoCodec::QsvHevc, "hevc_qsv"),
+            (VideoCodec::QsvAv1, "av1_qsv"),
+            (VideoCodec::Vaapi, "h264_vaapi"),
+            (VideoCodec::VaapiHevc, "hevc_vaapi"),
+            (VideoCodec::VaapiAv1, "av1_vaapi"),
+            (VideoCodec::VtH264, "h264_videotoolbox"),
+            (VideoCodec::VtHevc, "hevc_videotoolbox"),
+        ];
+        for codec in VideoCodec::ALL.into_iter().filter(|c| c.vendor().is_some()) {
+            assert!(encoders.iter().any(|row| row.0 == codec), "{codec:?} has no encoder row");
+        }
+        for (codec, encoder) in encoders {
+            for host in [Host::Windows, Host::Linux, Host::MacOs] {
+                let args = record(host, WindowsCapture::Ddagrab, &spec(codec, Quality::Crf(23)), &x11_target(), &[]);
+                assert!(seq(&args, &["-c:v", encoder]), "{codec:?} on {host:?}: {args:?}");
+            }
+        }
+    }
+
     fn gif_spec(width: u32, max: u32) -> RecordSpec {
         RecordSpec {
             area: PhysRect { x: 0, y: 0, width, height: width / 2 },
             gif_max_width: max,
+            fps: 15,
             ..spec(VideoCodec::Gif, Quality::Default)
         }
     }
@@ -1381,10 +1985,10 @@ mod tests {
     #[test]
     fn a_scaled_gif_scales_in_both_runs_and_an_unscaled_one_in_neither() {
         let (merged, pal, out) = (Path::new("/work/merged.mkv"), Path::new("/work/palette.png"), Path::new("/out/clip.gif.part"));
-        let scale_to = gif_scale_width(&gif_spec(1920, 1280));
-        let palette = palette_args(merged, 15, scale_to, pal);
+        let scaled = gif_spec(1920, 1280);
+        let palette = palette_args(merged, &scaled, pal);
         assert!(seq(&palette, &["-vf", "fps=15,scale=1280:-2:flags=lanczos,palettegen=stats_mode=diff"]), "{palette:?}");
-        let paletteuse = paletteuse_args(merged, pal, 15, scale_to, out);
+        let paletteuse = paletteuse_args(merged, pal, &scaled, out);
         assert!(
             seq(
                 &paletteuse,
@@ -1396,18 +2000,18 @@ mod tests {
             "{paletteuse:?}"
         );
 
-        let scale_to = gif_scale_width(&gif_spec(1920, 0));
-        assert_eq!(scale_to, None);
-        for args in [palette_args(merged, 15, scale_to, pal), paletteuse_args(merged, pal, 15, scale_to, out)] {
+        let unscaled = gif_spec(1920, 0);
+        assert_eq!(gif_scale_width(&unscaled), None);
+        for args in [palette_args(merged, &unscaled, pal), paletteuse_args(merged, pal, &unscaled, out)] {
             assert!(!args.iter().any(|arg| arg.contains("lanczos")), "no limit, no scale filter: {args:?}");
         }
     }
 
     #[test]
     fn webp_and_apng_conversion_args() {
-        let webp = animation_args(VideoCodec::WebP, Path::new("/w/m.mkv"), Path::new("/o/a.webp.part"));
+        let webp = animation_args(&spec(VideoCodec::WebP, Quality::Default), Path::new("/w/m.mkv"), Path::new("/o/a.webp.part"));
         assert!(seq(&webp, &["-c:v", "libwebp_anim", "-loop", "0", "-lossless", "0", "-q:v", "75", "-f", "webp", "/o/a.webp.part"]));
-        let apng = animation_args(VideoCodec::Apng, Path::new("/w/m.mkv"), Path::new("/o/a.png.part"));
+        let apng = animation_args(&spec(VideoCodec::Apng, Quality::Default), Path::new("/w/m.mkv"), Path::new("/o/a.png.part"));
         assert!(seq(&apng, &["-plays", "0", "-f", "apng", "/o/a.png.part"]));
     }
 
@@ -1422,6 +2026,7 @@ mod tests {
             width: Some(640),
             single_frame: false,
             extra_args: String::new(),
+            fit: None,
         };
         let args = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mp4"));
         assert!(seq(&args, &["-ss", "1.500", "-i", "/in.mp4"]));
@@ -1493,9 +2098,9 @@ mod tests {
 
     #[test]
     fn concat_copies_and_names_the_container() {
-        let args = concat_args("list.txt", "/out/clip.mp4", None);
-        assert!(seq(&args, &["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "/out/clip.mp4"]));
-        let intermediate = concat_args("list.txt", "/work/merged.mkv", Some("matroska"));
+        let args = concat_args("list.txt", "/out/clip.mp4", None, Some(VideoCodec::X264));
+        assert!(seq(&args, &["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "/out/clip.mp4"]));
+        let intermediate = concat_args("list.txt", "/work/merged.mkv", Some("matroska"), Some(VideoCodec::Gif));
         assert!(seq(&intermediate, &["-c", "copy", "-f", "matroska", "/work/merged.mkv"]));
     }
 
@@ -1514,6 +2119,40 @@ mod tests {
         let args = probe_args(Path::new("/clip.mp4"));
         assert_eq!(args.last().map(String::as_str), Some("/clip.mp4"));
         assert!(seq(&args, &["-print_format", "json", "-show_format", "-show_streams"]));
+    }
+
+    #[test]
+    fn opus_stays_within_one_channels_limit_in_stereo_too() {
+        let mut s = spec(VideoCodec::Vp9, Quality::Default);
+        s.encode.audio_kbps = 320;
+        let args = record(Host::Linux, WindowsCapture::Ddagrab, &s, &x11_target(), &[device("m", "Mic")]);
+        assert!(seq(&args, &["-c:a", "libopus", "-b:a", "256k"]), "{args:?}");
+    }
+
+    #[test]
+    fn forced_keyframes_can_be_seeked_to_on_hardware() {
+        for (codec, flag) in [
+            (VideoCodec::NvencAv1, Some("-forced-idr")),
+            (VideoCodec::AmfHevc, Some("-forced_idr")),
+            (VideoCodec::Qsv, Some("-forced_idr")),
+            (VideoCodec::X264, None),
+        ] {
+            let mut s = spec(codec, Quality::Default);
+            (s.encode.skip_unchanged, s.encode.keyframe_secs) = (true, 2);
+            let args = record(Host::Windows, WindowsCapture::Ddagrab, &s, &windows_target(), &[]);
+            assert!(args.iter().any(|arg| arg == "-force_key_frames"), "{args:?}");
+            assert_eq!(args.iter().map(String::as_str).find(|arg| arg.starts_with("-forced")), flag, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn arguments_that_choose_the_video_encoder_are_found() {
+        for args in ["-c:v libx264", "-vcodec libx264", "-crf 20 -codec:v:0 libx264", "-c copy"] {
+            assert!(overrides_video_codec(args), "{args}");
+        }
+        for args in ["", "-c:a aac", "-crf 20 -x265-params c=1"] {
+            assert!(!overrides_video_codec(args), "{args}");
+        }
     }
 
     #[test]

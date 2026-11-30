@@ -718,6 +718,8 @@ pub struct FakeMedia {
     pub crash: Mutex<bool>,
     /// When true, `start` returns `Pending` once before it completes, so a test can act while the encoder starts.
     pub slow_start: Mutex<bool>,
+    /// The hardware encoders that work; `pick_encoder` answers from it. `None` fails every question.
+    pub encoders: Mutex<Option<Vec<laqta_domain::record::VideoCodec>>>,
 }
 
 #[derive(Debug)]
@@ -788,6 +790,21 @@ impl crate::Media for FakeMedia {
                 size_bytes: 1000,
             })
         })
+    }
+    fn pick_encoder(
+        &self,
+        candidates: Vec<laqta_domain::record::VideoCodec>,
+        spec: laqta_domain::record::RecordSpec,
+    ) -> BoxFuture<'_, Result<laqta_domain::record::VideoCodec, PortError>> {
+        self.calls.lock().unwrap().push(format!("pick {candidates:?} {}x{}", spec.area.width, spec.area.height));
+        let answer = match &*self.encoders.lock().unwrap() {
+            None => Err(PortError::Failed("no FFmpeg".into())),
+            Some(working) => candidates
+                .into_iter()
+                .find(|codec| working.contains(codec))
+                .ok_or_else(|| PortError::Unsupported("no working hardware encoder".into())),
+        };
+        Box::pin(async move { answer })
     }
 }
 

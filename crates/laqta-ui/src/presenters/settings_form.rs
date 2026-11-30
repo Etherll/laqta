@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use laqta_domain::Settings;
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::Quality;
+use laqta_domain::record::{Quality, VideoCodec};
 use laqta_domain::settings::{AutoCaptureOptions, limits};
 
 use crate::presenters::settings_numbers::{NumberError, parse_bounded, parse_bounded_or};
@@ -58,12 +58,25 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
         "" | "0" => 0,
         text => bounded(text, "GIF maximum width", limits::GIF_MAX_WIDTH, 0)?,
     };
-    r.quality = if texts.rec_crf.trim().is_empty() {
-        // The field edits CRF only; a bitrate set in the file has no field and stays.
-        if matches!(r.quality, Quality::Bitrate(_)) { r.quality } else { Quality::Default }
-    } else {
-        Quality::Crf(parse_bounded(&texts.rec_crf, limits::CRF.0, limits::CRF.1).map_err(|e| refused("Quality (CRF)", e))? as u8)
+    // The draft says which kind of quality was chosen; only a custom one and a bitrate have a field.
+    r.quality = match r.quality {
+        Quality::Level(level) => Quality::Level(level),
+        Quality::Bitrate(_) => Quality::Bitrate(bounded(&texts.rec_bitrate, "Bitrate", limits::BITRATE_KBPS, 8000)?),
+        Quality::Crf(_) | Quality::Default if texts.rec_crf.trim().is_empty() => Quality::Default,
+        Quality::Crf(_) | Quality::Default => {
+            Quality::Crf(parse_bounded(&texts.rec_crf, limits::CRF.0, limits::CRF.1).map_err(|e| refused("Quality (CRF)", e))? as u8)
+        }
     };
+    // 0 (or nothing) leaves the recording as it is.
+    r.encode.target_size_mb = match texts.rec_target_size.trim() {
+        "" | "0" => 0,
+        text => bounded(text, "Fit to a target size", limits::TARGET_SIZE_MB, 0)?,
+    };
+    r.encode.keyframe_secs = bounded(&texts.rec_keyframe, "Keyframe interval", limits::KEYFRAME_SECS, 0)?;
+    // Its field shows only for a WebP.
+    if r.gif_codec == VideoCodec::WebP {
+        r.encode.webp_quality = bounded(&texts.rec_webp_quality, "WebP quality", limits::WEBP_QUALITY, 75)? as u8;
+    }
     r.countdown_secs = bounded(&texts.rec_countdown, "Countdown", limits::COUNTDOWN_SECS, 0)?;
     r.fixed_duration_secs = bounded(&texts.rec_duration, "Fixed duration", limits::FIXED_DURATION_SECS, 0)?;
     r.microphone = (!texts.rec_microphone.is_empty()).then(|| texts.rec_microphone.clone());
@@ -163,6 +176,10 @@ mod tests {
         r.gif_fps = 10;
         r.gif_max_width = 640;
         r.quality = Quality::Crf(20);
+        r.encode.target_size_mb = 10;
+        r.encode.keyframe_secs = 4;
+        r.gif_codec = VideoCodec::WebP;
+        r.encode.webp_quality = 60;
         r.countdown_secs = 3;
         r.fixed_duration_secs = 30;
         r.microphone = Some("Mic".into());
@@ -188,13 +205,14 @@ mod tests {
     type Slot = fn(&mut InputTexts) -> &mut String;
 
     /// Each bounded field: its name in the message, the text it takes, and its bounds.
-    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 11] {
+    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 12] {
         [
             ("JPEG quality", |t| &mut t.jpeg_quality, limits::JPEG_QUALITY),
             ("Notification time", |t| &mut t.toast_ms, limits::TOAST_DURATION_MS),
             ("Frame rate", |t| &mut t.rec_fps, limits::FPS),
             ("GIF frame rate", |t| &mut t.rec_gif_fps, limits::GIF_FPS),
             ("Quality (CRF)", |t| &mut t.rec_crf, limits::CRF),
+            ("WebP quality", |t| &mut t.rec_webp_quality, limits::WEBP_QUALITY),
             ("Camera size", |t| &mut t.rec_camera_size, limits::CAMERA_SIZE_PERCENT),
             ("Scroll delay", |t| &mut t.scroll[1], limits::SCROLL_DELAY_MS),
             ("Maximum frames", |t| &mut t.scroll[2], limits::SCROLL_FRAMES),
@@ -220,7 +238,10 @@ mod tests {
         apply(&InputTexts::of(&full), &mut back).unwrap();
         assert_eq!(back, full);
 
+        // The kind of quality and the animation format are choices, not texts.
         let mut fresh = Settings::default();
+        fresh.defaults.recording.gif_codec = VideoCodec::WebP;
+        fresh.defaults.recording.quality = Quality::Default;
         apply(&InputTexts::of(&full), &mut fresh).unwrap();
         assert_eq!(fresh, full, "every field the texts carry is written");
     }
@@ -232,7 +253,10 @@ mod tests {
             let typed = |text: String| {
                 let mut texts = base.clone();
                 *slot(&mut texts) = text;
-                apply(&texts, &mut Settings::default())
+                let mut s = Settings::default();
+                s.defaults.recording.quality = Quality::Default;
+                s.defaults.recording.gif_codec = VideoCodec::WebP;
+                apply(&texts, &mut s)
             };
             assert!(typed(min.to_string()).is_ok(), "{field} takes its minimum");
             assert!(typed(max.to_string()).is_ok(), "{field} takes its maximum");
@@ -246,6 +270,14 @@ mod tests {
     }
 
     #[test]
+    fn a_webp_quality_that_is_not_shown_never_stops_a_save() {
+        let texts = InputTexts { rec_webp_quality: "0".into(), ..InputTexts::of(&Settings::default()) };
+        let mut s = Settings::default();
+        apply(&texts, &mut s).unwrap();
+        assert_eq!(s.defaults.recording.encode.webp_quality, 75);
+    }
+
+    #[test]
     fn an_empty_field_takes_its_default() {
         let texts = InputTexts { dir: "/home/u/Shots".into(), ..InputTexts::default() };
         let mut s = Settings::default();
@@ -255,7 +287,8 @@ mod tests {
         assert_eq!(d.general.toast.duration_ms, 3000);
         assert_eq!(d.recording.fps, 30);
         assert_eq!(d.recording.gif_fps, 15);
-        assert_eq!(d.recording.quality, Quality::Default);
+        assert_eq!(d.recording.quality, Settings::default().defaults.recording.quality, "a level has no field to empty");
+        assert_eq!(d.recording.encode, laqta_domain::record::EncodeOptions::default());
         assert_eq!(d.recording.camera.size_percent, 25);
         assert_eq!(d.capture.scrolling.scroll_delay_ms, 300);
         assert_eq!(d.capture.scrolling.max_frames, 50);
@@ -283,6 +316,37 @@ mod tests {
         assert_eq!(back.defaults.recording.quality, Quality::Bitrate(8000));
         assert_eq!(back.auto_capture.interval_ms, 1500);
         assert_eq!(back.defaults.image.auto_jpeg_above_bytes, Some(1500));
+    }
+
+    #[test]
+    fn only_the_chosen_kind_of_quality_reads_its_field() {
+        use laqta_domain::record::QualityLevel;
+        let with = |quality, crf: &str, kbps: &str| {
+            let mut s = Settings::default();
+            s.defaults.recording.quality = quality;
+            let texts = InputTexts { rec_crf: crf.into(), rec_bitrate: kbps.into(), ..InputTexts::of(&Settings::default()) };
+            apply(&texts, &mut s).map(|()| s.defaults.recording.quality)
+        };
+        let high = Quality::Level(QualityLevel::High);
+        assert_eq!(with(high, "banana", "banana"), Ok(high));
+        assert_eq!(with(Quality::Crf(1), "18", "banana"), Ok(Quality::Crf(18)));
+        assert_eq!(with(Quality::Default, "18", ""), Ok(Quality::Crf(18)));
+        assert_eq!(with(Quality::Crf(1), "", ""), Ok(Quality::Default));
+        assert_eq!(with(Quality::Bitrate(1), "banana", "2500"), Ok(Quality::Bitrate(2500)));
+        assert_eq!(with(Quality::Bitrate(1), "", ""), Ok(Quality::Bitrate(8000)));
+        assert!(with(Quality::Bitrate(1), "", "5").is_err());
+    }
+
+    #[test]
+    fn a_target_size_is_off_or_a_size() {
+        let base = InputTexts::of(&Settings::default());
+        for (text, mb) in [("", 0), ("0", 0), ("25", 25)] {
+            let mut s = Settings::default();
+            apply(&InputTexts { rec_target_size: text.into(), ..base.clone() }, &mut s).unwrap();
+            assert_eq!(s.defaults.recording.encode.target_size_mb, mb, "{text:?}");
+        }
+        let err = apply(&InputTexts { rec_target_size: "-1".into(), ..base }, &mut Settings::default()).expect_err("negative");
+        assert!(err.to_string().starts_with("Fit to a target size"), "{err}");
     }
 
     #[test]

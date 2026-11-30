@@ -2,7 +2,7 @@
 //! for a quality setting, the part of an area that a monitor shows, the copy of that part into a frame,
 //! and the even sizes H.264 needs. Times are in 100 ns units, Media Foundation's unit.
 
-use laqta_domain::record::{Quality, VideoCodec};
+use laqta_domain::record::{Container, Effort, EncodeOptions, Quality, QualityLevel, VideoCodec};
 
 /// Media Foundation's time unit: 100 ns.
 pub(crate) const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -109,12 +109,23 @@ const CRF_BITS: [(u8, u64); 7] = [(12, 320), (18, 160), (23, 80), (28, 40), (34,
 const MIN_CRF_BITRATE: u64 = 250_000;
 const MAX_CRF_BITRATE: u64 = 100_000_000;
 
+/// The CRF that gives each quality level its own row of `CRF_BITS`. Balanced is `Quality::Default`.
+fn level_crf(level: QualityLevel) -> u8 {
+    match level {
+        QualityLevel::Small => 28,
+        QualityLevel::Balanced => 23,
+        QualityLevel::High => 18,
+        QualityLevel::Best => 12,
+    }
+}
+
 /// The target bitrate in bits per second for `quality` at this size and rate. A CRF maps through
-/// `CRF_BITS`. `Bitrate(kbps)` is used as given. `Default` is CRF 23.
+/// `CRF_BITS`, and a level through its CRF there. `Bitrate(kbps)` is used as given. `Default` is CRF 23.
 pub(crate) fn bitrate_bps(quality: Quality, width: u32, height: u32, fps: u32) -> u32 {
     let bps = match quality {
         Quality::Bitrate(kbps) if kbps > 0 => u64::from(kbps) * 1000,
         Quality::Crf(crf) => crf_bitrate(crf, width, height, fps),
+        Quality::Level(level) => crf_bitrate(level_crf(level), width, height, fps),
         Quality::Bitrate(_) | Quality::Default => crf_bitrate(DEFAULT_CRF, width, height, fps),
     };
     u32::try_from(bps).unwrap_or(u32::MAX)
@@ -135,6 +146,19 @@ pub(crate) fn even_floor(n: u32) -> u32 {
 /// the sink writer reaches through its hardware transforms.
 pub(crate) fn is_h264(codec: VideoCodec) -> bool {
     matches!(codec, VideoCodec::X264 | VideoCodec::Nvenc | VideoCodec::Amf | VideoCodec::Qsv)
+}
+
+/// Whether the native recorder must leave `options` to FFmpeg. It writes MP4 with 192 kbit/s stereo sound
+/// and no frame, keyframe, size or effort settings of its own, so any of those settings is FFmpeg's to apply.
+pub(crate) fn declines(options: &EncodeOptions) -> bool {
+    options.max_height != 0
+        || options.skip_unchanged
+        || options.keyframe_secs != 0
+        || options.sharp_text
+        || matches!(options.container, Container::Mkv)
+        || options.audio_mono
+        || options.audio_kbps != 192
+        || options.effort != Effort::Balanced
 }
 
 /// A rectangle of pixels. `x` and `y` are signed, because an area may start left of or above its monitor.
@@ -301,6 +325,46 @@ mod tests {
         assert!(!is_h264(VideoCodec::X265));
         assert!(!is_h264(VideoCodec::Gif));
         assert!(!is_h264(VideoCodec::Vp9));
+        assert!(!is_h264(VideoCodec::NvencHevc));
+        assert!(!is_h264(VideoCodec::AmfHevc));
+        assert!(!is_h264(VideoCodec::QsvHevc));
+        assert!(!is_h264(VideoCodec::NvencAv1));
+        assert!(!is_h264(VideoCodec::AmfAv1));
+        assert!(!is_h264(VideoCodec::QsvAv1));
+    }
+
+    #[test]
+    fn default_encode_options_are_not_declined() {
+        assert!(!declines(&EncodeOptions::default()));
+    }
+
+    #[test]
+    fn each_option_off_its_default_declines() {
+        let base = EncodeOptions::default();
+        let each = [
+            EncodeOptions { max_height: 720, ..base },
+            EncodeOptions { skip_unchanged: true, ..base },
+            EncodeOptions { keyframe_secs: 2, ..base },
+            EncodeOptions { sharp_text: true, ..base },
+            EncodeOptions { container: Container::Mkv, ..base },
+            EncodeOptions { audio_mono: true, ..base },
+            EncodeOptions { audio_kbps: 128, ..base },
+            EncodeOptions { effort: Effort::Faster, ..base },
+        ];
+        for options in each {
+            assert!(declines(&options), "{options:?} should be left to FFmpeg");
+        }
+    }
+
+    #[test]
+    fn level_bitrates_rise_from_small_to_best() {
+        let rate = |level| bitrate_bps(Quality::Level(level), 1920, 1080, 30);
+        let (small, balanced, high, best) =
+            (rate(QualityLevel::Small), rate(QualityLevel::Balanced), rate(QualityLevel::High), rate(QualityLevel::Best));
+        assert!(small < balanced, "Small {small} < Balanced {balanced}");
+        assert!(balanced < high, "Balanced {balanced} < High {high}");
+        assert!(high < best, "High {high} < Best {best}");
+        assert_eq!(balanced, bitrate_bps(Quality::Default, 1920, 1080, 30), "Balanced is the default");
     }
 
     fn area(x: i32, y: i32, width: u32, height: u32) -> Rect {

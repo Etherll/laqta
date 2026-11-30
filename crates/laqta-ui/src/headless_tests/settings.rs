@@ -164,3 +164,43 @@ fn a_page_with_no_overrides_has_no_note(cx: &mut TestAppContext) {
     draw(&mut vcx);
     assert!(vcx.debug_bounds("override-note").is_none());
 }
+
+/// The Recording page draws for every format and kind of quality, and shows only the fields they use.
+#[gpui::test]
+fn the_recording_page_draws_for_every_format_and_quality(cx: &mut TestAppContext) {
+    use laqta_domain::record::{Quality, QualityLevel, VideoCodec};
+    let qualities = [Quality::Level(QualityLevel::High), Quality::Crf(20), Quality::Default, Quality::Bitrate(4000)];
+    for codec in VideoCodec::ALL {
+        for quality in qualities {
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = laqta_domain::Settings::default_for(dir.path().to_path_buf());
+            let r = &mut settings.defaults.recording;
+            if codec.is_animation() {
+                r.gif_codec = codec;
+            } else {
+                r.codec = codec;
+            }
+            r.quality = quality;
+            let ui = services(QueuedSpawner::default(), dir.path());
+            ui.app.set_settings(settings);
+            install(cx, ui);
+            cx.update(crate::settings_window::open);
+            let window = *cx.windows().last().expect("the settings window");
+            let mut vcx = VisualTestContext::from_window(window, cx);
+            draw(&mut vcx);
+            let nav = vcx.debug_bounds("nav-Recording").expect("the Recording page's entry");
+            vcx.simulate_click(nav.center(), Modifiers::default());
+            draw(&mut vcx);
+            // Each is off its default, so a row that shows has its reset button.
+            for (id, shown) in [
+                ("rec-quality-reset", true),
+                ("rec-crf-reset", quality == Quality::Crf(20)),
+                ("rec-bitrate-reset", quality == Quality::Bitrate(4000)),
+            ] {
+                assert_eq!(vcx.debug_bounds(id).is_some(), shown, "{id} with {codec:?} {quality:?}");
+            }
+            vcx.update(|window, _| window.remove_window());
+            vcx.run_until_parked();
+        }
+    }
+}

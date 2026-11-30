@@ -5,6 +5,7 @@
 
 pub mod argv;
 mod download;
+mod encoders;
 mod locate;
 mod media;
 mod process;

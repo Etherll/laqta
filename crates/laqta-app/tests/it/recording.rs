@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use async_broadcast::Receiver;
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
-use laqta_domain::record::{AudioDevice, RecordSpec, RecordingSettings};
+use laqta_domain::record::{AudioDevice, Container, RecordSpec, RecordingSettings, VideoCodec};
 use laqta_domain::region::{Button, HoverTarget, RegionInput, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettingsPatch, Workflow, WorkflowId};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
@@ -1230,5 +1230,421 @@ fn the_active_window_is_the_one_at_the_start_not_after_the_download() {
         block_on(fut).unwrap();
 
         assert_eq!(media.inner.calls.lock().unwrap().clone(), vec!["start X264 4x2".to_owned()]);
+    });
+}
+
+// Encoder choice and fit to size. `FileMedia` writes real files, so a fit can be checked by the bytes it leaves.
+
+/// A media port that writes real files: `start` writes `recorded` bytes at the output. `transcode` writes the bytes its
+/// plan's bitrate makes over `duration` seconds, scaled by the next entry of `fit_scale` (1.0 once none is left).
+/// `probe` reports `duration`. Every call is noted in `calls`.
+#[derive(Default)]
+struct FileMedia {
+    calls: Arc<Mutex<Vec<String>>>,
+    recorded: u64,
+    duration: f64,
+    probe_fails: bool,
+    transcode_fails: bool,
+    fit_scale: Mutex<Vec<f64>>,
+    /// The hardware encoders that work, answered as `FakeMedia` answers them. `None` fails every question.
+    encoders: Option<Vec<VideoCodec>>,
+    /// The probe never answers, so only a stop can end the start.
+    pending_pick: bool,
+}
+
+impl FileMedia {
+    fn of(recorded: u64) -> Arc<Self> {
+        Arc::new(FileMedia { recorded, duration: 10.0, ..FileMedia::default() })
+    }
+
+    fn note(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn noted(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// The recording a `FileMedia` started. Its file is already written, so `stop` only reports it.
+struct FileHandle {
+    calls: Arc<Mutex<Vec<String>>>,
+    output: PathBuf,
+}
+
+impl RecordingHandle for FileHandle {
+    fn pause(&mut self) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn resume(&mut self) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop(self: Box<Self>) -> BoxFuture<'static, Result<PathBuf, PortError>> {
+        self.calls.lock().unwrap().push("stop".into());
+        let output = self.output.clone();
+        Box::pin(async move { Ok(output) })
+    }
+    fn abort(self: Box<Self>) -> BoxFuture<'static, Result<(), PortError>> {
+        let _ = std::fs::remove_file(&self.output);
+        Box::pin(async { Ok(()) })
+    }
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+}
+
+impl Media for FileMedia {
+    fn prepare(&self, _spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn start(
+        &self,
+        _input: RecordingInput,
+        spec: RecordSpec,
+        output: PathBuf,
+    ) -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>> {
+        self.note(format!("start {:?} {}x{}", spec.codec, spec.area.width, spec.area.height));
+        std::fs::write(&output, vec![0u8; self.recorded as usize]).unwrap();
+        let handle: Box<dyn RecordingHandle> = Box::new(FileHandle { calls: self.calls.clone(), output });
+        Box::pin(async move { Ok(handle) })
+    }
+    fn transcode(&self, _input: &Path, output: &Path, spec: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
+        self.note(format!("transcode {:?} fit={}", spec.codec, spec.fit.is_some()));
+        if self.transcode_fails {
+            return Box::pin(async { Err(PortError::Failed("the encoder stopped".into())) });
+        }
+        let scale = {
+            let mut scales = self.fit_scale.lock().unwrap();
+            if scales.is_empty() { 1.0 } else { scales.remove(0) }
+        };
+        let kbps = spec.fit.map_or(0, |plan| plan.video_kbps + plan.audio_kbps);
+        let bytes = (f64::from(kbps) * 125.0 * self.duration * scale) as usize;
+        std::fs::write(output, vec![0u8; bytes]).unwrap();
+        Box::pin(async { Ok(()) })
+    }
+    fn probe(&self, input: &Path) -> BoxFuture<'_, Result<MediaInfo, PortError>> {
+        self.note("probe".into());
+        if self.probe_fails {
+            return Box::pin(async { Err(PortError::Failed("the file cannot be read".into())) });
+        }
+        let info = MediaInfo {
+            duration_secs: self.duration,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            video_codec: "h264".into(),
+            audio_codec: None,
+            size_bytes: std::fs::metadata(input).map_or(0, |meta| meta.len()),
+        };
+        Box::pin(async move { Ok(info) })
+    }
+    fn pick_encoder(&self, candidates: Vec<VideoCodec>, spec: RecordSpec) -> BoxFuture<'_, Result<VideoCodec, PortError>> {
+        self.note(format!("pick {candidates:?} {}x{}", spec.area.width, spec.area.height));
+        if self.pending_pick {
+            return Box::pin(std::future::pending::<Result<VideoCodec, PortError>>());
+        }
+        let answer = match &self.encoders {
+            None => Err(PortError::Failed("no FFmpeg".into())),
+            Some(working) => candidates
+                .into_iter()
+                .find(|codec| working.contains(codec))
+                .ok_or_else(|| PortError::Unsupported("no working hardware encoder".into())),
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+/// The file a recording was stopped with, from its `RecordingStopped` event.
+fn stopped(seen: &[TaskEvent]) -> Option<PathBuf> {
+    seen.iter().find_map(|event| match event {
+        TaskEvent::RecordingStopped { path, .. } => Some(path.clone()),
+        _ => None,
+    })
+}
+
+/// The steps that failed, with their reasons.
+fn step_failures(seen: &[TaskEvent]) -> Vec<(&'static str, String)> {
+    seen.iter()
+        .filter_map(|event| match event {
+            TaskEvent::StepFailed { step, reason, .. } => Some((*step, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a recording reported when it was stopped: its events, its file, the file's size, and how many files are in
+/// its folder.
+struct Stopped {
+    events: Vec<TaskEvent>,
+    size: u64,
+    files: usize,
+}
+
+/// Starts `action` with `target_mb` as the fit target, stops it, and reports the result.
+fn record_and_stop_fitting(media: Arc<FileMedia>, target_mb: u32, action: Action) -> Stopped {
+    let tmp = TempDir::new().unwrap();
+    let swap = Swap { media: Some(media), ..Swap::default() };
+    let mut h = harness_with(
+        tmp.path(),
+        move |s| {
+            custom_region(s);
+            s.defaults.recording.encode.target_size_mb = target_mb;
+        },
+        swap,
+    );
+    start(&h, action).unwrap();
+    h.app.recording_stop();
+    settle(&mut h);
+    let seen = events(&mut h);
+    let told = h.notifier.toasts.lock().unwrap().iter().any(|t| t.title == "Fit to a target size");
+    assert_eq!(told, !step_failures(&seen).is_empty(), "a fit that failed shows a toast, and no other does");
+    assert!(!h.app.is_finishing_recording(), "a quit has nothing left to wait for");
+    let path = stopped(&seen).expect("RecordingStopped");
+    let size = std::fs::metadata(&path).unwrap().len();
+    let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    Stopped { events: seen, size, files }
+}
+
+const PICK_ALL_H264: &str = "pick [Nvenc, Amf, Qsv, Vaapi, VtH264] 4x4";
+
+#[test]
+fn automatic_choice_records_with_the_first_hardware_encoder_that_works() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.encode.auto_hardware = true;
+        });
+        *h.media.encoders.lock().unwrap() = Some(vec![VideoCodec::Amf]);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec![PICK_ALL_H264.to_owned(), "start Amf 4x4".to_owned()]);
+    });
+}
+
+#[test]
+fn automatic_choice_with_no_working_encoder_uses_the_processor_silently() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.encode.auto_hardware = true;
+        });
+        *h.media.encoders.lock().unwrap() = Some(vec![]);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec![PICK_ALL_H264.to_owned(), "start X264 4x4".to_owned()]);
+        assert!(step_failures(&events(&mut h)).is_empty());
+    });
+}
+
+#[test]
+fn an_explicit_hardware_encoder_that_cannot_run_falls_back_with_one_notice() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.codec = VideoCodec::Nvenc;
+        });
+        *h.media.encoders.lock().unwrap() = Some(vec![]);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec!["pick [Nvenc] 4x4".to_owned(), "start X264 4x4".to_owned()]);
+        h.app.recording_stop();
+        settle(&mut h);
+        let seen = events(&mut h);
+        assert_eq!(step_failures(&seen), vec![("hardware encoding", "It doesn't work here, so the processor is used.".to_owned())]);
+        assert_eq!(stopped(&seen).expect("RecordingStopped").extension().and_then(|e| e.to_str()), Some("mp4"));
+        let toasts = h.notifier.toasts.lock().unwrap();
+        assert!(toasts.iter().any(|t| t.title == "Hardware encoding" && t.body.contains("processor")), "the user is told");
+    });
+}
+
+#[test]
+fn an_explicit_hardware_encoder_whose_check_cannot_run_is_kept() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.codec = VideoCodec::Nvenc;
+        });
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec!["pick [Nvenc] 4x4".to_owned(), "start Nvenc 4x4".to_owned()]);
+        assert!(step_failures(&events(&mut h)).is_empty());
+    });
+}
+
+#[test]
+fn software_and_gif_recordings_are_never_checked() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.encode.auto_hardware = true;
+        });
+        *h.media.encoders.lock().unwrap() = Some(vec![VideoCodec::Nvenc]);
+        start(&h, Action::ScreenRecorderGifCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec!["start Gif 4x4".to_owned()]);
+
+        // A format with no hardware encoder has nothing to check either.
+        let h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.encode.auto_hardware = true;
+            s.defaults.recording.codec = VideoCodec::Vp9;
+        });
+        *h.media.encoders.lock().unwrap() = Some(vec![VideoCodec::Nvenc]);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(calls(&h), vec!["start Vp9 4x4".to_owned()]);
+    });
+}
+
+#[test]
+fn a_clipped_area_is_checked_again_at_the_size_that_is_recorded() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let stream = Arc::new(OneMonitorStream { inner: FakeScreenStream::default() });
+        let swap = Swap { stream: Some(stream), ..Swap::default() };
+        let h = harness_with(
+            tmp.path(),
+            |s| {
+                s.defaults.capture.custom_region = Some(PhysRect { x: 4, y: 0, width: 10, height: 6 });
+                s.defaults.recording.encode.auto_hardware = true;
+            },
+            swap,
+        );
+        *h.media.encoders.lock().unwrap() = Some(vec![VideoCodec::Nvenc]);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        assert_eq!(
+            calls(&h),
+            vec![
+                "pick [Nvenc, Amf, Qsv, Vaapi, VtH264] 10x6".to_owned(),
+                "pick [Nvenc, Amf, Qsv, Vaapi, VtH264] 6x6".to_owned(),
+                "start Nvenc 6x6".to_owned(),
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_stop_while_the_encoder_is_checked_starts_nothing() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let media = Arc::new(FileMedia { pending_pick: true, ..FileMedia::default() });
+        let swap = Swap { media: Some(media.clone()), ..Swap::default() };
+        let mut h = harness_with(
+            tmp.path(),
+            |s| {
+                custom_region(s);
+                s.defaults.recording.encode.auto_hardware = true;
+            },
+            swap,
+        );
+        let mut fut = h.app.dispatch(Action::ScreenRecorderCustomRegion, None);
+        assert_pending(&mut fut);
+        h.app.recording_stop();
+        assert_eq!(block_on(fut).unwrap(), Dispatched::Done);
+
+        assert!(!h.app.is_recording());
+        assert!(media.noted().iter().all(|call| !call.starts_with("start")), "{:?}", media.noted());
+        assert!(h.stream.opened.lock().unwrap().is_empty(), "the stream is not opened");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "nothing is written");
+        assert!(failures(&events(&mut h)).iter().any(|(error, _)| matches!(error, AppError::Cancelled)));
+    });
+}
+
+#[test]
+fn an_mkv_container_names_the_file_mkv() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), |s| {
+            custom_region(s);
+            s.defaults.recording.codec = VideoCodec::X265;
+            s.defaults.recording.encode.container = Container::Mkv;
+        });
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        h.app.recording_stop();
+        settle(&mut h);
+        let path = stopped(&events(&mut h)).expect("RecordingStopped");
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mkv"));
+        assert_eq!(calls(&h), vec!["start X265 4x4".to_owned(), "stop".to_owned()]);
+    });
+}
+
+#[test]
+fn a_recording_over_the_target_is_fitted_in_place() {
+    in_pool(|| {
+        let media = FileMedia::of(3_000_000);
+        let stopped = record_and_stop_fitting(media.clone(), 1, Action::ScreenRecorderCustomRegion);
+        assert!(stopped.size > 0 && stopped.size <= 1_000_000, "{} bytes", stopped.size);
+        assert_eq!(stopped.files, 1, "the fitted file replaces the recording and no temp file is left");
+        assert!(step_failures(&stopped.events).is_empty());
+        assert_eq!(
+            media.noted(),
+            vec!["start X264 4x4".to_owned(), "stop".to_owned(), "probe".to_owned(), "transcode Some(X264) fit=true".to_owned()]
+        );
+    });
+}
+
+#[test]
+fn a_fit_still_over_the_target_is_tried_once_more_with_a_lower_bitrate() {
+    in_pool(|| {
+        let media = Arc::new(FileMedia { recorded: 3_000_000, duration: 10.0, fit_scale: Mutex::new(vec![1.2]), ..FileMedia::default() });
+        let stopped = record_and_stop_fitting(media.clone(), 1, Action::ScreenRecorderCustomRegion);
+        assert!(stopped.size <= 1_000_000, "{} bytes", stopped.size);
+        assert_eq!(stopped.files, 1);
+        assert!(step_failures(&stopped.events).is_empty());
+        assert_eq!(media.noted().iter().filter(|call| call.starts_with("transcode")).count(), 2);
+    });
+}
+
+#[test]
+fn each_failed_fit_keeps_the_recording_and_leaves_no_temp_file() {
+    in_pool(|| {
+        let recorded = 3_000_000;
+        let cases = [
+            (
+                "the probe fails",
+                FileMedia { recorded, duration: 10.0, probe_fails: true, ..FileMedia::default() },
+                "Making it smaller failed. Kept as recorded.",
+            ),
+            (
+                "the encode fails",
+                FileMedia { recorded, duration: 10.0, transcode_fails: true, ..FileMedia::default() },
+                "Making it smaller failed. Kept as recorded.",
+            ),
+            (
+                "still over after the retry",
+                FileMedia { recorded, duration: 10.0, fit_scale: Mutex::new(vec![1.2, 1.5]), ..FileMedia::default() },
+                "Still over that size. Kept as recorded.",
+            ),
+            (
+                "no bitrate fits",
+                FileMedia { recorded, duration: 100_000.0, ..FileMedia::default() },
+                "Too long for that size. Kept as recorded.",
+            ),
+            (
+                "the length is unknown",
+                FileMedia { recorded, duration: 0.0, ..FileMedia::default() },
+                "Making it smaller failed. Kept as recorded.",
+            ),
+        ];
+        for (case, media, reason) in cases {
+            let stopped = record_and_stop_fitting(Arc::new(media), 1, Action::ScreenRecorderCustomRegion);
+            assert_eq!(stopped.size, recorded, "{case}: the original bytes are kept");
+            assert_eq!(stopped.files, 1, "{case}: no temp file is left");
+            assert_eq!(step_failures(&stopped.events), vec![("fit to size", reason.to_owned())], "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_recording_under_the_target_and_an_animation_are_not_touched() {
+    in_pool(|| {
+        let media = FileMedia::of(100_000);
+        let stopped = record_and_stop_fitting(media.clone(), 1, Action::ScreenRecorderCustomRegion);
+        assert_eq!(stopped.size, 100_000);
+        assert_eq!(media.noted(), vec!["start X264 4x4".to_owned(), "stop".to_owned()]);
+
+        let media = FileMedia::of(3_000_000);
+        let stopped = record_and_stop_fitting(media.clone(), 1, Action::ScreenRecorderGifCustomRegion);
+        assert_eq!(stopped.size, 3_000_000, "a GIF is never fitted");
+        assert_eq!(media.noted(), vec!["start Gif 4x4".to_owned(), "stop".to_owned()]);
     });
 }

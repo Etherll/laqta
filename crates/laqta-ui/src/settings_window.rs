@@ -156,6 +156,9 @@ struct SettingsWindow {
     /// Run-at-login and file-manager menu state, read off the UI thread (`refresh_integration`).
     /// `None` until the first read lands.
     integration_status: Option<(Result<bool, String>, Result<bool, String>)>,
+    /// The hardware encoders found not to work here. `None` until the Recording page first opens
+    /// (`check_encoders`); it fills in as each answer lands.
+    failed_encoders: Option<Vec<laqta_domain::record::VideoCodec>>,
     focus: FocusHandle,
     language: Entity<SelectState<Vec<SharedString>>>,
     /// The shortcut row listening for a key combination, and the focus that receives its keys.
@@ -179,6 +182,10 @@ struct RecordingInputs {
     gif_fps: Entity<InputState>,
     gif_max_width: Entity<InputState>,
     crf: Entity<InputState>,
+    bitrate: Entity<InputState>,
+    target_size: Entity<InputState>,
+    keyframe: Entity<InputState>,
+    webp_quality: Entity<InputState>,
     countdown: Entity<InputState>,
     duration: Entity<InputState>,
     microphone: Entity<InputState>,
@@ -241,6 +248,10 @@ impl SettingsWindow {
             gif_fps: input(&x.rec_gif_fps),
             gif_max_width: input(&x.rec_gif_max_width),
             crf: input(&x.rec_crf),
+            bitrate: input(&x.rec_bitrate),
+            target_size: input(&x.rec_target_size),
+            keyframe: input(&x.rec_keyframe),
+            webp_quality: input(&x.rec_webp_quality),
             countdown: input(&x.rec_countdown),
             duration: input(&x.rec_duration),
             microphone: input(&x.rec_microphone),
@@ -306,6 +317,7 @@ impl SettingsWindow {
             page: Page::General,
             flash: Default::default(),
             integration_status: None,
+            failed_encoders: None,
         };
         this.rebuild_workflow_inputs(window, cx);
         this.rebuild_host_inputs(window, cx);
@@ -326,6 +338,32 @@ impl SettingsWindow {
                 this.integration_status = Some(status);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Asks, once per window, which hardware encoders work on this machine. Only the labels on the
+    /// Recording page depend on the answers.
+    fn check_encoders(&mut self, cx: &mut Context<Self>) {
+        use laqta_domain::record::VideoCodec;
+        if self.failed_encoders.is_some() {
+            return;
+        }
+        self.failed_encoders = Some(Vec::new());
+        let works = cx.global::<UiState>().services.encoder_works.clone();
+        cx.spawn(async move |this, cx| {
+            for codec in VideoCodec::available(crate::host_os()).filter(|codec| codec.vendor().is_some()) {
+                if works(codec).await != Some(false) {
+                    continue;
+                }
+                let kept = this.update(cx, |this, cx| {
+                    this.failed_encoders.get_or_insert_default().push(codec);
+                    cx.notify();
+                });
+                if kept.is_err() {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -388,6 +426,10 @@ impl SettingsWindow {
             rec_gif_fps: v(&self.rec.gif_fps),
             rec_gif_max_width: v(&self.rec.gif_max_width),
             rec_crf: v(&self.rec.crf),
+            rec_bitrate: v(&self.rec.bitrate),
+            rec_target_size: v(&self.rec.target_size),
+            rec_keyframe: v(&self.rec.keyframe),
+            rec_webp_quality: v(&self.rec.webp_quality),
             rec_countdown: v(&self.rec.countdown),
             rec_duration: v(&self.rec.duration),
             rec_microphone: v(&self.rec.microphone),
@@ -703,6 +745,7 @@ impl SettingsWindow {
         fresh.ai = std::mem::take(&mut self.ai);
         fresh.update = self.update.take();
         fresh.integration_status = self.integration_status.take();
+        fresh.failed_encoders = self.failed_encoders.take();
         fresh.focus = self.focus.clone();
         fresh.search = self.search.clone();
         fresh.query = std::mem::take(&mut self.query);
@@ -1244,46 +1287,172 @@ impl SettingsWindow {
     }
 
     fn recording(&self, cx: &mut Context<Self>) -> gpui::Div {
-        use laqta_domain::record::VideoCodec;
-        let codec_opts: Vec<(VideoCodec, &'static str)> = VideoCodec::available(crate::host_os()).map(|c| (c, c.label())).collect();
-        let mut codec_reset = [
-            self.value_reset(
-                "video-codec-reset",
-                &codec_opts,
-                |s| s.defaults.recording.codec,
-                |this, c, _| this.draft.defaults.recording.codec = c,
-                cx,
-            ),
-            self.value_reset(
-                "gif-codec-reset",
-                &codec_opts,
-                |s| s.defaults.recording.gif_codec,
-                |this, c, _| this.draft.defaults.recording.gif_codec = c,
-                cx,
-            ),
+        use laqta_domain::record::{Container, Effort, GifDither, HwVendor, Quality, QualityLevel, VideoCodec, VideoFormat};
+        let os = crate::host_os();
+        let r = self.draft.defaults.recording.clone();
+        let format = r.codec.format().unwrap_or(VideoFormat::H264);
+
+        let format_opts = VideoFormat::ALL.map(|f| (f, f.label()));
+        let format_of = |s: &Settings| s.defaults.recording.codec.format().unwrap_or(VideoFormat::H264);
+        // Another format keeps the hardware when it has an encoder for it.
+        fn set_format(this: &mut SettingsWindow, format: VideoFormat) {
+            let r = &mut this.draft.defaults.recording;
+            let same = VideoCodec::with(format, r.codec.vendor()).filter(|codec| codec.available_on(crate::host_os()));
+            if let Some(codec) = same.or_else(|| VideoCodec::with(format, None)) {
+                r.codec = codec;
+            }
+        }
+        let format_reset = self.value_reset("video-format-reset", &format_opts, format_of, |this, f, _| set_format(this, f), cx);
+        let formats = format_opts
+            .into_iter()
+            .map(|(f, l)| {
+                let l = match f {
+                    VideoFormat::H264 => "H.264 (plays everywhere)",
+                    VideoFormat::Hevc => "H.265 (smaller)",
+                    VideoFormat::Av1 => "AV1 (smallest)",
+                    _ => l,
+                };
+                self.opt(l, format == f, move |this| set_format(this, f), cx)
+            })
+            .collect();
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Encoder {
+            Auto,
+            On(Option<HwVendor>),
+        }
+        fn encoder_of(s: &Settings) -> Encoder {
+            let r = &s.defaults.recording;
+            if r.encode.auto_hardware { Encoder::Auto } else { Encoder::On(r.codec.vendor()) }
+        }
+        fn set_encoder(this: &mut SettingsWindow, encoder: Encoder) {
+            let r = &mut this.draft.defaults.recording;
+            r.encode.auto_hardware = encoder == Encoder::Auto;
+            let vendor = match encoder {
+                Encoder::Auto => None,
+                Encoder::On(vendor) => vendor,
+            };
+            let format = r.codec.format().unwrap_or(VideoFormat::H264);
+            if let Some(codec) = VideoCodec::with(format, vendor) {
+                r.codec = codec;
+            }
+        }
+        let vendors: Vec<(HwVendor, VideoCodec)> = HwVendor::ALL
+            .into_iter()
+            .filter(|vendor| vendor.available_on(os))
+            .filter_map(|vendor| Some((vendor, VideoCodec::with(format, Some(vendor))?)))
+            .collect();
+        let encoder = encoder_of(&self.draft);
+        let encoder_reset = self.value_reset(
+            "video-encoder-reset",
+            &[(Encoder::Auto, "Automatic"), (Encoder::On(None), "Processor")],
+            encoder_of,
+            |this, e, _| set_encoder(this, e),
+            cx,
+        );
+        let mut encoders = vec![
+            self.opt("Automatic", encoder == Encoder::Auto, |this| set_encoder(this, Encoder::Auto), cx),
+            self.opt("Processor (smallest files)", encoder == Encoder::On(None), |this| set_encoder(this, Encoder::On(None)), cx),
         ];
-        let r = &self.draft.defaults.recording;
-        let codecs = |gif: bool, this: &Self, cx: &mut Context<Self>| {
-            let current = if gif { this.draft.defaults.recording.gif_codec } else { this.draft.defaults.recording.codec };
-            let opts = VideoCodec::available(crate::host_os())
-                .filter(|c| matches!(c, VideoCodec::Gif | VideoCodec::WebP | VideoCodec::Apng) == gif)
-                .map(|c| {
-                    this.opt(
-                        c.label(),
-                        current == c,
-                        move |this| {
-                            if gif {
-                                this.draft.defaults.recording.gif_codec = c;
-                            } else {
-                                this.draft.defaults.recording.codec = c;
-                            }
-                        },
-                        cx,
-                    )
-                })
-                .collect();
-            widgets::choice(if gif { "gif-codec" } else { "video-codec" }, opts, cx)
-        };
+        for (vendor, codec) in &vendors {
+            let (vendor, failed) = (*vendor, self.failed_encoders.as_ref().is_some_and(|failed| failed.contains(codec)));
+            let label = if failed { format!("{} (doesn't work here)", vendor.label()) } else { vendor.label().to_owned() };
+            let this = Encoder::On(Some(vendor));
+            encoders.push(self.opt(label, encoder == this, move |w| set_encoder(w, this), cx));
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Level(QualityLevel),
+            Custom,
+            Bitrate,
+        }
+        fn kind_of(s: &Settings) -> Kind {
+            match s.defaults.recording.quality {
+                Quality::Level(level) => Kind::Level(level),
+                Quality::Crf(_) | Quality::Default => Kind::Custom,
+                Quality::Bitrate(_) => Kind::Bitrate,
+            }
+        }
+        fn set_kind(this: &mut SettingsWindow, kind: Kind) {
+            this.draft.defaults.recording.quality = match kind {
+                Kind::Level(level) => Quality::Level(level),
+                Kind::Custom => Quality::Default,
+                Kind::Bitrate => Quality::Bitrate(8000),
+            };
+        }
+        let kind_opts = [
+            (Kind::Level(QualityLevel::Small), "Small file"),
+            (Kind::Level(QualityLevel::Balanced), "Balanced"),
+            (Kind::Level(QualityLevel::High), "High"),
+            (Kind::Level(QualityLevel::Best), "Best"),
+            (Kind::Custom, "Custom (CRF)"),
+            (Kind::Bitrate, "Fixed bitrate"),
+        ];
+        let kind = kind_of(&self.draft);
+        let kind_reset = self.value_reset("rec-quality-reset", &kind_opts, kind_of, |this, k, _| set_kind(this, k), cx);
+        let kinds = kind_opts.into_iter().map(|(k, l)| self.opt(l, kind == k, move |this| set_kind(this, k), cx)).collect();
+
+        macro_rules! encode_choice {
+            ($id:literal, $reset:literal, $field:ident, $opts:expr) => {{
+                let opts = $opts;
+                let reset = self.value_reset(
+                    $reset,
+                    &opts,
+                    |s| s.defaults.recording.encode.$field,
+                    |this, v, _| this.draft.defaults.recording.encode.$field = v,
+                    cx,
+                );
+                let items = opts
+                    .into_iter()
+                    .map(|(v, l)| self.opt(l, r.encode.$field == v, move |this| this.draft.defaults.recording.encode.$field = v, cx))
+                    .collect();
+                (reset, widgets::choice($id, items, cx))
+            }};
+        }
+        let (height_reset, heights) = encode_choice!(
+            "rec-height",
+            "rec-height-reset",
+            max_height,
+            [(0, "Full size"), (2160, "2160p"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p")]
+        );
+        let (effort_reset, efforts) = encode_choice!(
+            "rec-effort",
+            "rec-effort-reset",
+            effort,
+            [(Effort::Faster, "Low"), (Effort::Balanced, "Medium"), (Effort::Smaller, "High")]
+        );
+        let (kbps_reset, kbps) = encode_choice!(
+            "rec-audio-kbps",
+            "rec-audio-kbps-reset",
+            audio_kbps,
+            [(64, "64 kbps"), (96, "96 kbps"), (128, "128 kbps"), (192, "192 kbps"), (256, "256 kbps"), (320, "320 kbps")]
+        );
+        let (container_reset, containers) =
+            encode_choice!("rec-container", "rec-container-reset", container, [(Container::Mp4, "MP4"), (Container::Mkv, "MKV")]);
+        let (colors_reset, colors) =
+            encode_choice!("gif-colors", "gif-colors-reset", gif_colors, [(256, "256"), (128, "128"), (64, "64"), (32, "32")]);
+        let (dither_reset, dithers) = encode_choice!(
+            "gif-dither",
+            "gif-dither-reset",
+            gif_dither,
+            [(GifDither::Bayer, "Pattern"), (GifDither::FloydSteinberg, "Smooth"), (GifDither::None, "Off")]
+        );
+
+        let gif_opts = [VideoCodec::Gif, VideoCodec::WebP, VideoCodec::Apng].map(|c| (c, c.label()));
+        let gif_reset = self.value_reset(
+            "gif-codec-reset",
+            &gif_opts,
+            |s| s.defaults.recording.gif_codec,
+            |this, c, _| this.draft.defaults.recording.gif_codec = c,
+            cx,
+        );
+        let gif_codecs = gif_opts
+            .into_iter()
+            .map(|(c, l)| self.opt(l, r.gif_codec == c, move |this| this.draft.defaults.recording.gif_codec = c, cx))
+            .collect();
+        let sharp = matches!(format, VideoFormat::H264 | VideoFormat::Hevc)
+            && (r.encode.auto_hardware || matches!(r.codec.vendor(), None | Some(HwVendor::Nvenc)));
         use laqta_domain::record::{CameraShape as S, Corner as C, RecorderBackend as B};
         let cam = &r.camera;
         let shape_opts = [(S::Circle, "Circle"), (S::RoundedRectangle, "Rounded"), (S::Rectangle, "Rectangle")];
@@ -1329,7 +1498,24 @@ impl SettingsWindow {
         page()
             .child(
                 widgets::section("Video", cx)
-                    .child(widgets::row_full("Format", None::<&str>, Slot::Hug, codec_reset[0].take(), codecs(false, self, cx), cx))
+                    .child(widgets::row_full(
+                        "Format",
+                        None::<&str>,
+                        Slot::Hug,
+                        format_reset,
+                        widgets::choice("video-format", formats, cx),
+                        cx,
+                    ))
+                    .when(!vendors.is_empty(), |section| {
+                        section.child(widgets::row_full(
+                            "Encoder",
+                            Some("A graphics card records with little load on the processor, but its files are often bigger. Automatic uses a graphics card that works, or the processor."),
+                            Slot::Hug,
+                            encoder_reset,
+                            widgets::choice("video-encoder", encoders, cx),
+                            cx,
+                        ))
+                    })
                     .child(self.input_row(
                         "rec-fps-reset",
                         "Frame rate",
@@ -1339,19 +1525,83 @@ impl SettingsWindow {
                         |d| &d.rec_fps,
                         cx,
                     ))
-                    .child(self.input_row(
-                        "rec-crf-reset",
+                    .child(widgets::row_full(
                         "Quality",
-                        Some("CRF: lower means better quality and bigger files. Leave empty for the format's default."),
+                        Some("Better quality makes bigger files."),
+                        Slot::Hug,
+                        kind_reset,
+                        widgets::choice("rec-quality", kinds, cx),
+                        cx,
+                    ))
+                    .when(kind == Kind::Custom, |section| {
+                        section.child(self.input_row(
+                            "rec-crf-reset",
+                            "CRF",
+                            Some("Lower means better quality and bigger files. The same number means different things in each format. Leave empty for the format's default."),
+                            Slot::Number,
+                            &self.rec.crf,
+                            |d| &d.rec_crf,
+                            cx,
+                        ))
+                    })
+                    .when(kind == Kind::Bitrate, |section| {
+                        section.child(self.input_row(
+                            "rec-bitrate-reset",
+                            "Bitrate",
+                            Some("Kilobits per second. Leave empty for 8000, about 60 MB a minute."),
+                            Slot::Number,
+                            &self.rec.bitrate,
+                            |d| &d.rec_bitrate,
+                            cx,
+                        ))
+                    }),
+            )
+            .child(
+                widgets::section("Save space", cx)
+                    .child(widgets::row_full(
+                        "Maximum resolution",
+                        Some("A taller recording is scaled down. Small text gets harder to read."),
+                        Slot::Hug,
+                        height_reset,
+                        heights,
+                        cx,
+                    ))
+                    .child(self.sw(
+                        "rec-skip-unchanged",
+                        "Skip unchanged frames",
+                        Some("Leaves out frames where nothing moves. Some video editors expect a steady frame rate and handle these files badly. No effect below 10 frames per second, with sound on Wayland, with system audio on Windows, or with a microphone on macOS."),
+                        |s| s.defaults.recording.encode.skip_unchanged,
+                        |this: &mut Self, v: bool| this.draft.defaults.recording.encode.skip_unchanged = v,
+                        cx,
+                    ))
+                    .child(widgets::row_full(
+                        "Compression effort",
+                        Some("More effort usually makes smaller files and uses more power. If recordings stutter, choose Low."),
+                        Slot::Hug,
+                        effort_reset,
+                        efforts,
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "rec-target-size-reset",
+                        "Fit to a target size",
+                        Some("Megabytes; 0 is off. A video over this size is encoded again after you stop, at a lower quality and, if needed, a smaller picture, without sharp colored text or a keyframe interval. Saving takes longer, uses the processor and can't be cancelled. The smaller file replaces the recording; if it can't be made to fit, the recording is kept as it is."),
                         Slot::Number,
-                        &self.rec.crf,
-                        |d| &d.rec_crf,
+                        &self.rec.target_size,
+                        |d| &d.rec_target_size,
                         cx,
                     )),
             )
             .child(
                 widgets::section("GIF and animated images", cx)
-                    .child(widgets::row_full("Format", None::<&str>, Slot::Hug, codec_reset[1].take(), codecs(true, self, cx), cx))
+                    .child(widgets::row_full(
+                        "Format",
+                        None::<&str>,
+                        Slot::Hug,
+                        gif_reset,
+                        widgets::choice("gif-codec", gif_codecs, cx),
+                        cx,
+                    ))
                     .child(self.input_row(
                         "rec-gif-fps-reset",
                         "Frame rate",
@@ -1369,7 +1619,37 @@ impl SettingsWindow {
                         &self.rec.gif_max_width,
                         |d| &d.rec_gif_max_width,
                         cx,
-                    )),
+                    ))
+                    .when(r.gif_codec == VideoCodec::Gif, |section| {
+                        section
+                            .child(widgets::row_full(
+                                "Colors",
+                                Some("Fewer colors make a smaller GIF with rougher shading."),
+                                Slot::Hug,
+                                colors_reset,
+                                colors,
+                                cx,
+                            ))
+                            .child(widgets::row_full(
+                                "Dithering",
+                                Some("Smooths shading between colors. Off makes the smallest GIF."),
+                                Slot::Hug,
+                                dither_reset,
+                                dithers,
+                                cx,
+                            ))
+                    })
+                    .when(r.gif_codec == VideoCodec::WebP, |section| {
+                        section.child(self.input_row(
+                            "rec-webp-quality-reset",
+                            "WebP quality",
+                            Some("1 to 100. Lower makes smaller files."),
+                            Slot::Number,
+                            &self.rec.webp_quality,
+                            |d| &d.rec_webp_quality,
+                            cx,
+                        ))
+                    }),
             )
             .child(
                 widgets::section("While recording", cx)
@@ -1412,6 +1692,15 @@ impl SettingsWindow {
                         Slot::Field,
                         &self.rec.microphone,
                         |d| &d.rec_microphone,
+                        cx,
+                    ))
+                    .child(widgets::row_full("Sound quality", None::<&str>, Slot::Hug, kbps_reset, kbps, cx))
+                    .child(self.sw(
+                        "rec-audio-mono",
+                        "Record sound in mono",
+                        Some("Enough for speech."),
+                        |s| s.defaults.recording.encode.audio_mono,
+                        |this: &mut Self, v: bool| this.draft.defaults.recording.encode.audio_mono = v,
                         cx,
                     ))
                     .child(self.input_row(
@@ -1481,10 +1770,39 @@ impl SettingsWindow {
                     .when(cfg!(windows), |section| {
                         section.child(widgets::row_full(
                             "Recorder",
-                            Some("Native uses Windows' own recorder for H.264 without a microphone, camera or extra arguments. Anything else records with FFmpeg."),
+                            Some("Native uses Windows' own recorder for H.264 without a microphone, camera, extra arguments, a resolution limit, skipped frames, or changes to sound, file type, keyframes, compression effort or sharp text. It picks its own encoder. Anything else records with FFmpeg."),
                             Slot::Hug,
                             backend_reset,
                             widgets::choice("backend", backends, cx),
+                            cx,
+                        ))
+                    })
+                    .when(r.codec.extension() == "mp4", |section| {
+                        section.child(widgets::row_full(
+                            "File type",
+                            Some("MP4 plays in browsers and chat apps; MKV needs a media player."),
+                            Slot::Hug,
+                            container_reset,
+                            containers,
+                            cx,
+                        ))
+                    })
+                    .child(self.input_row(
+                        "rec-keyframe-reset",
+                        "Keyframe interval",
+                        Some("Seconds; 0 lets the encoder choose. Short intervals make seeking and trimming exact and files bigger."),
+                        Slot::Number,
+                        &self.rec.keyframe,
+                        |d| &d.rec_keyframe,
+                        cx,
+                    ))
+                    .when(sharp, |section| {
+                        section.child(self.sw(
+                            "rec-sharp-text",
+                            "Sharp colored text (4:4:4)",
+                            Some("Keeps the full color of thin text and lines. Browsers, phones and many players can't play it. AMD, Intel, VA-API and Apple encoders ignore it."),
+                            |s| s.defaults.recording.encode.sharp_text,
+                            |this: &mut Self, v: bool| this.draft.defaults.recording.encode.sharp_text = v,
                             cx,
                         ))
                     })
@@ -3120,6 +3438,9 @@ impl Render for SettingsWindow {
             nav = nav.child(widgets::nav_row(SharedString::from(format!("nav-{label}")), glyph, label, current, listener, cx));
         }
         let searching = !self.query.trim().is_empty();
+        if self.page == Page::Recording {
+            self.check_encoders(cx);
+        }
         let (title, description, content) = if searching {
             let (heading, results) = self.search_results(window, cx);
             ("Search".to_owned(), heading, results)
