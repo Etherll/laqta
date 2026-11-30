@@ -321,8 +321,11 @@ fn portable_dir(file: &std::path::Path) -> Option<std::path::PathBuf> {
 /// True for an installed copy: not `-sandbox`, `-portable` or a portable build. Decided from the
 /// copy itself, since a portable copy on read-only media keeps its data in the default folder too.
 fn installed_copy(args: &crate::cli::Args, exe: &std::path::Path) -> bool {
-    let default = default_data_dir();
-    !args.sandbox && !args.portable && own_data_dir(Some(exe), false, &default) == default
+    installed_with(args, exe, &default_data_dir())
+}
+
+fn installed_with(args: &crate::cli::Args, exe: &std::path::Path, default: &std::path::Path) -> bool {
+    !args.sandbox && !args.portable && laqta_library::data_dir(Some(exe), default.to_owned()) == default
 }
 
 /// Hands a GPUI window's native handle to the Windows or macOS adapter. A platform answers false
@@ -1758,6 +1761,8 @@ mod tests {
         std::fs::create_dir(&default).unwrap();
         std::fs::write(default.join("settings.json"), "{}").unwrap();
         assert_eq!(own_data_dir(Some(&image), false, &default), default);
+        assert!(!installed_with(&plain, &image, &default), "portable wherever its data is");
+        assert!(installed_with(&plain, &dir.path().join("Laqta.AppImage"), &default));
         assert_eq!(own_data_dir(Some(&dir.path().join("Laqta.AppImage")), true, &default), default);
         assert_eq!(own_data_dir(Some(&dir.path().join("laqta-portable")), false, &default), own, "not an AppImage");
         std::fs::create_dir(&own).unwrap();

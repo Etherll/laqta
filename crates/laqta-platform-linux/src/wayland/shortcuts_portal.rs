@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ pub struct PortalShortcuts {
     /// Sends work to the listener's session. `Some` while a registration is live; dropping the
     /// sender (or sending `Control::Stop`) ends the session.
     control: Mutex<Option<mpsc::Sender<Control>>>,
+    /// Whether the last registration was refused. Its listener waits for the portal to come back.
+    refused: AtomicBool,
     /// Set by `on_assigned`, before `register` starts the listener.
     assigned: Mutex<Option<AssignedCallback>>,
     /// Set by `on_rejected`: told when the bind fails, or the portal goes away for good, after
@@ -50,14 +52,6 @@ impl SessionTag {
     fn is_current(&self) -> bool {
         self.generation.load(Ordering::SeqCst) == self.id
     }
-
-    /// Returns once the session has been ended. It is polled for, as a stop is only read once the
-    /// session is open, and a portal that hangs never gets it that far.
-    async fn ended(&self) {
-        while self.is_current() {
-            async_io::Timer::after(Duration::from_millis(200)).await;
-        }
-    }
 }
 
 /// How long `register` waits for a session: the app id registration may use up its own budget first.
@@ -86,6 +80,9 @@ impl HotkeyRegistrar for PortalShortcuts {
     fn register(&self, bindings: &[(KeyChord, Action)], on_fire: HotkeyCallback) -> Vec<(KeyChord, Result<(), PortError>)> {
         let all = |r: Result<(), PortError>| bindings.iter().map(|(c, _)| (*c, r.clone())).collect::<Vec<_>>();
         let (ready_tx, ready_rx) = mpsc::channel();
+        if self.refused.swap(false, Ordering::SeqCst) {
+            self.unregister_all();
+        }
         {
             let Ok(mut control) = self.control.lock() else {
                 return all(Err(PortError::Failed("hotkey state is poisoned".into())));
@@ -111,8 +108,8 @@ impl HotkeyRegistrar for PortalShortcuts {
         match ready_rx.recv_timeout(READY_WITHIN) {
             Ok(Ok(())) => all(Ok(())),
             Ok(Err(e)) => {
-                // The listener has already exited, so nothing needs stopping: allow a retry.
-                drop(self.take_control());
+                // The listener stays for a portal that comes up later; the next registration replaces it.
+                self.refused.store(true, Ordering::SeqCst);
                 all(Err(e))
             }
             Err(_) => {
@@ -179,10 +176,14 @@ struct Callbacks {
 impl Callbacks {
     /// A session for `bindings` is up.
     fn up(&self, bindings: &[(KeyChord, Action)]) {
-        *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.session.id, bindings.to_vec()));
-        if let Some(on_restored) = &self.on_restored
-            && self.session.is_current()
         {
+            let mut serving = self.serving.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.session.is_current() {
+                return;
+            }
+            *serving = Some((self.session.id, bindings.to_vec()));
+        }
+        if let Some(on_restored) = &self.on_restored {
             on_restored();
         }
     }
@@ -254,8 +255,12 @@ async fn open(desk: &Desk) -> Result<Live, PortError> {
     let connection = desk.connect().await.map_err(|e| unsupported("GlobalShortcuts portal", &e))?;
     crate::app_id::register_on(connection.clone()).await;
     let portal = GlobalShortcuts::with_connection(connection).await.map_err(|e| unsupported("GlobalShortcuts portal", &e))?;
-    let owner = owner_of(&portal).await;
+    let mut owner = owner_of(&portal).await;
     let session = portal.create_session(CreateSessionOptions::default()).await.map_err(|e| unsupported("GlobalShortcuts session", &e))?;
+    if owner.is_none() {
+        // Making the session started it.
+        owner = owner_of(&portal).await;
+    }
     // Asked for once the session is open, as that starts them.
     let backends = backends_of(portal.connection()).await.unwrap_or_else(|e| {
         tracing::warn!("GlobalShortcuts: a restart of the desktop's part of the portal will not be noticed: {e}");
@@ -414,22 +419,40 @@ impl Losses {
     }
 }
 
-/// Changes of the process that has the portal's name.
-async fn portal_changes(desk: &Desk) -> zbus::Result<zbus::MessageStream> {
-    let rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
-                member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'";
-    zbus::MessageStream::for_match_rule(rule, &desk.connect().await?, None).await
+/// Changes of the processes that have the portal's name and its backends' names.
+type Changes = futures_lite::stream::Or<zbus::MessageStream, zbus::MessageStream>;
+
+async fn portal_changes(desk: &Desk) -> Option<Changes> {
+    let watch = async {
+        let connection = desk.connect().await?;
+        let rule = |names: &str| {
+            format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',{names}")
+        };
+        let portal = rule("arg0='org.freedesktop.portal.Desktop'");
+        let backends = rule(&format!("arg0namespace='{BACKENDS}'"));
+        let portal = zbus::MessageStream::for_match_rule(portal.as_str(), &connection, None).await?;
+        let backends = zbus::MessageStream::for_match_rule(backends.as_str(), &connection, None).await?;
+        zbus::Result::Ok(futures_lite::stream::or(portal, backends))
+    };
+    watch.await.inspect_err(|e| tracing::warn!("GlobalShortcuts: a portal that comes back late will not be noticed: {e}")).ok()
 }
 
-/// Returns true once a process takes the portal's name, false when that can't be told any more.
-async fn portal_returns(changes: &mut Option<zbus::MessageStream>) -> bool {
+/// Returns true once a process takes one of the names, and the ones that take others within `burst` of
+/// it; false when that can't be told any more.
+async fn portal_returns(changes: &mut Option<Changes>, burst: Duration) -> bool {
     let Some(changes) = changes else { return false };
-    while let Some(Ok(change)) = changes.next().await {
+    loop {
+        let Some(Ok(change)) = changes.next().await else { return false };
         if change.body().deserialize::<(String, String, String)>().is_ok_and(|(_, _, owner)| !owner.is_empty()) {
-            return true;
+            break;
         }
     }
-    false
+    let others = async { while changes.next().await.is_some() {} };
+    future::or(others, async {
+        async_io::Timer::after(burst).await;
+    })
+    .await;
+    true
 }
 
 /// Returns once the portal's process is gone or replaced; its sessions end with it, with no signal.
@@ -438,7 +461,7 @@ async fn portal_lost(live: &Live) {
         Ok(mut owners) => {
             // It may have gone before the subscription.
             let now = owner_of(&live.portal).await;
-            if now.is_some() && (live.owner.is_none() || now == live.owner) {
+            if now.is_some() && now == live.owner {
                 owners.next().await;
             }
         }
@@ -459,25 +482,8 @@ async fn listen(
     ready: mpsc::Sender<Result<(), PortError>>,
     control: mpsc::Receiver<Control>,
 ) {
-    // Opening can take so long that `register` gives up on it and a newer registration or a stop
-    // follows. The connection goes with the future, and the portal ends its session with that.
-    let ended = async {
-        callbacks.session.ended().await;
-        None
-    };
-    let live = match future::or(ended, async { Some(open(&desk).await) }).await {
-        // Ended between two looks of `ended`.
-        Some(Ok(_)) if !callbacks.session.is_current() => return,
-        Some(Ok(live)) => RefCell::new(Rc::new(live)),
-        Some(Err(e)) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-        None => return,
-    };
-    // The portal is present: report success now; binding may show a dialog.
-    let _ = ready.send(Ok(()));
-    callbacks.up(&bindings);
+    // `None` until the first session is open.
+    let live: RefCell<Option<Rc<Live>>> = RefCell::new(None);
     let ids = binding_ids(&bindings);
     let shortcuts: Vec<NewShortcut> = bindings
         .iter()
@@ -488,8 +494,28 @@ async fn listen(
     let serving = async {
         let mut losses = Losses { up_since: Instant::now(), quick: 0 };
         let mut retried = false;
+        // Watched before each try, so a portal that comes up between two looks is seen.
+        let mut changes = portal_changes(&desk).await;
+        let mut next = match open(&desk).await {
+            Ok(first) => {
+                // The portal is present: report success now; binding may show a dialog.
+                let _ = ready.send(Ok(()));
+                first
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                if !portal_returns(&mut changes, desk.pace).await {
+                    return;
+                }
+                let Some(late) = open_again(&desk, &bindings, &callbacks, &mut losses, &mut changes).await else { return };
+                late
+            }
+        };
         loop {
-            let now = live.borrow().clone();
+            losses.up_since = Instant::now();
+            let now = Rc::new(next);
+            *live.borrow_mut() = Some(now.clone());
+            callbacks.up(&bindings);
             let mut lost = std::pin::pin!(async {
                 future::or(portal_lost(&now), async {
                     if let Err(e) = backend_lost(&now).await {
@@ -516,7 +542,7 @@ async fn listen(
                 outcome = future::or(lost, refused).await;
             }
             match outcome {
-                Served::Lost => {}
+                Served::Lost => retried = false,
                 Served::Ended => return,
                 // "Something else happened": a backend that was not ready, perhaps. Once more, then.
                 Served::Refused(ashpd::Error::Response(ResponseError::Other)) if !retried => retried = true,
@@ -530,39 +556,15 @@ async fn listen(
             }
             tracing::warn!("the desktop portal went away; registering the shortcuts again");
             callbacks.down();
-            // Watched from here on, so a portal that comes back between two looks is seen.
-            let mut changes = portal_changes(&desk)
-                .await
-                .inspect_err(|e| tracing::warn!("GlobalShortcuts: a portal that comes back late will not be noticed: {e}"))
-                .ok();
-            let new = loop {
-                let Some(times) = losses.another() else {
-                    tracing::warn!("shortcuts lost: the desktop portal keeps going down");
-                    callbacks.reject(&bindings, "the desktop portal keeps going down");
-                    return;
-                };
-                async_io::Timer::after(desk.pace * times).await;
-                match reopen(&desk).await {
-                    Ok(new) => break new,
-                    Err(e) => {
-                        tracing::warn!("shortcuts lost until the desktop portal is back: {e}");
-                        callbacks.reject(&bindings, &format!("the desktop portal went away and did not come back: {e}"));
-                    }
-                }
-                losses.up_since = Instant::now();
-                if !portal_returns(&mut changes).await {
-                    return;
-                }
-            };
-            losses.up_since = Instant::now();
-            *live.borrow_mut() = Rc::new(new);
-            callbacks.up(&bindings);
+            changes = portal_changes(&desk).await;
+            let Some(new) = open_again(&desk, &bindings, &callbacks, &mut losses, &mut changes).await else { return };
+            next = new;
         }
     };
     // Ending the control loop (a stop) cancels the serving future, so it also interrupts a pending bind dialog.
     future::or(serving, control_loop(&live, control)).await;
     callbacks.down();
-    let last = live.borrow().clone();
+    let Some(last) = live.borrow().clone() else { return };
     // Bounded, as the portal may hang; the session ends with the connection anyway.
     let close = async {
         if let Err(e) = last.session.close().await {
@@ -573,6 +575,36 @@ async fn listen(
         async_io::Timer::after(Duration::from_secs(2)).await;
     })
     .await;
+}
+
+/// Opens a session with a portal that went away, now or whenever it comes back. `None` once there is
+/// no more point in trying.
+async fn open_again(
+    desk: &Desk,
+    bindings: &[(KeyChord, Action)],
+    callbacks: &Callbacks,
+    losses: &mut Losses,
+    changes: &mut Option<Changes>,
+) -> Option<Live> {
+    loop {
+        let Some(times) = losses.another() else {
+            tracing::warn!("shortcuts lost: the desktop portal keeps going down");
+            callbacks.reject(bindings, "the desktop portal keeps going down");
+            return None;
+        };
+        async_io::Timer::after(desk.pace * times).await;
+        match reopen(desk).await {
+            Ok(new) => return Some(new),
+            Err(e) => {
+                tracing::warn!("shortcuts lost until the desktop portal is back: {e}");
+                callbacks.reject(bindings, &format!("the desktop portal went away and did not come back: {e}"));
+            }
+        }
+        losses.up_since = Instant::now();
+        if !portal_returns(changes, desk.pace).await {
+            return None;
+        }
+    }
 }
 
 /// Whether the user turned the shortcuts down.
@@ -649,7 +681,7 @@ async fn serve(
 
 /// Serves the listener's control messages: opens the desktop's shortcut settings on `Configure`,
 /// and returns on `Stop` or once every sender is gone.
-async fn control_loop(live: &RefCell<Rc<Live>>, mut inbox: mpsc::Receiver<Control>) {
+async fn control_loop(live: &RefCell<Option<Rc<Live>>>, mut inbox: mpsc::Receiver<Control>) {
     loop {
         // The blocking receive runs off the executor; the receiver comes back with the message.
         let (next, back) = blocking::unblock(move || {
@@ -661,7 +693,10 @@ async fn control_loop(live: &RefCell<Rc<Live>>, mut inbox: mpsc::Receiver<Contro
         match next {
             Ok(Control::Configure(reply)) => {
                 // Bounded, so a portal that never answers can't keep a Stop from being read.
-                let now = live.borrow().clone();
+                let Some(now) = live.borrow().clone() else {
+                    let _ = reply.send(Err(PortError::Unsupported("no shortcut session is running".into())));
+                    continue;
+                };
                 let configure = async {
                     now.portal
                         .configure_shortcuts(&now.session, None, ConfigureShortcutsOptions::default())
@@ -1519,6 +1554,100 @@ mod portal_tests {
         let registrations = desktop.registrations.load(Ordering::SeqCst);
         assert!((2..=8).contains(&registrations), "{registrations} registrations");
         thread::sleep(Duration::from_millis(200));
+        portal.stop();
+    }
+
+    /// The one more try is for each loss: a portal that restarts later gets it again.
+    #[test]
+    fn a_failed_bind_is_tried_once_more_after_each_restart() {
+        let Some(bus) = Bus::start("other-again") else { return };
+        let desktop = Arc::new(Desktop { entry_found: true.into(), fails_binding: 1.into(), ..Default::default() });
+        let portal = Portal::start(&bus, &desktop);
+        let (shortcuts, rejected, _) = watched(&bus, 20);
+        let (tx, fired) = mpsc::channel();
+        let on_fire: HotkeyCallback = Arc::new(move |chord| {
+            let _ = tx.send(chord);
+        });
+        assert!(shortcuts.register(&bindings(), on_fire)[0].1.is_ok());
+        assert!(fires_within(&fired));
+        desktop.fails_binding.store(1, Ordering::SeqCst);
+        portal.stop();
+        let portal = Portal::start(&bus, &desktop);
+        assert!(fires_within(&fired), "bound again");
+        assert_eq!(rejected.load(Ordering::SeqCst), 0);
+        shortcuts.unregister_all();
+        portal.stop();
+    }
+
+    /// Only the backend was away, behind a portal that stayed up: its return is noticed as well.
+    #[test]
+    fn a_backend_that_comes_back_late_is_bound_again() {
+        let Some(bus) = Bus::start("late-backend") else { return };
+        let desktop = Arc::new(Desktop { entry_found: true.into(), ..Default::default() });
+        let portal = Portal::start(&bus, &desktop);
+        let backend = start_backend(&bus);
+        let (shortcuts, rejected, _) = watched(&bus, 5);
+        let (tx, fired) = mpsc::channel();
+        let on_fire: HotkeyCallback = Arc::new(move |chord| {
+            let _ = tx.send(chord);
+        });
+        assert!(shortcuts.register(&bindings(), on_fire)[0].1.is_ok());
+        assert!(fires_within(&fired));
+        // Stands for a session that can't be made without the backend.
+        desktop.entry_found.store(false, Ordering::SeqCst);
+        async_io::block_on(backend.close()).expect("close");
+        assert!(within(20, || rejected.load(Ordering::SeqCst) == 1));
+        desktop.entry_found.store(true, Ordering::SeqCst);
+        let backend = start_backend(&bus);
+        assert!(fires_within(&fired), "bound again");
+        shortcuts.unregister_all();
+        async_io::block_on(backend.close()).expect("close");
+        portal.stop();
+    }
+
+    /// A save while the portal is away registers again and is refused; the return is still noticed.
+    #[test]
+    fn a_registration_refused_while_the_portal_is_away_is_made_when_it_is_back() {
+        let Some(bus) = Bus::start("save") else { return };
+        let desktop = Arc::new(Desktop { entry_found: true.into(), ..Default::default() });
+        let (shortcuts, _, restored) = watched(&bus, 5);
+        let (tx, fired) = mpsc::channel();
+        let on_fire: HotkeyCallback = Arc::new(move |chord| {
+            let _ = tx.send(chord);
+        });
+        assert!(shortcuts.register(&bindings(), on_fire.clone())[0].1.is_err());
+        shortcuts.unregister_all();
+        assert!(shortcuts.register(&bindings(), on_fire)[0].1.is_err());
+        assert!(!shortcuts.serves(&bindings()));
+        let portal = Portal::start(&bus, &desktop);
+        assert!(fires_within(&fired), "bound when it is back");
+        assert!(shortcuts.serves(&bindings()));
+        assert_eq!(restored.load(Ordering::SeqCst), 1, "only the last registration");
+        shortcuts.unregister_all();
+        portal.stop();
+    }
+
+    /// A portal whose process is not known may have been replaced since the session was made.
+    #[test]
+    fn a_portal_of_unknown_owner_counts_as_lost() {
+        let Some(bus) = Bus::start("owner") else { return };
+        let desktop = Arc::new(Desktop { entry_found: true.into(), ..Default::default() });
+        let portal = Portal::start(&bus, &desktop);
+        let desk = Desk { bus: Some(bus.address.clone()), pace: PACE };
+        let mut live = async_io::block_on(open(&desk)).expect("open");
+        assert!(live.owner.is_some());
+        live.owner = None;
+        portal.stop();
+        let portal = Portal::start(&bus, &desktop);
+        let lost = async {
+            portal_lost(&live).await;
+            true
+        };
+        let waited = async {
+            async_io::Timer::after(Duration::from_secs(2)).await;
+            false
+        };
+        assert!(async_io::block_on(future::or(lost, waited)), "the replacement went unnoticed");
         portal.stop();
     }
 
