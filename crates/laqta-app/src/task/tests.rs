@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::unwrap_used)]
 
 //! Golden traces for the jobs the dispatcher cannot submit yet: a window title, a cropped image, and stop
-//! requests. They render the same lines as `tests/task_golden.rs` and compare with the same golden files.
+//! requests. They render the same lines as `tests/it/task_golden.rs` and compare with the same golden files.
 
 use std::io::Cursor;
 use std::path::Path;

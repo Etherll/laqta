@@ -1,0 +1,35 @@
+name: Cargo cache
+description: >-
+  sccache for Laqta's own crates and rust-cache for the dependencies. Run it right after checkout:
+  the workflow sets RUSTC_WRAPPER, and cargo fails without the wrapper on PATH.
+
+inputs:
+  workspaces:
+    description: Where the cargo workspace is, when it is not the checkout
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - uses: mozilla-actions/sccache-action@v0.0.11
+    # rust-cache keys on the members' manifests and Cargo.lock but not on the root Cargo.toml, so a
+    # profile change would restore stale dependencies, rebuild them on every run and never save.
+    - id: profiles
+      shell: bash
+      run: echo "hash=$(sed -n '/^\[profile/,/^\[workspace/p' Cargo.toml | git hash-object --stdin | cut -c1-8)" >> "$GITHUB_OUTPUT"
+    - id: deps
+      uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: v0-rust-${{ steps.profiles.outputs.hash }}
+        workspaces: ${{ inputs.workspaces }}
+        # Only main saves: per-PR caches overflowed the 10 GB limit and evicted main's.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    # The workflow makes sccache read-only. Main writes to it only once rust-cache holds the
+    # dependencies, which leaves a few dozen of Laqta's crates per job. Writing every dependency
+    # filled half the 10 GB, and hit the upload rate limit so that rust-cache could not save.
+    - if: github.ref == 'refs/heads/main' && steps.deps.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        echo "SCCACHE_GHA_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
+        # rust-cache has already run the wrapper, which started the server read-only.
+        sccache --stop-server || true
