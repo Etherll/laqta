@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ashpd::zbus::names::OwnedUniqueName;
 use futures_lite::{StreamExt, future};
 
 use crate::autostart::{cannot_start, exec_value, launcher, remove_if_exists, with_program, write_file, xdg_dir};
@@ -175,12 +176,15 @@ pub fn register(executable: &Path) {
         tracing::warn!("{APP_ID} is not a valid app id");
         return;
     };
+    let before = portal_owner();
     future::block_on(registered(ashpd::register_host_app(id.clone())));
+    // The portal that has the id. One that replaces it before it is watched counts as a restart.
+    let known = before.or_else(portal_owner);
     // A portal that restarts has forgotten the id, and would treat screenshots as another app's.
     let spawned = std::thread::Builder::new().name("laqta-portal-id".into()).spawn(move || {
         let watch = async {
             let connection = ashpd::zbus::Connection::session().await?;
-            keep_registered(&connection, COMES_BACK_WITHIN, async || registered(ashpd::register_host_app(id.clone())).await).await
+            keep_registered(&connection, known, COMES_BACK_WITHIN, async || registered(ashpd::register_host_app(id.clone())).await).await
         };
         if let Err(e) = async_io::block_on(watch) {
             tracing::warn!("a portal restart will not be noticed: {e}");
@@ -192,6 +196,22 @@ pub fn register(executable: &Path) {
 }
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
+/// The process that has the portal's name now, if that can be told soon.
+fn portal_owner() -> Option<OwnedUniqueName> {
+    let owner = async {
+        let connection = ashpd::zbus::Connection::session().await.ok()?;
+        owner_of(&ashpd::zbus::fdo::DBusProxy::new(&connection).await.ok()?).await
+    };
+    async_io::block_on(future::or(owner, async {
+        async_io::Timer::after(BUDGET).await;
+        None
+    }))
+}
+
+async fn owner_of(bus: &ashpd::zbus::fdo::DBusProxy<'_>) -> Option<OwnedUniqueName> {
+    bus.get_name_owner(ashpd::zbus::names::BusName::try_from(PORTAL).ok()?).await.ok()
+}
 
 /// How long a portal that went away gets to come back by itself. After that it is started by
 /// registering, so that the first call it sees carries the id.
@@ -205,20 +225,26 @@ const QUICK_RESTARTS: u32 = 5;
 
 /// Runs `register` each time another process takes over the portal, until the bus goes away or the
 /// portal keeps going down. `connection` is only watched through, never used to call the portal.
+/// `known` is the process that has the id already; without one, it is the one there now.
 /// `pause` is how long a portal gets to come back, doubled each time it does not last.
 pub(crate) async fn keep_registered(
     connection: &ashpd::zbus::Connection,
+    known: Option<OwnedUniqueName>,
     pause: Duration,
     register: impl AsyncFn(),
 ) -> ashpd::zbus::Result<()> {
     let bus = ashpd::zbus::fdo::DBusProxy::new(connection).await?;
     let mut changes = bus.receive_name_owner_changed_with_args(&[(0, PORTAL)]).await?;
-    let name = ashpd::zbus::names::BusName::try_from(PORTAL)?;
-    let owner = async || bus.get_name_owner(name.clone()).await.ok();
-    let mut known = owner().await;
+    let owner = async || owner_of(&bus).await;
+    // It may have been replaced before this subscribed.
+    let mut unseen = known.is_some();
+    let mut known = match known {
+        None => owner().await,
+        known => known,
+    };
     let mut quick = 0;
     let mut last: Option<Instant> = None;
-    while changes.next().await.is_some() {
+    while std::mem::take(&mut unseen) || changes.next().await.is_some() {
         if owner().await.is_none() {
             async_io::Timer::after(pause).await;
         }

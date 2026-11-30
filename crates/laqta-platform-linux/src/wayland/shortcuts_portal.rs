@@ -1384,7 +1384,7 @@ mod portal_tests {
         let (watch, shared) = (connect(), connect());
         async_io::block_on(crate::app_id::register_on(shared.clone()));
         thread::spawn(move || {
-            async_io::block_on(crate::app_id::keep_registered(&watch, Duration::from_millis(500), async || {
+            async_io::block_on(crate::app_id::keep_registered(&watch, None, Duration::from_millis(500), async || {
                 crate::app_id::register_on(shared.clone()).await
             }))
         });
@@ -1534,6 +1534,29 @@ mod portal_tests {
         portal.stop();
     }
 
+    /// The portal is replaced after it got the id and before it is watched: the new one gets the id.
+    #[test]
+    fn a_portal_replaced_before_it_is_watched_gets_the_app_id() {
+        let Some(bus) = Bus::start("id-race") else { return };
+        let desktop = Arc::new(Desktop { entry_found: true.into(), ..Default::default() });
+        let portal = Portal::start(&bus, &desktop);
+        let connect = || async_io::block_on(zbus::connection::Builder::address(bus.address.as_str()).build()).expect("connect");
+        let (watch, shared) = (connect(), connect());
+        let known = portal.connection.unique_name().cloned();
+        async_io::block_on(crate::app_id::register_on(shared.clone()));
+        portal.stop();
+        let portal = Portal::start(&bus, &desktop);
+        thread::spawn(move || {
+            async_io::block_on(crate::app_id::keep_registered(&watch, known, Duration::from_millis(5), async || {
+                crate::app_id::register_on(shared.clone()).await;
+            }))
+        });
+        assert!(within(5, || desktop.registrations.load(Ordering::SeqCst) == 2), "registered with the new one");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(desktop.registrations.load(Ordering::SeqCst), 2, "once");
+        portal.stop();
+    }
+
     /// Registering is what takes this portal down: it is left alone after a few tries.
     #[test]
     fn a_portal_that_registering_takes_down_is_left_alone() {
@@ -1543,7 +1566,7 @@ mod portal_tests {
         let connect = || async_io::block_on(zbus::connection::Builder::address(bus.address.as_str()).build()).expect("connect");
         let (watch, shared) = (connect(), connect());
         let kept = thread::spawn(move || {
-            async_io::block_on(crate::app_id::keep_registered(&watch, Duration::from_millis(5), async || {
+            async_io::block_on(crate::app_id::keep_registered(&watch, None, Duration::from_millis(5), async || {
                 crate::app_id::register_on(shared.clone()).await;
             }))
         });

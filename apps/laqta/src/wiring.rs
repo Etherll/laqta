@@ -745,6 +745,13 @@ fn sync_hotkeys(app: &App, hotkeys: &dyn HotkeyRegistrar, registered: &Registere
     unsupported
 }
 
+/// What refreshes the tray icon once shortcuts that were refused at startup work, run at most once.
+type StaleTray = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+fn take_stale(tray: &StaleTray) -> Option<Box<dyn FnOnce() + Send>> {
+    tray.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// The waits before each new try at shortcuts the desktop refused as a whole while Laqta started.
 const HOTKEY_RETRIES: [std::time::Duration; 3] =
     [std::time::Duration::from_secs(3), std::time::Duration::from_secs(10), std::time::Duration::from_secs(30)];
@@ -983,17 +990,24 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     let hotkeys = platform.hotkeys;
     hotkeys.on_assigned(Arc::new(merge_system_keys));
     let registered: RegisteredBindings = Arc::new(Mutex::new(None));
+    // Refreshes a tray icon that says there are no shortcuts.
+    let stale_tray: StaleTray = Arc::new(Mutex::new(None));
     {
         let registered = registered.clone();
         hotkeys.on_rejected(Arc::new(move |rejection| reject_hotkeys(&registered, &rejection)));
     }
     {
         // Weak, as the registrar keeps the callback.
-        let (registered, weak, app) = (registered.clone(), Arc::downgrade(&hotkeys), app.clone());
+        let (registered, weak, app, stale_tray) = (registered.clone(), Arc::downgrade(&hotkeys), app.clone(), stale_tray.clone());
         hotkeys.on_restored(Arc::new(move || {
-            if let Some(hotkeys) = weak.upgrade() {
+            let Some(hotkeys) = weak.upgrade() else { return };
+            let restored = {
                 let mut current = registered.lock().unwrap_or_else(|e| e.into_inner());
-                restore_hotkeys(&mut current, app.settings().hotkey_bindings(), hotkeys.as_ref());
+                restore_hotkeys(&mut current, app.settings().hotkey_bindings(), hotkeys.as_ref())
+            };
+            if restored && let Some(refresh) = take_stale(&stale_tray) {
+                // Off the session's thread, which goes on to bind the shortcuts.
+                let _ = std::thread::Builder::new().name("laqta-tray".into()).spawn(refresh);
             }
         }));
     }
@@ -1301,11 +1315,17 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             }
             // Linux only: there the shortcuts depend on a desktop service that may still be starting.
             if cfg!(target_os = "linux") && refused {
+                let refresh = move || {
+                    if let Err(e) = tray.show(full_menu, dispatch.clone()) {
+                        tracing::debug!("tray tooltip not updated: {e}");
+                    }
+                };
+                *stale_tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(refresh));
                 let retry = move || {
                     if retry_hotkeys(&HOTKEY_RETRIES, sync)
-                        && let Err(e) = tray.show(full_menu, dispatch.clone())
+                        && let Some(refresh) = take_stale(&stale_tray)
                     {
-                        tracing::debug!("tray tooltip not updated: {e}");
+                        refresh();
                     }
                 };
                 if let Err(e) = std::thread::Builder::new().name("laqta-hotkey-retry".into()).spawn(retry) {
