@@ -8,6 +8,7 @@ mod overlay;
 mod permissions;
 mod polish;
 mod prompt;
+mod remote;
 mod settings;
 
 use std::path::{Path, PathBuf};

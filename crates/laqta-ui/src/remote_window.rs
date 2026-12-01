@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, WindowOptions, div,
-    px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Window, WindowOptions, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -15,6 +15,7 @@ use laqta_ports::{RemoteEntry, RemoteStorage};
 
 use crate::assets::IconName;
 use crate::flash::{Flash, HasFlash};
+use crate::presenters::library::ListState;
 use crate::presenters::notice::Notice;
 use crate::runtime::UiState;
 use crate::widgets;
@@ -50,6 +51,8 @@ struct RemoteWindow {
     busy: Option<&'static str>,
     /// Counts listings, so only the newest one fills the list when an older one answers late.
     listing: u64,
+    /// Why the list is empty: not listed yet, listed, or the listing failed.
+    listed: Option<Result<(), String>>,
 }
 
 fn parent(dir: &str) -> String {
@@ -83,6 +86,7 @@ impl RemoteWindow {
             flash: Flash::default(),
             busy: None,
             listing: 0,
+            listed: None,
         };
         this.refresh(cx);
         this
@@ -148,9 +152,11 @@ impl RemoteWindow {
                     Ok(mut entries) => {
                         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                         this.entries = entries;
+                        this.listed = Some(Ok(()));
                     }
                     Err(e) => {
                         this.entries.clear();
+                        this.listed = Some(Err(e.to_string()));
                         Flash::notice(this, Notice::failure_text("Couldn't list the folder", &e.to_string()), cx);
                     }
                 }
@@ -158,6 +164,14 @@ impl RemoteWindow {
             });
         })
         .detach();
+    }
+
+    /// Goes to another folder or account. The old rows go first: their paths are not this one's.
+    fn go(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.dir = dir;
+        self.entries.clear();
+        self.listed = None;
+        self.refresh(cx);
     }
 
     fn upload(&mut self, cx: &mut Context<Self>) {
@@ -258,8 +272,7 @@ impl Render for RemoteWindow {
                             return;
                         }
                         this.current = i;
-                        this.dir.clear();
-                        this.refresh(cx);
+                        this.go(String::new(), cx);
                     }),
                 ),
             );
@@ -278,8 +291,7 @@ impl Render for RemoteWindow {
                 true,
                 if self.dir.is_empty() { Err("Already at the account's top folder".into()) } else { Ok(()) },
                 cx.listener(|this, _, _, cx| {
-                    this.dir = parent(&this.dir);
-                    this.refresh(cx);
+                    this.go(parent(&this.dir), cx);
                 }),
                 cx,
             ))
@@ -307,12 +319,13 @@ impl Render for RemoteWindow {
             .child(widgets::muted(format!("/{}", self.dir), cx));
         let mut list = div().flex().flex_col();
         if self.entries.is_empty() {
-            list = list.child(widgets::empty_state(
-                IconName::FolderOpen,
-                "This folder is empty",
-                "Upload files, or type a name above and choose New folder.",
-                cx,
-            ));
+            let state = match &self.listed {
+                Some(Ok(())) => ListState::Empty { hint: "Upload files, or type a name above and choose New folder.".into() },
+                Some(Err(reason)) => ListState::Error(reason.clone()),
+                None => ListState::Loading,
+            };
+            let retry = cx.listener(|this, _, _, cx| this.refresh(cx));
+            list = list.children(widgets::list_state(&state, "This folder is empty", |_, _, _| {}, retry, cx));
         }
         for (i, e) in self.entries.clone().into_iter().enumerate() {
             let size = e.size.map(crate::presenters::history::format_size).unwrap_or_default();
@@ -326,8 +339,7 @@ impl Render for RemoteWindow {
                         .small()
                         .ghost()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dir = open.path.clone();
-                            this.refresh(cx);
+                            this.go(open.path.clone(), cx);
                         })),
                 )
             } else {
@@ -365,6 +377,7 @@ impl Render for RemoteWindow {
                         .label("Delete")
                         .xsmall()
                         .ghost()
+                        .debug_selector(move || format!("rm-{i}"))
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(del.clone(), cx))),
                 );
             list = list.child(row);

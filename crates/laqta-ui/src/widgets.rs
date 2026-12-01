@@ -1077,7 +1077,15 @@ pub(crate) fn list_state(
         ListState::Empty { hint } => empty_state(IconName::Images, empty_title, hint.clone(), cx),
         ListState::NoMatch => empty_state(IconName::Search, "Nothing matches", "Try another name, or #tag to filter by tag.", cx)
             .child(div().pt(space::S2).child(pill("list-clear", "Clear search", Pill::Ghost, true, on_clear, cx))),
-        ListState::Error(reason) => empty_state(IconName::TriangleAlert, "Couldn't load the list", reason.clone(), cx)
-            .child(div().pt(space::S2).child(pill("list-retry", "Try again", Pill::Default, true, on_retry, cx))),
+        ListState::Error(reason) => empty_state(IconName::TriangleAlert, "Couldn't load the list", reason.clone(), cx).child(
+            div().debug_selector(|| "list-retry".into()).pt(space::S2).child(pill(
+                "list-retry",
+                "Try again",
+                Pill::Default,
+                true,
+                on_retry,
+                cx,
+            )),
+        ),
     })
 }
