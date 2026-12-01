@@ -119,7 +119,8 @@ pub fn object_url(config: &S3Config, key: &str) -> Result<String, UploadError> {
 pub(crate) fn bucket(config: &S3Config) -> Result<Bucket, UploadError> {
     let endpoint = Url::parse(&with_scheme(&config.endpoint))
         .map_err(|error| UploadError::Unsupported(format!("S3 endpoint {:?}: {error}", config.endpoint)))?;
-    let style = if config.use_path_style { UrlStyle::Path } else { UrlStyle::VirtualHost };
+    // The server's wildcard certificate covers one label, so `a.b.s3.amazonaws.com` fails TLS.
+    let style = if config.use_path_style || config.bucket.contains('.') { UrlStyle::Path } else { UrlStyle::VirtualHost };
     Bucket::new(endpoint, style, config.bucket.clone(), config.region.clone())
         .map_err(|error| UploadError::Unsupported(format!("S3 bucket settings: {error:?}")))
 }

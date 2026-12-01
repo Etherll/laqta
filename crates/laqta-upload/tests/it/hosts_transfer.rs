@@ -144,6 +144,9 @@ fn s3_object_urls_for_path_style_virtual_host_and_public_base() {
     config.public_url_base = None;
     config.endpoint = "s3.amazonaws.com".to_owned();
     assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://my-bucket.s3.amazonaws.com/a.png");
+    config.bucket = "img.example.com".to_owned();
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://s3.amazonaws.com/img.example.com/a.png");
+    config.bucket = "my-bucket".to_owned();
     config.endpoint = "minio.lan:9000".to_owned();
     config.use_path_style = true;
     assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://minio.lan:9000/my-bucket/a.png");
