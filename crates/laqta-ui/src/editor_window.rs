@@ -50,6 +50,10 @@ const PAD: f32 = 28.0;
 /// The view's zoom limits (10% to 800%).
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
+/// A picture is never drawn smaller than this, however large it is.
+const SMALLEST: f32 = 0.05;
+/// How far one notch of the wheel moves the view.
+const SCROLL_LINE: f32 = 48.0;
 const PAD_BOTTOM: f32 = 76.0;
 
 const EMOJI: [&str; 12] = ["😀", "😂", "😍", "👍", "👎", "🔥", "✅", "❌", "⚠️", "❤️", "👉", "💡"];
@@ -145,6 +149,8 @@ struct EditorWindow {
     focus: FocusHandle,
     message: Option<Notice>,
     zoom: f32,
+    /// How far the view has moved over a picture larger than the stage.
+    pan: (f32, f32),
     emoji_open: bool,
     /// The stage's bounds from the last frame; the canvas is laid out inside them.
     stage: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -262,6 +268,7 @@ impl EditorWindow {
             focus,
             message: None,
             zoom: 1.0,
+            pan: (0.0, 0.0),
             emoji_open: false,
             stage: Rc::new(Cell::new(None)),
             toast_for: None,
@@ -777,13 +784,49 @@ impl EditorWindow {
     fn layout(&self, window: &Window) -> (f32, f32, f32) {
         let (_, _, w, h) = self.stage_rect(window);
         let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
-        let avail_w = (w - 2.0 * PAD).max(1.0);
-        let avail_h = (h - PAD - PAD_BOTTOM).max(1.0);
-        let fit = (avail_w / cw).min(avail_h / ch).min(1.0);
-        let z = (fit * self.zoom).max(0.05);
-        let ox = PAD + (avail_w - cw * z).max(0.0) / 2.0;
-        let oy = PAD + (avail_h - ch * z).max(0.0) / 2.0;
-        (ox, oy, z)
+        let z = (self.fit(window) * self.zoom).max(SMALLEST);
+        let origin = |room: f32, size: f32, pan: f32| {
+            let free = room - size;
+            PAD + if free > 0.0 { free / 2.0 } else { -pan.clamp(0.0, -free) }
+        };
+        (origin((w - 2.0 * PAD).max(1.0), cw * z, self.pan.0), origin((h - PAD - PAD_BOTTOM).max(1.0), ch * z, self.pan.1), z)
+    }
+
+    /// The zoom that shows the whole picture, at most its own size.
+    fn fit(&self, window: &Window) -> f32 {
+        let (_, _, w, h) = self.stage_rect(window);
+        let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
+        ((w - 2.0 * PAD).max(1.0) / cw).min((h - PAD - PAD_BOTTOM).max(1.0) / ch).min(1.0)
+    }
+
+    /// The smallest zoom: the view's limit, or what shows the whole of a larger picture.
+    fn least(&self, window: &Window) -> f32 {
+        self.fit(window).clamp(SMALLEST, MIN_ZOOM)
+    }
+
+    /// Zooms to `z`, keeping what is at `at` (the stage's middle when `None`) in its place.
+    fn zoom_to(&mut self, z: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let (sx, sy, w, h) = self.stage_rect(window);
+        let (x, y) = at.map_or((w / 2.0, h / 2.0), |at| (f32::from(at.x) - sx, f32::from(at.y) - sy));
+        let (ox, oy, old) = self.layout(window);
+        self.zoom = z.clamp(self.least(window), MAX_ZOOM) / self.fit(window);
+        let z = self.layout(window).2;
+        self.pan = (PAD + (x - ox) / old * z - x, PAD + (y - oy) / old * z - y);
+        self.keep_pan(window);
+        cx.notify();
+    }
+
+    /// Moves the view by `by`, as far as the picture goes.
+    fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.pan = (self.pan.0 - f32::from(by.x), self.pan.1 - f32::from(by.y));
+        self.keep_pan(window);
+        cx.notify();
+    }
+
+    /// Keeps the pan where `layout` shows it, so going back starts at once.
+    fn keep_pan(&mut self, window: &Window) {
+        let (ox, oy, _) = self.layout(window);
+        self.pan = ((PAD - ox).max(0.0), (PAD - oy).max(0.0));
     }
 
     fn pick_tool(&mut self, t: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1526,11 +1569,8 @@ impl EditorWindow {
                 IconName::ZoomOut,
                 "Zoom the view out",
                 false,
-                if z > MIN_ZOOM { Ok(()) } else { Err("Already at the smallest zoom".into()) },
-                cx.listener(|this, _, _, cx| {
-                    this.zoom = (this.zoom / 1.25).max(MIN_ZOOM);
-                    cx.notify();
-                }),
+                if z > self.least(window) { Ok(()) } else { Err("Already at the smallest zoom".into()) },
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
                 cx,
             ))
             .child(
@@ -1547,10 +1587,7 @@ impl EditorWindow {
                 "Zoom the view in",
                 false,
                 if z < MAX_ZOOM { Ok(()) } else { Err("Already at the largest zoom".into()) },
-                cx.listener(|this, _, _, cx| {
-                    this.zoom = (this.zoom * 1.25).min(MAX_ZOOM);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
                 cx,
             ))
             .child(widgets::divider_v(cx))
@@ -1561,6 +1598,7 @@ impl EditorWindow {
                 self.zoom == 1.0,
                 cx.listener(|this, _, _, cx| {
                     this.zoom = 1.0;
+                    this.pan = (0.0, 0.0);
                     cx.notify();
                 }),
                 cx,
@@ -1579,6 +1617,18 @@ impl EditorWindow {
             .child(canvas)
             .child(zoom)
             .cursor(self.canvas_cursor(z))
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
+                let m = ev.modifiers;
+                let by = ev.delta.pixel_delta(px(SCROLL_LINE));
+                if m.control || m.platform {
+                    let z = this.layout(window).2 * 1.25f32.powf(f32::from(by.y) / SCROLL_LINE);
+                    this.zoom_to(z, Some(ev.position), window, cx);
+                } else if m.shift && by.x == px(0.) {
+                    this.scroll(gpui::point(by.y, px(0.)), window, cx);
+                } else {
+                    this.scroll(by, window, cx);
+                }
+            }))
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if let Some(b) = button(ev.button) {
                     // Another button mid-drag is ignored; the same one again means its release was lost.
@@ -1777,6 +1827,42 @@ mod tests {
             .expect("a window")
         });
         (view.expect("the editor"), VisualTestContext::from_window(window.into(), cx))
+    }
+
+    /// Ctrl and the wheel zoom on what the pointer is over; the wheel alone moves over a picture larger than
+    /// the stage, to its edges.
+    #[gpui::test]
+    fn the_wheel_zooms_and_moves_the_view(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (view, mut vcx) = open(services(QueuedSpawner::default(), dir.path()), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx.update(|window, cx| {
+            let this = view.read(cx);
+            let ((sx, sy, _, _), (ox, oy, z)) = (this.stage_rect(window), this.layout(window));
+            gpui::point(px(sx + ox + 300.0 * z), px(sy + oy + 200.0 * z))
+        });
+        let wheel = |vcx: &mut VisualTestContext, x: f32, y: f32, control: bool| {
+            let delta = gpui::ScrollDelta::Lines(gpui::point(x, y));
+            let modifiers = gpui::Modifiers { control, ..Default::default() };
+            vcx.simulate_event(gpui::ScrollEvent { position: at, delta, modifiers, ..Default::default() });
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let under = |vcx: &mut VisualTestContext| vcx.update(|window, cx| view.read(cx).to_image(at, window));
+        let layout = |vcx: &mut VisualTestContext| vcx.update(|window, cx| view.read(cx).layout(window));
+
+        wheel(&mut vcx, 0.0, 8.0, true);
+        let (x, y) = under(&mut vcx);
+        assert!((x - 300.0).abs() < 0.5 && (y - 200.0).abs() < 0.5, "{x} {y}");
+        assert!(layout(&mut vcx).2 > 4.0);
+
+        wheel(&mut vcx, 1000.0, 1000.0, false);
+        assert_eq!((layout(&mut vcx).0, layout(&mut vcx).1), (PAD, PAD), "the top left corner");
+        wheel(&mut vcx, 0.0, -1.0, false);
+        assert_eq!((layout(&mut vcx).0, layout(&mut vcx).1), (PAD, PAD - SCROLL_LINE));
+        wheel(&mut vcx, 0.0, -1000.0, false);
+        let bottom = layout(&mut vcx).1;
+        wheel(&mut vcx, 0.0, 1.0, false);
+        assert_eq!(layout(&mut vcx).1, bottom + SCROLL_LINE, "what went past the edge isn't kept");
     }
 
     /// A double click on a text with Select types in it again.
