@@ -19,8 +19,8 @@ pub enum CodecError {
     Unknown,
     #[error("encode: {0}")]
     Encode(String),
-    /// The format stores each side in 16 bits (JPEG, GIF) and the image has a side over 65535 pixels.
-    #[error("{width}x{height} exceeds 65535 pixels per side")]
+    /// The image has a side longer than the format holds: 65535 pixels for JPEG and GIF, 16384 for WebP.
+    #[error("{width}x{height} is too large for the format")]
     TooLarge { width: u32, height: u32 },
     #[error("decode: {0}")]
     Decode(String),
@@ -158,7 +158,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    // The decoder's own limit is 16384 pixels, under what the encoder above writes.
+    let side = usize::from(u16::MAX);
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(side).set_max_height(side);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), options);
     let pixels = decoder.decode().map_err(dec_err)?;
     let info = decoder.info().ok_or_else(|| CodecError::Decode("jpeg headers missing".into()))?;
@@ -238,10 +240,16 @@ fn decode_tiff(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     bitmap(w, h, rgba)
 }
 
+/// The longest side a lossless WebP holds.
+const WEBP_MAX_SIDE: u32 = 16_384;
+
 fn encode_webp(img: &Bitmap) -> Result<Vec<u8>, CodecError> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return Err(CodecError::Encode("empty image".into()));
+    }
+    if w.max(h) > WEBP_MAX_SIDE {
+        return Err(CodecError::TooLarge { width: w, height: h });
     }
     let rgba = rgba_bytes(img);
     let mut out = Vec::new();
@@ -442,6 +450,24 @@ mod tests {
                 assert!(matches!(error, CodecError::TooLarge { width: 1, height: 65_536 }), "{format:?}: {error}");
             }
             assert!(Codecs::builtin().encode(&tall, &opts(ImageFormat::Png)).is_ok());
+        });
+    }
+
+    #[test]
+    fn webp_over_16384_pixels_is_too_large() {
+        let tall = Bitmap::new(1, 16_385, PixelFormat::Rgba8, vec![255; 4 * 16_385].into()).unwrap();
+        pool().install(|| {
+            let error = Codecs::builtin().encode(&tall, &opts(ImageFormat::WebP)).unwrap_err();
+            assert!(matches!(error, CodecError::TooLarge { width: 1, height: 16_385 }), "{error}");
+        });
+    }
+
+    #[test]
+    fn a_long_jpeg_opens_again() {
+        let tall = Bitmap::new(8, 20_000, PixelFormat::Rgba8, vec![200; 4 * 8 * 20_000].into()).unwrap();
+        pool().install(|| {
+            let out = Codecs::builtin().decode(&encode(&tall, ImageFormat::Jpeg)).unwrap();
+            assert_eq!((out.width(), out.height()), (8, 20_000));
         });
     }
 
