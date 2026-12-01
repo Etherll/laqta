@@ -23,12 +23,33 @@ pub fn system_rng() -> Arc<dyn Rng> {
 pub fn host_info() -> HostInfo {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let user = if cfg!(windows) { env("USERNAME") } else { env("USER") };
-    let computer = if cfg!(windows) {
-        env("COMPUTERNAME")
-    } else {
-        std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| env("HOSTNAME"))
-    };
+    let computer = if cfg!(windows) { env("COMPUTERNAME") } else { unix_computer_name() };
     HostInfo { user_name: user.clone(), user_login: user, computer_name: computer }
+}
+
+/// The computer's name on unix: what `gethostname` gives, then `/etc/hostname`, then `$HOSTNAME`.
+fn unix_computer_name() -> String {
+    gethostname()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_default())
+}
+
+/// The machine's name from the kernel.
+#[cfg(unix)]
+fn gethostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is `buf.len()` bytes long, and a successful call leaves a NUL-terminated name in it.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(unix))]
+fn gethostname() -> Option<String> {
+    None
 }
 
 /// Sandbox mode's secret store: kept in memory, gone on exit.
@@ -173,5 +194,20 @@ mod session_secrets_tests {
 
         assert!(matches!(secrets.set("bitly.token", "t"), Err(PortError::Failed(_))));
         assert_eq!(secrets.get("bitly.token").unwrap().as_deref(), Some("t"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_info_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn the_computer_name_is_the_kernels_hostname() {
+        let name = host_info().computer_name;
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert!(!name.is_empty());
+        assert_eq!(name, kernel.trim());
     }
 }

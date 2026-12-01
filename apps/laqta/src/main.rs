@@ -164,7 +164,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let _log_guard = logging::init();
+    let _log_guard = logging::init(Some(log_dir(&args)));
     #[cfg(windows)]
     if let Some(note) = elevation_note {
         tracing::warn!("{note}");
@@ -177,6 +177,12 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The log folder: `logs` in the folder this copy keeps its data in, so a portable or sandboxed copy
+/// keeps its logs with its data.
+fn log_dir(args: &cli::Args) -> std::path::PathBuf {
+    wiring::data_dir(args).join("logs")
 }
 
 /// Whether the settings ask for administrator rights that this process lacks. The settings are not
@@ -228,7 +234,9 @@ fn append_packaged_tools_to_path() {
 
 #[cfg(test)]
 mod tests {
-    use super::without_startup_delay;
+    #![allow(clippy::unwrap_used)]
+
+    use super::{cli, log_dir, without_startup_delay};
 
     #[test]
     fn the_elevated_copy_does_not_wait_again() {
@@ -239,5 +247,15 @@ mod tests {
         );
         assert_eq!(without_startup_delay(args(&["--startup-delay", "5"])), args(&[]));
         assert_eq!(without_startup_delay(args(&["-silent"])), args(&["-silent"]));
+    }
+
+    #[test]
+    fn logs_go_where_the_data_goes() {
+        let exe = std::env::current_exe().unwrap();
+        let portable = cli::Args { portable: true, ..Default::default() };
+        assert!(log_dir(&portable).starts_with(exe.parent().unwrap().join("LaqtaData")));
+        let sandbox = cli::Args { sandbox: true, ..Default::default() };
+        assert!(log_dir(&sandbox).starts_with(std::env::temp_dir()));
+        assert_eq!(log_dir(&cli::Args::default()), dirs::data_local_dir().unwrap().join("Laqta").join("logs"));
     }
 }
