@@ -831,7 +831,7 @@ impl EditorWindow {
     fn layout(&self, window: &Window) -> (f32, f32, f32) {
         let (_, _, w, h) = self.stage_rect(window);
         let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
-        let z = (self.fit(window) * self.zoom).max(SMALLEST);
+        let z = (self.fit(window) * self.zoom).clamp(SMALLEST, MAX_ZOOM);
         let origin = |room: f32, size: f32, pan: f32| {
             let free = room - size;
             PAD + if free > 0.0 { free / 2.0 } else { -pan.clamp(0.0, -free) }
@@ -865,6 +865,8 @@ impl EditorWindow {
 
     /// Moves the view by `by`, as far as the picture goes.
     fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        // The window or the picture may have changed size since.
+        self.keep_pan(window);
         self.pan = (self.pan.0 - f32::from(by.x), self.pan.1 - f32::from(by.y));
         self.keep_pan(window);
         cx.notify();
