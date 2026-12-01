@@ -570,6 +570,7 @@ impl EditorWindow {
                 }
                 this.message = Some(match r {
                     Ok(Some(p)) => {
+                        crate::thumbnails::forget(&p, cx);
                         let m = Notice::info(format!("Saved {}", p.display()));
                         this.path = Some(p);
                         m

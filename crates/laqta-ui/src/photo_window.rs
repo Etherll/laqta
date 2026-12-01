@@ -659,6 +659,7 @@ impl PhotoWindow {
                         if let Some(revision) = revision {
                             this.saved_revision = revision;
                         }
+                        crate::thumbnails::forget(&p, cx);
                         this.done(format!("Saved {}", p.display()), cx);
                         this.path = Some(p);
                     }

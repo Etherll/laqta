@@ -62,6 +62,13 @@ pub(crate) fn get<V: 'static>(path: &Path, cx: &mut Context<V>) -> Option<Arc<Re
     None
 }
 
+/// Drops the card image of a file that was written over, so every window decodes it again.
+pub(crate) fn forget(path: &Path, cx: &mut App) {
+    if cx.default_global::<Thumbnails>().entries.remove(path).is_some() {
+        cx.refresh_windows();
+    }
+}
+
 fn finish(path: PathBuf, image: Option<Arc<RenderImage>>, cx: &mut App) {
     let entry = match image {
         Some(image) => Entry::Ready(image),
@@ -72,5 +79,21 @@ fn finish(path: PathBuf, image: Option<Arc<RenderImage>>, cx: &mut App) {
         for viewer in waiting {
             cx.notify(viewer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_file_written_over_is_decoded_again(cx: &mut gpui::TestAppContext) {
+        let path = PathBuf::from("a.png");
+        cx.update(|cx| {
+            finish(path.clone(), None, cx);
+            assert!(cx.default_global::<Thumbnails>().entries.contains_key(&path));
+            forget(&path, cx);
+            assert!(!cx.default_global::<Thumbnails>().entries.contains_key(&path));
+        });
     }
 }
