@@ -213,6 +213,54 @@ fn parse_reads_short_forms_alpha_names_and_rejects_the_rest() {
 }
 
 #[test]
+fn parse_reads_the_hsv_cmyk_and_linear_forms_within_rounding() {
+    assert_eq!(parse_color("hsv(0, 100%, 100%)"), Some(Rgba::rgb(255, 0, 0)));
+    assert_eq!(parse_color("hsb(120deg, 100%, 100%)"), Some(Rgba::rgb(0, 255, 0)));
+    assert_eq!(parse_color("cmyk(100%, 0%, 0%, 0%)"), Some(Rgba::rgb(0, 255, 255)));
+    assert_eq!(parse_color("cmyk(0, 0, 0, 100)"), Some(Rgba::rgb(0, 0, 0)));
+    assert_eq!(parse_color("linear(1, 1, 1)"), Some(Rgba::WHITE));
+    assert_eq!(parse_color("linear(0, 0, 0)"), Some(Rgba::rgb(0, 0, 0)));
+
+    // The text rounds to whole percents, whole degrees and four decimals, so a read-back is close rather than exact.
+    let steps: Vec<u8> = (0..=16u32).map(|i| (i * 255 / 16) as u8).collect();
+    for &r in &steps {
+        for &g in &steps {
+            for &b in &steps {
+                let color = Rgba::rgb(r, g, b);
+                let formats = ColorFormats::from_rgba(color);
+                for text in [&formats.hsv, &formats.cmyk, &formats.linear] {
+                    let read = parse_color(text).unwrap_or_else(|| panic!("{text} is not read"));
+                    for (got, want) in [(read.r, r), (read.g, g), (read.b, b)] {
+                        assert!(got.abs_diff(want) <= 3, "{text} reads {read:?} for {color:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parse_rejects_malformed_hsv_cmyk_and_linear() {
+    for text in [
+        "hsv(210, 67%)",
+        "hsv(210, 150%, 60%)",
+        "hsv(nan, 50%, 50%)",
+        "hsb(x, 50%, 50%)",
+        "hsv(210, 50%, 50%, 0.5)",
+        "cmyk(10%, 20%, 30%)",
+        "cmyk(0%, 0%, 0%, 101%)",
+        "cmyk(1, 2, 3, 4, 5)",
+        "linear(0.1, 0.2)",
+        "linear(1.5, 0, 0)",
+        "linear(-0.1, 0, 0)",
+        "linear(50%, 0, 0)",
+        "linear(0.1, nan, 0)",
+    ] {
+        assert_eq!(parse_color(text), None, "{text}");
+    }
+}
+
+#[test]
 fn colour_history_keeps_the_newest_32_colours_once_each() {
     let mut history = ColorHistory::default();
     assert!(history.is_empty());
