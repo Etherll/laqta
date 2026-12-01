@@ -474,7 +474,7 @@ impl EditorWindow {
             return;
         }
         let Some(reply) = self.reply.take() else {
-            window.remove_window();
+            window.defer(cx, crate::close_guard::request_close);
             return;
         };
         self.busy = Some("Finishing…");

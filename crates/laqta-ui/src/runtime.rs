@@ -580,7 +580,7 @@ pub(crate) fn close_window(window: gpui::AnyWindowHandle, cx: &mut App) {
             return;
         }
     }
-    let _ = window.update(cx, |_, window, _| window.remove_window());
+    let _ = window.update(cx, |_, window, cx| crate::close_guard::request_close(window, cx));
 }
 
 /// The small windows Escape closes. The overlay, editors, dialogs and pins handle Escape

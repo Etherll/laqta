@@ -114,6 +114,32 @@ fn closing_after_an_edit_asks_first(cx: &mut TestAppContext) {
     assert!(!vcx.windows().contains(&window), "Don't save closes it");
 }
 
+/// Enter ends an edit nobody waits for, and Command+W closes the window: both ask like the ✕ does.
+#[gpui::test]
+fn enter_and_the_close_shortcut_ask_before_losing_an_edit(cx: &mut TestAppContext) {
+    let (spawner, mut vcx, _dir) = open(cx);
+    let window = vcx.update(|window, _| window.window_handle());
+    vcx.simulate_mouse_down(at(0), MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(at(80), Some(MouseButton::Left), Modifiers::default());
+    vcx.simulate_mouse_up(at(80), MouseButton::Left, Modifiers::default());
+    drain(&spawner, &mut vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    vcx.simulate_keystrokes("enter");
+    drain(&spawner, &mut vcx);
+    assert!(vcx.has_pending_prompt(), "Enter asks about the unsaved edit");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(vcx.windows().contains(&window), "the edit is still there");
+
+    vcx.cx.update(|cx| crate::runtime::close_window(window, cx));
+    vcx.run_until_parked();
+    assert!(vcx.has_pending_prompt(), "the close shortcut asks too");
+    vcx.simulate_prompt_answer("Don't save");
+    vcx.run_until_parked();
+    assert!(!vcx.windows().contains(&window));
+}
+
 /// An after-capture edit (the task waits on the reply) still asks to use the edits after a Save to a
 /// file: the save does not hand the edits to the task.
 #[gpui::test]
