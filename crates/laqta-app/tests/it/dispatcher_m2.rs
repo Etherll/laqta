@@ -441,6 +441,17 @@ fn folder_upload_of_an_empty_folder_is_unsupported() {
 }
 
 #[test]
+fn an_empty_folder_sent_as_a_file_is_unsupported() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    let folder = tmp.path().join("empty");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let err = run_with(&h, Action::FileUpload, ActionInput::Files(vec![folder])).unwrap_err();
+    assert!(matches!(err, AppError::Unsupported(ref s) if s == "the folder has no files"), "got {err:?}");
+}
+
+#[test]
 fn dispatch_with_files_uploads_them_and_asks_for_nothing() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());

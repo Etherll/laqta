@@ -315,9 +315,13 @@ impl App {
 
     /// Submits one upload per file for `paths`, with each folder expanded to the files inside it, recursively. The
     /// file routes, the folder route, the clipboard, the CLI and Send To all come here. A declined or cancelled
-    /// confirmation submits nothing.
+    /// confirmation submits nothing, and folders with no file at all are an error.
     pub async fn upload_paths(self: &Arc<Self>, paths: Vec<PathBuf>, workflow: Option<WorkflowId>) -> Result<Vec<TaskId>, AppError> {
-        let files = files::files_under(self.ports.spawner.as_ref(), paths).await.map_err(|error| AppError::Io(error.to_string()))?;
+        let files =
+            files::files_under(self.ports.spawner.as_ref(), paths.clone()).await.map_err(|error| AppError::Io(error.to_string()))?;
+        if files.is_empty() && !paths.is_empty() {
+            return Err(AppError::Unsupported("the folder has no files".into()));
+        }
         self.confirm_upload_many(files, workflow).await
     }
 
@@ -613,12 +617,7 @@ impl App {
             }
             Action::FolderUpload => {
                 let Some(folder) = self.picked_folder().await? else { return Ok(Dispatched::Done) };
-                let paths =
-                    files::files_under(self.ports.spawner.as_ref(), vec![folder]).await.map_err(|error| AppError::Io(error.to_string()))?;
-                if paths.is_empty() {
-                    return Err(AppError::Unsupported("the folder has no files".into()));
-                }
-                Ok(first_task(self.confirm_upload_many(paths, workflow).await?))
+                Ok(first_task(self.upload_paths(vec![folder], workflow).await?))
             }
             Action::DragDropUpload => self.open(ToolWindow::Main),
             Action::ImageEditor => self.open(ToolWindow::Editor(one_file(input))),
