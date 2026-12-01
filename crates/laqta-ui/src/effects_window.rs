@@ -1023,6 +1023,13 @@ impl EffectsWindow {
                 true,
                 cx.listener(|this, _, w, cx| {
                     this.json = !this.json;
+                    if this.json
+                        && let Some(effect) = this.current_effect()
+                    {
+                        // The form may have changed it since it was selected.
+                        let json = params::to_text(effect);
+                        this.params.update(cx, |input, cx| input.set_value(json, w, cx));
+                    }
                     if !this.json
                         && let Some(i) = this.selected_effect
                     {
