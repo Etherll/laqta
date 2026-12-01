@@ -1324,6 +1324,25 @@ fn pin_qr_ocr() {
     });
 }
 
+/// A capture read for text and codes that has none says so in its notification.
+#[test]
+fn nothing_to_read_is_said() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::COPY_IMAGE_TO_CLIPBOARD | AfterCaptureTasks::SCAN_QR_CODE | AfterCaptureTasks::DO_OCR;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        let mut events = rig.app.events();
+
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        let toast = toasts.last().unwrap();
+        assert_eq!((toast.title.as_str(), toast.body.as_str()), ("Screenshot copied", "No QR code found. No text found"));
+        assert!(rig.tools.texts.lock().unwrap().is_empty());
+    });
+}
+
 /// A region selected and finished with the toolbar's Copy button: the capture is copied and not saved,
 /// although the default steps save and copy.
 #[test]

@@ -11,8 +11,8 @@
 use std::fmt::Display;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use futures_channel::oneshot;
 use futures_lite::FutureExt;
@@ -60,6 +60,7 @@ pub(super) async fn capture(
         upload_sound: Default::default(),
         save_error: None,
         copied: Default::default(),
+        not_found: Default::default(),
     };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
@@ -96,6 +97,8 @@ pub(super) struct Job {
     pub(super) save_error: Option<String>,
     /// The image went on the clipboard, so the toast may say so.
     pub(super) copied: AtomicBool,
+    /// What a text step looked for and did not find. The toast says so when it has no file to name.
+    pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl Job {
@@ -744,9 +747,16 @@ impl Job {
         Ok(())
     }
 
-    /// Shows a text result and copies it (QR codes, OCR).
+    /// Shows a text result and copies it (QR codes, OCR). An empty one is left for the toast.
     fn found(&self, step: &'static str, title: &str, text: String) {
-        if !text.is_empty() {
+        if text.trim().is_empty() {
+            let missing = match step {
+                "scan_qr" => "No QR code found",
+                "ocr" => "No text found",
+                _ => "The analysis is empty",
+            };
+            self.not_found.lock().unwrap_or_else(PoisonError::into_inner).push(missing);
+        } else {
             let _ = self.cx.ports.clipboard.set_text(&text);
             if let Err(error) = self.cx.ports.tools.show_text(title, &text) {
                 self.step_failed(step, error);
@@ -819,6 +829,7 @@ impl Job {
     /// shortened when shortening worked.
     fn toast(&self, saved: Option<&SavedFile>, preview: Option<Bitmap>, url: Option<String>) -> Step {
         self.checkpoint()?;
+        let not_found = self.not_found.lock().unwrap_or_else(PoisonError::into_inner).join(". ");
         let (title, body, path) = match saved {
             Some(saved) if preview.is_none() && is_recording(&saved.path) => {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
@@ -827,9 +838,9 @@ impl Job {
             None => match (&self.save_error, &url) {
                 (Some(error), _) => ("Screenshot not saved", error.clone(), None),
                 (None, Some(url)) => ("Screenshot uploaded", url.clone(), None),
-                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", String::new(), None),
+                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found, None),
                 // Pinned, read or printed: each shows its own result.
-                (None, None) => ("Screenshot taken", String::new(), None),
+                (None, None) => ("Screenshot taken", not_found, None),
             },
         };
         let toast = Toast { title: title.to_owned(), body, image: preview, path, url, options: self.settings.general.toast.clone() };
