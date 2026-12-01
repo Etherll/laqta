@@ -44,6 +44,13 @@ fn head(window: &Window) -> f32 {
     crate::chrome::title_bar_height(window) + TOP_H
 }
 const PAD: f32 = 12.0;
+/// The view's zoom limits (10% to 800%).
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 8.0;
+/// A picture is never drawn smaller than this, however large it is.
+const SMALLEST: f32 = 0.05;
+/// How far one notch of the wheel moves the view.
+const SCROLL_LINE: f32 = 40.0;
 
 /// A blend mode's name as image editors show it.
 fn blend_name(b: BlendMode) -> &'static str {
@@ -223,6 +230,9 @@ struct PhotoWindow {
     /// Where the canvas area was laid out last frame, in window coordinates (the same space as
     /// mouse events). The window can sit inside a frame inset, so this is measured, not derived.
     canvas_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    /// The user's zoom over the fit, and how far the view is moved over a picture larger than its area.
+    zoom: f32,
+    pan: (f32, f32),
     size: (u32, u32),
     path: Option<PathBuf>,
     tool: Tool,
@@ -301,6 +311,8 @@ impl PhotoWindow {
             picture: None,
             shade: None,
             canvas_bounds: Default::default(),
+            zoom: 1.0,
+            pan: (0.0, 0.0),
             size,
             path,
             tool: Tool::Brush,
@@ -480,8 +492,9 @@ impl PhotoWindow {
         ((f32::from(pos.x) - ox) / z, (f32::from(pos.y) - oy) / z)
     }
 
-    fn layout(&self, window: &Window) -> (f32, f32, f32) {
-        let (left, top, area_w, area_h) = match self.canvas_bounds.get() {
+    /// The canvas area's origin in the window and the room in it. Before the first frame, an estimate.
+    fn area(&self, window: &Window) -> (f32, f32, f32, f32) {
+        let (left, top, w, h) = match self.canvas_bounds.get() {
             Some(b) => (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)),
             None => {
                 let vp = window.viewport_size();
@@ -489,12 +502,57 @@ impl PhotoWindow {
                 (TOOLS_W, head, f32::from(vp.width) - TOOLS_W - PANEL_W, f32::from(vp.height) - head - FOOT_H)
             }
         };
-        let avail_w = (area_w - 2.0 * PAD).max(1.0);
-        let avail_h = (area_h - 2.0 * PAD).max(1.0);
+        (left + PAD, top + PAD, (w - 2.0 * PAD).max(1.0), (h - 2.0 * PAD).max(1.0))
+    }
+
+    /// Where the picture starts in the window, and the zoom: fit to the area, times the user's zoom.
+    fn layout(&self, window: &Window) -> (f32, f32, f32) {
+        let (left, top, room_w, room_h) = self.area(window);
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
-        let z = (avail_w / w).min(avail_h / h).clamp(0.05, 1.0);
-        // Centred in the canvas area.
-        (left + PAD + (avail_w - w * z) / 2.0, top + PAD + (avail_h - h * z) / 2.0, z)
+        let z = (self.fit(window) * self.zoom).max(SMALLEST);
+        // Centred while there is room, else moved by the pan.
+        let origin = |room: f32, size: f32, pan: f32| {
+            let free = room - size;
+            if free > 0.0 { free / 2.0 } else { -pan.clamp(0.0, -free) }
+        };
+        (left + origin(room_w, w * z, self.pan.0), top + origin(room_h, h * z, self.pan.1), z)
+    }
+
+    /// The zoom that shows the whole picture, at most its own size.
+    fn fit(&self, window: &Window) -> f32 {
+        let (_, _, room_w, room_h) = self.area(window);
+        (room_w / self.size.0.max(1) as f32).min(room_h / self.size.1.max(1) as f32).clamp(SMALLEST, 1.0)
+    }
+
+    /// The smallest zoom: the view's limit, or what shows the whole of a larger picture.
+    fn least(&self, window: &Window) -> f32 {
+        self.fit(window).clamp(SMALLEST, MIN_ZOOM)
+    }
+
+    /// Zooms to `z`, keeping what is at `at` (the area's middle when `None`) in its place.
+    fn zoom_to(&mut self, z: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let (left, top, room_w, room_h) = self.area(window);
+        let (x, y) = at.map_or((left + room_w / 2.0, top + room_h / 2.0), |at| (f32::from(at.x), f32::from(at.y)));
+        let (ox, oy, old) = self.layout(window);
+        self.zoom = z.clamp(self.least(window), MAX_ZOOM) / self.fit(window);
+        let z = self.layout(window).2;
+        self.pan = (left + (x - ox) / old * z - x, top + (y - oy) / old * z - y);
+        self.keep_pan(window);
+        cx.notify();
+    }
+
+    /// Moves the view by `by`, as far as the picture goes.
+    fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.pan = (self.pan.0 - f32::from(by.x), self.pan.1 - f32::from(by.y));
+        self.keep_pan(window);
+        cx.notify();
+    }
+
+    /// Keeps the pan where `layout` shows it, so going back starts at once.
+    fn keep_pan(&mut self, window: &Window) {
+        let (left, top, ..) = self.area(window);
+        let (ox, oy, _) = self.layout(window);
+        self.pan = ((left - ox).max(0.0), (top - oy).max(0.0));
     }
 
     fn in_canvas(&self, pos: gpui::Point<Pixels>, window: &Window) -> bool {
@@ -1340,6 +1398,38 @@ impl Render for PhotoWindow {
             .border_t_1()
             .border_color(t.border)
             .child(div().flex_1().min_w_0().child(status))
+            .child(widgets::icon_button_with(
+                "zoom-out",
+                IconName::ZoomOut,
+                "Zoom the view out",
+                false,
+                if z > self.least(window) { Ok(()) } else { Err("Already at the smallest zoom".into()) },
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
+                cx,
+            ))
+            .child(div().min_w(px(46.)).text_center().child(format!("{:.0}%", z * 100.0)))
+            .child(widgets::icon_button_with(
+                "zoom-in",
+                IconName::ZoomIn,
+                "Zoom the view in",
+                false,
+                if z < MAX_ZOOM { Ok(()) } else { Err("Already at the largest zoom".into()) },
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
+                cx,
+            ))
+            .child(widgets::icon_button(
+                "zoom-fit",
+                IconName::Maximize,
+                "Fit to window",
+                self.zoom == 1.0,
+                cx.listener(|this, _, _, cx| {
+                    this.zoom = 1.0;
+                    this.pan = (0.0, 0.0);
+                    cx.notify();
+                }),
+                cx,
+            ))
+            .child(widgets::divider_v(cx))
             .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, cx| crate::close_guard::request_close(w, cx), cx))
             .child(widgets::pill(
                 "saveas",
@@ -1373,7 +1463,20 @@ impl Render for PhotoWindow {
         .absolute()
         .size_full();
         let (bx, by) = self.canvas_bounds.get().map(|b| (f32::from(b.origin.x), f32::from(b.origin.y))).unwrap_or((TOOLS_W, head(window)));
-        let mut canvas = div().flex_1().relative().overflow_hidden().bg(x.stage).child(measure);
+        let mut canvas = div().id("photo-canvas").flex_1().relative().overflow_hidden().bg(x.stage).child(measure).on_scroll(cx.listener(
+            |this, ev: &gpui::ScrollEvent, window, cx| {
+                let m = ev.modifiers;
+                let by = ev.delta.pixel_delta(px(SCROLL_LINE));
+                if m.control || m.platform {
+                    let z = this.layout(window).2 * 1.25f32.powf(f32::from(by.y) / SCROLL_LINE);
+                    this.zoom_to(z, Some(ev.position), window, cx);
+                } else if m.shift && by.x == px(0.) {
+                    this.scroll(gpui::point(by.y, px(0.)), window, cx);
+                } else {
+                    this.scroll(by, window, cx);
+                }
+            },
+        ));
         if let Some(p) = &self.picture {
             canvas =
                 canvas.child(img(p.clone()).absolute().left(px(ox - bx)).top(px(oy - by)).w(px(w as f32 * z)).h(px(h as f32 * z)).shadow(
@@ -1510,6 +1613,31 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-d");
         settle(&spawner, &mut vcx);
         assert!(view.read_with(&vcx, |this, _| this.shade.is_none()));
+    }
+
+    /// Zooming keeps what is under the pointer there, and the view stays on the picture.
+    #[gpui::test]
+    fn the_picture_is_zoomed_at_the_pointer(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let near = |a: (f32, f32), b: (f32, f32)| assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}");
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let (ox, oy, z) = this.layout(window);
+                let at = gpui::point(px(ox + 104.0 * z), px(oy + 50.0 * z));
+                near(this.to_doc(at, window), (104.0, 50.0));
+                this.zoom_to(8.0, Some(at), window, cx);
+                assert_eq!(this.layout(window).2, 8.0);
+                near(this.to_doc(at, window), (104.0, 50.0));
+
+                // Far past the edge, the picture's left side stops at the area's.
+                this.scroll(gpui::point(px(9_000.), px(0.)), window, cx);
+                assert_eq!(this.layout(window).0, this.area(window).0);
+                this.zoom_to(0.0, None, window, cx);
+                assert_eq!(this.layout(window).2, MIN_ZOOM);
+            });
+        });
     }
 
     /// The Move tool moves the layer, and what is painted after lands under the pointer.
