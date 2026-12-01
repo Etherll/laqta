@@ -10,6 +10,9 @@ use laqta_library::History;
 use laqta_ports::{Notifier, PortError, Prompt, SecretStore, TaskId, Toast, ToolHost};
 use laqta_upload::uploaders::SharedRegistry;
 
+/// Where the image files of imported effects lie, beside the settings.
+pub const EFFECTS_DIR: &str = "effects";
+
 pub type SaveSettings = Arc<dyn Fn(Settings) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
@@ -61,7 +64,8 @@ impl Importer {
     /// Adds the preset, replacing one with the same name.
     pub fn effect(&self, path: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let preset = laqta_import::parse_sxie(&bytes).map_err(|e| e.to_string())?;
+        let assets = self.uploaders_dir.with_file_name(EFFECTS_DIR);
+        let preset = laqta_import::import_sxie(&bytes, &assets).map_err(|e| e.to_string())?;
         let name = preset.name.clone();
         let mut s = self.app.settings();
         s.effect_presets.retain(|p| p.name != name);

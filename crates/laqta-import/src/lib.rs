@@ -25,7 +25,7 @@ use laqta_domain::workflow::Workflow;
 use laqta_domain::{KeyChord, Settings};
 
 pub use backup::import_backup;
-pub use sxie::{parse_sxie, parse_sxie_with_warnings, write_sxie};
+pub use sxie::{import_sxie, parse_sxie, parse_sxie_with_warnings, write_sxie};
 
 /// What an import produced. `settings` is the base with ShareX's values applied.
 #[derive(Clone, Debug, PartialEq)]

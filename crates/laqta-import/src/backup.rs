@@ -36,7 +36,11 @@ pub(crate) fn entry<R: Read + Seek>(archive: &mut ZipArchive<R>, file_name: &str
 }
 
 /// The same entry's bytes.
-fn entry_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, file_name: &str, what: &str) -> Result<Option<Vec<u8>>, ImportError> {
+pub(crate) fn entry_bytes<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    file_name: &str,
+    what: &str,
+) -> Result<Option<Vec<u8>>, ImportError> {
     let names: Vec<String> = archive.file_names().filter_map(|name| name.ok().map(|name| name.into_owned())).collect();
     let Some(name) = names
         .iter()

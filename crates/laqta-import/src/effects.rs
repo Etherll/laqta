@@ -56,6 +56,13 @@ pub(crate) fn asset_path(effect: &Effect) -> Option<&str> {
     }
 }
 
+pub(crate) fn asset_path_mut(effect: &mut Effect) -> Option<&mut String> {
+    match effect {
+        Effect::Draw(Draw::BackgroundImage { path, .. } | Draw::Image { path, .. } | Draw::Particles { path, .. }) => Some(path),
+        _ => None,
+    }
+}
+
 /// The effect a ShareX class and its properties describe. `None` when the class has no Laqta
 /// equivalent. The class name is matched without regard to case.
 pub(crate) fn parse(class: &str, object: &Object) -> Option<Effect> {

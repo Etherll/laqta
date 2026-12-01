@@ -6,7 +6,7 @@ use laqta_domain::color::Rgba;
 use laqta_domain::effects::draw::{BorderKind, Placement, SizeMode};
 use laqta_domain::effects::manip::ForceMethod;
 use laqta_domain::effects::{Adjust, Draw, Effect, EffectItem, Filter, Manip, Preset, TextSpec};
-use laqta_import::{ImportError, parse_sxie, parse_sxie_with_warnings, write_sxie};
+use laqta_import::{ImportError, import_sxie, parse_sxie, parse_sxie_with_warnings, write_sxie};
 use zip::write::SimpleFileOptions;
 
 /// The effects that have an ImageEffectsLib class: a one-effect package writes. The Laqta-only filters and
@@ -193,6 +193,29 @@ fn image_files_inside_the_package_are_reported_not_extracted() {
     assert_eq!(preset.effects.len(), 1);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("logo.png"));
+}
+
+#[test]
+fn an_import_extracts_the_images_the_effects_use() {
+    let config = r#"{ "Name": "Logo: ../mine", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "%ShareXImageEffects%\\Logo\\logo.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "C:\\else\\where.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "run.exe", "Enabled": true }
+    ] }"#;
+    let bytes = package(&[("Config.json", config), ("../Logo/logo.png", "pixels"), ("run.exe", "no"), ("unused.png", "no")]);
+    let assets = tempfile::tempdir().unwrap();
+
+    let preset = import_sxie(&bytes, &assets.path().join("effects")).unwrap();
+
+    let path = |index: usize| match &preset.effects[index].effect {
+        Effect::Draw(Draw::Image { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let folder = assets.path().join("effects").join("Logo_ ___mine");
+    assert_eq!(std::path::Path::new(&path(0)), folder.join("logo.png"));
+    assert_eq!(std::fs::read(folder.join("logo.png")).unwrap(), b"pixels");
+    assert_eq!((path(1).as_str(), path(2).as_str()), ("C:\\else\\where.png", "run.exe"));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 }
 
 #[test]
