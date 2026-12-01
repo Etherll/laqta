@@ -1098,6 +1098,27 @@ fn save_with_dialog() {
     });
 }
 
+/// The name typed in the dialog decides the format, as in ShareX.
+#[test]
+fn save_with_dialog_writes_the_format_the_name_asks_for() {
+    for (typed, written, start) in [("pick.jpg", "pick.jpg", &[0xFF, 0xD8][..]), ("pick", "pick_2.png", b"\x89PNG")] {
+        in_compute_pool(|| {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("pick.png"), "another file").unwrap();
+            let spawner = Arc::new(InlineSpawner::default());
+            let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG;
+            let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+            rig.prompt.save_paths.lock().unwrap().push_back(Ok(tmp.path().join(typed)));
+            let mut events = rig.app.events();
+
+            dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+            assert!(std::fs::read(tmp.path().join(written)).unwrap().starts_with(start), "{typed}");
+            assert_eq!(std::fs::read(tmp.path().join("pick.png")).unwrap(), b"another file");
+        });
+    }
+}
+
 #[test]
 fn perform_action() {
     in_compute_pool(|| {

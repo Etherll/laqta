@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_channel::oneshot;
 use futures_lite::FutureExt;
-use laqta_domain::Bitmap;
 use laqta_domain::effects::Preset;
 use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, TaskSettings};
+use laqta_domain::{Bitmap, ImageFormat};
 use laqta_ports::{AppError, Clipboard, PortError, TaskEvent, TaskId, TaskStatus, Toast, UploadData, UploadKind, UploadRequest};
 
 use super::encode::{self, Encoded, Plan, Prepared};
@@ -133,7 +133,7 @@ impl Job {
             _ => None,
         };
         if let Some(encoded) = for_dialog {
-            let chosen = self.save_with_dialog(size, encoded).await?;
+            let chosen = self.save_with_dialog(&image, encoded).await?;
             // With both saves set, both files are written. The plain save is the file the later steps use.
             saved_file = saved_file.or(chosen);
         }
@@ -379,8 +379,9 @@ impl Job {
 
     /// Asks where to save the image, then writes it there. Cancel saves nothing and the job goes on. The dialog
     /// is shown before the save slot is taken, so it does not hold up other saves.
-    async fn save_with_dialog(&self, size: (u32, u32), encoded: Encoded) -> Step<Option<SavedFile>> {
+    async fn save_with_dialog(&self, image: &Bitmap, encoded: Encoded) -> Step<Option<SavedFile>> {
         self.checkpoint()?;
+        let size = (image.width(), image.height());
         let dir = self.settings.screenshots_dir.clone().unwrap_or_default();
         let suggested = dir.join(self.generated_name(encoded.format.extension(), Some(size)));
         let answer = self.cx.ports.prompt.save_path(&suggested).await;
@@ -392,15 +393,32 @@ impl Job {
                 return Ok(None);
             }
         };
-        match save::chosen(&self.cx, path.clone(), encoded.bytes).await {
-            Ok(()) => {
-                self.emit(TaskEvent::Saved { id: self.id, path: path.clone() });
-                Ok(Some(SavedFile { path }))
+        let saved = match self.encoded_for(image, encoded, &path).await {
+            Ok(encoded) => save::chosen(&self.cx, path, encoded).await,
+            Err(error) => Err(error),
+        };
+        match saved {
+            Ok(saved) => {
+                self.emit(TaskEvent::Saved { id: self.id, path: saved.path.clone() });
+                Ok(Some(saved))
             }
             Err(error) => {
                 self.step_failed("save_dialog", error);
                 Ok(None)
             }
+        }
+    }
+
+    /// The image in the format `path` names: `encoded` as it is, unless its extension asks for another one.
+    async fn encoded_for(&self, image: &Bitmap, encoded: Encoded, path: &Path) -> Result<Encoded, AppError> {
+        let wanted = path.extension().and_then(|extension| ImageFormat::from_extension(&extension.to_string_lossy()));
+        let ports = Arc::clone(&self.cx.ports);
+        match wanted {
+            Some(format) if format != encoded.format && ports.codecs.can_encode(format) => {
+                let (image, quality) = (image.clone(), self.settings.image.jpeg_quality);
+                compute(self.cx.ports.spawner.as_ref(), move || encode::in_format(&ports.codecs, &image, format, quality)).await
+            }
+            _ => Ok(encoded),
         }
     }
 

@@ -71,13 +71,22 @@ pub(super) async fn thumbnail(cx: &Context, saved: &SavedFile, suffix: &str, enc
     Ok(path)
 }
 
-/// Writes `bytes` to the path the user chose in the save dialog. It takes the save slot and counts as a file
-/// written, like any other save.
-pub(super) async fn chosen(cx: &Context, path: PathBuf, bytes: Vec<u8>) -> Result<(), AppError> {
+/// Writes the image to the path the user chose in the save dialog. A name typed without an extension gets the
+/// image's, under the first free name, since the dialog asked about replacing another file. It takes the save slot
+/// and counts as a file written, like any other save.
+pub(super) async fn chosen(cx: &Context, path: PathBuf, encoded: Encoded) -> Result<SavedFile, AppError> {
     let _slot = Arc::clone(&cx.saves).acquire().await;
-    files::save_atomic(cx.ports.spawner.as_ref(), path, bytes).await.map_err(io_error)?;
+    let spawner = cx.ports.spawner.as_ref();
+    let path = match (path.extension(), path.parent(), path.file_name()) {
+        (None, Some(dir), Some(name)) => {
+            let candidates: Vec<PathBuf> = naming::candidates(dir, "", &name.to_string_lossy(), encoded.format.extension()).collect();
+            files::first_free(spawner, candidates).await.map_err(io_error)?
+        }
+        _ => path,
+    };
+    files::save_atomic(spawner, path.clone(), encoded.bytes).await.map_err(io_error)?;
     cx.counter.fetch_add(1, Ordering::SeqCst);
-    Ok(())
+    Ok(SavedFile { path })
 }
 
 /// Picks the file a recording writes: the first free name a saved image would get in `dir`, with `ext`.
