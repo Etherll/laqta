@@ -220,6 +220,14 @@ pub fn hotkey_conflicts(settings: &Settings) -> Vec<String> {
     find_conflicts(&bindings).into_iter().map(|(chord, idx)| format!("{chord} is used by {} shortcuts", idx.len())).collect()
 }
 
+/// The update row while the update downloads.
+pub fn downloading(done: u64, total: Option<u64>) -> String {
+    match total.filter(|total| *total > 0) {
+        Some(total) => format!("Downloading the update… {}%", (done.min(total) as f64 / total as f64 * 100.0) as u32),
+        None => "Downloading the update…".to_owned(),
+    }
+}
+
 /// The custom action a picked program starts as: its own name, given the saved file.
 pub fn new_action(program: std::path::PathBuf) -> ExternalAction {
     let name = program.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -244,6 +252,14 @@ mod tests {
         assert!(action.applies_to(std::path::Path::new("/a/x.mp4")));
         assert_eq!(extensions(" png, .JPG;*.gif "), ["png", "JPG", "gif"]);
         assert!(extensions("").is_empty());
+    }
+
+    #[test]
+    fn the_update_row_counts_what_has_come() {
+        assert_eq!(downloading(5, None), "Downloading the update…");
+        assert_eq!(downloading(0, Some(0)), "Downloading the update…");
+        assert_eq!(downloading(50, Some(200)), "Downloading the update… 25%");
+        assert_eq!(downloading(300, Some(200)), "Downloading the update… 100%");
     }
 
     #[test]

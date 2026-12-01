@@ -29,6 +29,8 @@ pub struct Settings {
     pub history: HistoryOptions,
     pub tray_click: Action,
     pub theme: Theme,
+    /// Look for a newer version once a day and say so.
+    pub check_updates: bool,
     /// UI language tag (`de`, `pt-BR`, …); `None` follows the system.
     pub language: Option<String>,
     /// Watch folders.
@@ -334,6 +336,7 @@ impl Settings {
             history: HistoryOptions::default(),
             tray_click: Action::OpenMainWindow,
             theme: Theme::System,
+            check_updates: true,
             language: None,
             watch_folders: Vec::new(),
             auto_capture: AutoCaptureOptions::default(),

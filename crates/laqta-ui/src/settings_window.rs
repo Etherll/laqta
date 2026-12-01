@@ -1285,7 +1285,18 @@ impl SettingsWindow {
                         cx,
                     )),
             )
-            .child(widgets::section("Updates", cx).child(widgets::action_row("Updates", Some(update_note), self.updates_row(cx), cx)))
+            .child(
+                widgets::section("Updates", cx).child(widgets::action_row("Updates", Some(update_note), self.updates_row(cx), cx)).child(
+                    self.sw(
+                        "check-updates",
+                        "Check for updates every day",
+                        Some("Laqta asks GitHub and shows a notification when there is a newer version."),
+                        |s| s.check_updates,
+                        |this, v| this.draft.check_updates = v,
+                        cx,
+                    ),
+                ),
+            )
     }
     fn updates_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut row = div().flex().items_center().gap(space::S2).child(widgets::pill(
@@ -1324,11 +1335,23 @@ impl SettingsWindow {
                 Pill::Primary,
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.update = Some(("Downloading the update…".into(), false));
+                    this.update = Some((present::downloading(0, None), false));
                     cx.notify();
                     let install = cx.global::<UiState>().services.install_update.clone();
-                    let task = cx.background_spawn(async move { install().await });
+                    let (received, mut reports) = futures_channel::mpsc::unbounded();
+                    let progress = std::sync::Arc::new(move |done, total| drop(received.unbounded_send((done, total))));
+                    let task = cx.background_spawn(async move { install(progress).await });
                     cx.spawn(async move |this, cx| {
+                        use futures_lite::StreamExt as _;
+                        while let Some((done, total)) = reports.next().await {
+                            let line = present::downloading(done, total);
+                            let _ = this.update(cx, |this, cx| {
+                                if this.update.as_ref().is_none_or(|(shown, _)| *shown != line) {
+                                    this.update = Some((line, false));
+                                    cx.notify();
+                                }
+                            });
+                        }
                         let r = task.await;
                         let _ = this.update(cx, |this, cx| {
                             if let Err(e) = r {

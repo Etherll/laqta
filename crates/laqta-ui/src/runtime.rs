@@ -372,7 +372,9 @@ impl std::fmt::Debug for PermissionHooks {
 
 /// Checks for an update: the message to show and whether `install_update` can apply it here.
 pub type UpdateCheck = Arc<dyn Fn() -> laqta_ports::BoxFuture<'static, Result<(String, bool), String>> + Send + Sync>;
-pub type UpdateInstall = Arc<dyn Fn() -> laqta_ports::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+/// Installs the update the check found. The callback gets the download's bytes so far and the total when known.
+pub type UpdateInstall = Arc<dyn Fn(DownloadProgress) -> laqta_ports::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+pub type DownloadProgress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 /// Lists the models an OpenAI-compatible service offers, from its base URL and an API key (`None`
 /// reads the stored analyzer key).
 pub type AnalyzerModels = Arc<dyn Fn(String, Option<String>) -> laqta_ports::BoxFuture<'static, Result<Vec<String>, String>> + Send + Sync>;

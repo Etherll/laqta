@@ -114,6 +114,7 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
     match scope {
         Scope::General => {
             draft.theme = defaults.theme;
+            draft.check_updates = defaults.check_updates;
             draft.language.clone_from(&defaults.language);
             draft.screenshots_dir.clone_from(&defaults.screenshots_dir);
             draft.history.enabled = defaults.history.enabled;

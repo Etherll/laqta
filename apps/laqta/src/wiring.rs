@@ -1636,6 +1636,21 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             })
             .map_err(|e| e.to_string())?;
         let updater = Arc::new(crate::updates::Updater::new(data.clone()));
+        if !args.sandbox && !args.autoclose {
+            let (app, data, notifier) = (app.clone(), data.clone(), notifier.clone());
+            let watch = move || {
+                let tell = |release: &laqta_update::Release| {
+                    let toast = crate::updates::notice(release, app.settings().defaults.general.toast.clone());
+                    if let Err(error) = notifier.toast(toast) {
+                        tracing::warn!(%error, "the update notice was not shown");
+                    }
+                };
+                crate::updates::watch(&data, || app.settings().check_updates, tell);
+            };
+            if let Err(error) = std::thread::Builder::new().name("laqta-updates".into()).spawn(watch) {
+                tracing::warn!(%error, "no daily update check");
+            }
+        }
         let quit_ui = quit_tx.clone();
         let services = UiServices {
             encoder_works: encoder_works(probe_media),
@@ -1726,10 +1741,10 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             },
             install_update: {
                 let quit = quit_ui.clone();
-                Arc::new(move || {
+                Arc::new(move |progress| {
                     let (updater, quit) = (updater.clone(), quit.clone());
                     Box::pin(async move {
-                        updater.install().await?;
+                        updater.install(progress).await?;
                         let _ = quit.send(());
                         Ok(())
                     })

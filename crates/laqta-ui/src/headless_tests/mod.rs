@@ -213,7 +213,7 @@ pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
         remote_storages: Arc::new(Vec::new),
         models: Arc::new(NoModels),
         check_update: Arc::new(|| Box::pin(async { Err("tests".into()) })),
-        install_update: Arc::new(|| Box::pin(async { Err("tests".into()) })),
+        install_update: Arc::new(|_| Box::pin(async { Err("tests".into()) })),
         analyzer_models: Arc::new(|_, _| Box::pin(async { Err("no network in tests".into()) })),
         prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
         native_window: Arc::new(|_, _| false),
