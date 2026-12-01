@@ -519,18 +519,12 @@ async fn run_request(
             };
             dispatched(app.dispatch_with(action, input, workflow).await)
         }
-        Route::ImportUploader(path) => importer.uploader(&path).map(|id| {
-            tracing::info!(%id, "custom uploader imported");
-            Some(vec![])
-        }),
-        Route::ImportBackup(path) => importer.sharex(&path).map(|summary| {
-            tracing::info!(%summary, "ShareX backup imported");
-            Some(vec![])
-        }),
-        Route::ImportEffect(path) => importer.effect(&path).map(|name| {
-            tracing::info!(%name, "effect preset imported");
-            Some(vec![])
-        }),
+        Route::ImportUploader(path) => {
+            let added = importer.uploader(&path).map(|id| id.strip_prefix("custom:").unwrap_or(&id).to_owned());
+            importer.announce(&path, "Custom uploader added", added)
+        }
+        Route::ImportBackup(path) => importer.announce(&path, "ShareX backup imported", importer.sharex(&path)),
+        Route::ImportEffect(path) => importer.announce(&path, "Effect preset added", importer.effect(&path)),
     }
 }
 
@@ -1224,6 +1218,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let hotkeys = hotkeys.clone();
         let registered = registered.clone();
         let slot = hotkey_slot.clone();
+        let notifier = notifier.clone();
         let save_slot = save_slot.clone();
         let app = app.clone();
         Arc::new(move |action: Action, workflow: Option<WorkflowId>| {
@@ -1403,6 +1398,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         uploaders_dir: data.join("uploaders"),
         secrets: platform.secrets.clone(),
         history: history.clone(),
+        notifier: notifier.clone(),
     };
 
     // IPC: secondary instances and the native-messaging host; replies after the request has run.

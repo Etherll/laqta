@@ -7,7 +7,7 @@ use std::sync::Arc;
 use laqta_app::App;
 use laqta_domain::Settings;
 use laqta_library::History;
-use laqta_ports::SecretStore;
+use laqta_ports::{Notifier, SecretStore, TaskId, Toast};
 use laqta_upload::uploaders::SharedRegistry;
 
 pub type SaveSettings = Arc<dyn Fn(Settings) -> Result<(), String> + Send + Sync>;
@@ -20,9 +20,26 @@ pub struct Importer {
     pub uploaders_dir: PathBuf,
     pub secrets: Arc<dyn SecretStore>,
     pub history: Option<Arc<History>>,
+    pub notifier: Arc<dyn Notifier>,
 }
 
 impl Importer {
+    /// Says what opening the file at `path` did: `title` with what was added, or why nothing was.
+    pub fn announce(&self, path: &Path, title: &str, done: Result<String, String>) -> Result<Option<Vec<TaskId>>, String> {
+        let (title, body) = match &done {
+            Ok(what) => {
+                tracing::info!(%what, "{title}");
+                (title.to_owned(), what.clone())
+            }
+            Err(error) => (format!("Couldn't import {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()), error.clone()),
+        };
+        let options = self.app.settings().defaults.general.toast;
+        if let Err(error) = self.notifier.toast(Toast { title, body, image: None, path: None, url: None, options }) {
+            tracing::warn!(%error, "the import notice was not shown");
+        }
+        done.map(|_| Some(vec![]))
+    }
+
     pub fn uploader(&self, path: &Path) -> Result<String, String> {
         let json = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::uploads::add_custom(&self.uploaders, &self.uploaders_dir, &json)
