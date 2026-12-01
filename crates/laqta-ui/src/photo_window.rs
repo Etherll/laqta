@@ -12,10 +12,12 @@ use gpui::{
     div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Icon, Root, Sizable as _};
 use laqta_domain::color::Rgba;
+use laqta_domain::effects::Effect;
 use laqta_domain::{Bitmap, PixelFormat};
 use laqta_photo::{
     BlendMode, Brush, BrushTool, Command, Direction, Fill, FrameLayer, Layer, LayerId, LayerKind, LayerStyle, Mask, PhotoEditor, SelectOp,
@@ -24,6 +26,7 @@ use laqta_photo::{
 use smallvec::SmallVec;
 
 use crate::assets::IconName;
+use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
 use crate::presenters::photo_interaction::PhotoInteraction;
 use crate::presenters::render_gate::ComputeFn;
 use crate::runtime::UiState;
@@ -193,6 +196,14 @@ fn parse_hex(s: &str) -> Option<Rgba> {
 /// A stroke or shape under way: its points and width in document pixels, and its colour.
 type Outline = (Vec<(f32, f32)>, f32, gpui::Hsla);
 
+/// The controls of an adjustment layer.
+struct Adjusting {
+    layer: LayerId,
+    effect: Effect,
+    fields: Vec<(Field, Option<Entity<InputState>>)>,
+    _subs: Vec<gpui::Subscription>,
+}
+
 /// One queued engine edit: runs under the engine lock on the compute pool.
 type Edit = Box<dyn FnOnce(&mut PhotoEditor) -> Result<(), String> + Send>;
 
@@ -225,6 +236,8 @@ struct PhotoWindow {
     text: Entity<InputState>,
     /// Which adjustment "+ Adjustment" adds (an index into `Adjust::defaults()`).
     adjustment: usize,
+    /// The controls of the active adjustment layer, for the effect they show.
+    adjust: Option<Adjusting>,
     flash: crate::flash::Flash,
     /// The failure shown is an edit's: the next edit that works takes it away. Any other failure
     /// (a save, say) stays until the user dismisses it.
@@ -298,6 +311,7 @@ impl PhotoWindow {
             tolerance: input("32", cx),
             text: input("Text", cx),
             adjustment: 0,
+            adjust: None,
             flash: Default::default(),
             edit_failed: false,
             busy: false,
@@ -688,6 +702,74 @@ impl PhotoWindow {
         );
     }
 
+    /// Follows the active layer, and undo: the controls always show what the document holds. Not while an edit
+    /// runs, when the document is older than what was typed.
+    fn follow_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interaction.idle() || !self.queue.is_empty() {
+            return;
+        }
+        let active = match self.active_layer().map(|l| (l.id, l.kind)) {
+            Some((id, LayerKind::Adjustment(effect))) => Some((id, effect)),
+            _ => None,
+        };
+        if self.adjust.as_ref().map(|a| (a.layer, &a.effect)) == active.as_ref().map(|(id, effect)| (*id, effect)) {
+            return;
+        }
+        self.adjust = active.map(|(layer, effect)| {
+            let mut subs = Vec::new();
+            let fields = params::form(&effect).fields.into_iter().enumerate().map(|(i, field)| {
+                let FieldKind::Number { value, integer, step } = field.kind else { return (field, None) };
+                let shown = crate::effects_window::fmt_number(value, integer);
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(shown).step(step));
+                subs.push(cx.subscribe(&input, move |this: &mut Self, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change)
+                        && let Ok(v) = input.read(cx).value().trim().parse()
+                    {
+                        this.set_adjustment(i, FieldValue::Number(v), cx);
+                    }
+                }));
+                (field, Some(input))
+            });
+            let fields = fields.collect();
+            Adjusting { layer, effect, fields, _subs: subs }
+        });
+    }
+
+    fn set_adjustment(&mut self, field: usize, value: FieldValue, cx: &mut Context<Self>) {
+        let Some(adjust) = &mut self.adjust else { return };
+        let Some((field, _)) = adjust.fields.get(field) else { return };
+        let Some(effect) = params::set(&adjust.effect, &field.path, value).filter(|effect| *effect != adjust.effect) else { return };
+        adjust.effect = effect.clone();
+        let layer = adjust.layer;
+        self.exec(Command::SetKind { layer, kind: LayerKind::Adjustment(effect) }, cx);
+    }
+
+    /// The controls of the active adjustment layer.
+    fn adjustment_controls(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let adjust = self.adjust.as_ref().filter(|a| !a.fields.is_empty())?;
+        let form = params::form(&adjust.effect);
+        let mut rows = div().flex().flex_col().gap(crate::theme::space::S2);
+        for (i, ((_, input), now)) in adjust.fields.iter().zip(form.fields).enumerate() {
+            let control = match (&now.kind, input) {
+                (FieldKind::Number { .. }, Some(input)) => NumberInput::new(input).small().w_full().into_any_element(),
+                (FieldKind::Toggle(on), _) => Switch::new(("adjust", i))
+                    .checked(*on)
+                    .on_click(cx.listener(move |this, v: &bool, _, cx| this.set_adjustment(i, FieldValue::Bool(*v), cx)))
+                    .into_any_element(),
+                _ => continue,
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::theme::space::S2)
+                    .child(div().flex_1().min_w_0().truncate().text_size(crate::theme::text::SMALL).child(now.label))
+                    .child(div().w(px(120.)).flex_none().flex().justify_end().child(control)),
+            );
+        }
+        Some(rows)
+    }
+
     fn toggle_style(&mut self, which: &str, cx: &mut Context<Self>) {
         let Some(layer) = self.active_layer() else { return };
         let color = parse_hex(&self.val(&self.color, cx)).unwrap_or(Rgba::BLACK);
@@ -1024,6 +1106,7 @@ impl PhotoWindow {
                 add,
             )))
             .child(div().id("layers").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .children(self.adjustment_controls(cx))
             .child(
                 div()
                     .flex()
@@ -1141,6 +1224,7 @@ impl SelectedBg for gpui::Div {
 
 impl Render for PhotoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_adjustment(window, cx);
         let (ox, oy, z) = self.layout(window);
         let (w, h) = self.size;
         let t = cx.theme().clone();
@@ -1433,6 +1517,35 @@ mod tests {
         let (_, LayerKind::Raster(pixels)) = drag(Tool::Eraser, &[(140.0, 70.0), (141.0, 70.0)]) else { panic!("a raster layer") };
         let alpha = |x: usize, y: usize| pixels.pixels()[(y * 200 + x) * 4 + 3];
         assert_eq!((alpha(100, 50), alpha(140, 70)), (0, 255));
+    }
+
+    /// An adjustment layer starts without an effect; its controls change it, and undo changes them back.
+    #[gpui::test]
+    fn an_adjustment_layer_is_edited(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let brightness = laqta_domain::effects::Adjust::Brightness { value: 0.0 };
+        view.update(&mut vcx, |this, cx| this.add_layer(LayerKind::Adjustment(Effect::Adjust(brightness)), "Brightness", cx));
+        settle(&spawner, &mut vcx);
+        let input = view.read_with(&vcx, |this, _| this.adjust.as_ref().unwrap().fields[0].1.clone().unwrap());
+        vcx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("40");
+        settle(&spawner, &mut vcx);
+        let value = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |this, _| match this.active_layer().unwrap().kind {
+                LayerKind::Adjustment(Effect::Adjust(laqta_domain::effects::Adjust::Brightness { value })) => value,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(value(&mut vcx), 40.0);
+        view.update(&mut vcx, |this, cx| this.undo(cx));
+        settle(&spawner, &mut vcx);
+        assert_ne!(value(&mut vcx), 40.0);
+        let shown =
+            view.read_with(&vcx, |this, cx| this.adjust.as_ref().unwrap().fields[0].1.as_ref().unwrap().read(cx).value().to_string());
+        assert_eq!(shown.parse::<f32>().unwrap(), value(&mut vcx));
     }
 
     /// The usual keys work on the picture, and leave a focused field alone.

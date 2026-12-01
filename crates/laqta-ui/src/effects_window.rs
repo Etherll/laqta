@@ -160,7 +160,7 @@ fn sample_image() -> Bitmap {
     Bitmap::new(w, h, laqta_domain::PixelFormat::Rgba8, px.into()).unwrap_or_else(|_| unreachable!("sample size"))
 }
 
-fn fmt_number(v: f64, integer: bool) -> String {
+pub(crate) fn fmt_number(v: f64, integer: bool) -> String {
     if integer {
         format!("{v:.0}")
     } else {
