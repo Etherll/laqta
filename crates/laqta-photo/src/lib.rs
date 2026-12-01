@@ -65,13 +65,23 @@ pub struct PhotoEditor {
     next_id: u64,
     revision: u64,
     edits: u64,
+    /// The last number `edits` had.
+    last_edits: u64,
 }
 
 impl PhotoEditor {
     /// An editor over `doc`. Fonts start empty, so text draws nothing until [`with_fonts`](Self::with_fonts).
     pub fn new(doc: Document) -> PhotoEditor {
         let next_id = max_id(&doc.layers) + 1;
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id, revision: 0, edits: 0 }
+        PhotoEditor {
+            doc,
+            history: History::new(DEFAULT_SNAPSHOT_CAP),
+            fonts: Fonts::empty(),
+            next_id,
+            revision: 0,
+            edits: 0,
+            last_edits: 0,
+        }
     }
 
     /// A one-layer document: the bitmap as a raster layer named "Background", at the bitmap's size.
@@ -80,7 +90,15 @@ impl PhotoEditor {
         let mut doc = Document { width: bitmap.width(), height: bitmap.height(), layers: Vec::new(), selection: None, active: None };
         doc.layers.push(Layer::new(id, "Background", LayerKind::Raster(bitmap)));
         doc.active = Some(id);
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id: 2, revision: 0, edits: 0 }
+        PhotoEditor {
+            doc,
+            history: History::new(DEFAULT_SNAPSHOT_CAP),
+            fonts: Fonts::empty(),
+            next_id: 2,
+            revision: 0,
+            edits: 0,
+            last_edits: 0,
+        }
     }
 
     /// Sets the fonts that text layers and text effects render with.
@@ -118,8 +136,9 @@ impl PhotoEditor {
             self.doc.active = Some(id);
         }
         self.fix_active();
-        self.history.push(Entry { changes });
-        self.edited();
+        self.last_edits += 1;
+        self.history.push(Entry { changes, edits: (self.edits, self.last_edits) });
+        self.edited(self.last_edits);
         Ok(())
     }
 
@@ -129,9 +148,10 @@ impl PhotoEditor {
         for change in entry.changes.iter().rev() {
             change.revert(&mut self.doc);
         }
+        let edits = entry.edits.0;
         self.history.redo.push(entry);
         self.fix_active();
-        self.edited();
+        self.edited(edits);
         true
     }
 
@@ -141,9 +161,10 @@ impl PhotoEditor {
         for change in &entry.changes {
             change.apply(&mut self.doc);
         }
+        let edits = entry.edits.1;
         self.history.undo.push(entry);
         self.fix_active();
-        self.edited();
+        self.edited(edits);
         true
     }
 
@@ -174,14 +195,15 @@ impl PhotoEditor {
         self.revision
     }
 
-    /// The [`revision`](Self::revision) without the choices of an active layer, which change nothing a save would hold.
+    /// Names what a save would hold: the same number is the same content, so undoing back to a save gives its number
+    /// again. The choice of an active layer doesn't change it.
     pub fn edits(&self) -> u64 {
         self.edits
     }
 
-    fn edited(&mut self) {
+    fn edited(&mut self, edits: u64) {
         self.revision += 1;
-        self.edits += 1;
+        self.edits = edits;
     }
 
     /// A copy of the document and fonts to render later, possibly on another thread. Its

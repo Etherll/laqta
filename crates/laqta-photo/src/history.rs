@@ -219,6 +219,8 @@ fn layer_bytes(l: &Layer) -> usize {
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub changes: Vec<Change>,
+    /// [`PhotoEditor::edits`](crate::PhotoEditor::edits) before and after the command.
+    pub edits: (u64, u64),
 }
 
 impl Entry {
