@@ -903,7 +903,7 @@ impl PhotoWindow {
                 "Add",
                 add,
             )))
-            .child(div().flex_1().min_h_0().overflow_hidden().child(list))
+            .child(div().id("layers").flex_1().min_h_0().overflow_y_scroll().child(list))
             .child(
                 div()
                     .flex()
