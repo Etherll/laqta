@@ -280,6 +280,8 @@ struct ToolsWindow {
     /// The picture a tool made, for Copy image.
     made: Option<Bitmap>,
     busy: bool,
+    /// Counts the runs: only the newest one's result is shown.
+    runs: u64,
     /// The output is a failure line, drawn in the danger colour.
     failed: bool,
     /// What became of the last Copy image or Save, until the next result.
@@ -308,6 +310,7 @@ impl ToolsWindow {
             image: None,
             made: None,
             busy: false,
+            runs: 0,
             note: None,
             failed: false,
             colour_step: 0,
@@ -537,10 +540,16 @@ impl ToolsWindow {
         self.failed = false;
         self.output_choice = choice;
         cx.notify();
+        self.runs += 1;
+        let run = self.runs;
         let task = cx.background_spawn(async move { job.run(&app).await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
-            let _ = this.update(cx, |this, cx| this.finish(r, cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.runs == run {
+                    this.finish(r, cx);
+                }
+            });
         })
         .detach();
     }
