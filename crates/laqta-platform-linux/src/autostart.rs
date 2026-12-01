@@ -207,9 +207,10 @@ fn desktop_entry(executable: &Path) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Laqta\nExec={}\nX-GNOME-Autostart-enabled=true\n", exec_value(executable, " -silent"))
 }
 
-/// True when the entry says `Hidden=true`, which desktops write when the user switches it off.
+/// True when the entry says `Hidden=true`, which desktops write when the user switches it off, or has GNOME's
+/// switch off.
 fn is_hidden(text: &str) -> bool {
-    text.lines().any(|line| line.trim() == "Hidden=true")
+    text.lines().any(|line| matches!(line.trim(), "Hidden=true" | "X-GNOME-Autostart-enabled=false"))
 }
 
 /// Writes `contents` to `path` with `mode`, creating its directory and replacing any file there.
@@ -330,6 +331,8 @@ mod tests {
     fn an_entry_the_desktop_hid_reads_as_disabled() {
         assert!(is_hidden("[Desktop Entry]\nHidden=true\n"));
         assert!(!is_hidden("[Desktop Entry]\nHidden=false\n"));
+        assert!(is_hidden("[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n"), "switched off in GNOME");
+        assert!(!is_hidden(&desktop_entry(Path::new("/opt/laqta"))));
     }
 
     #[test]
