@@ -1083,7 +1083,13 @@ impl EffectsWindow {
                         Choice::new(
                             params::choice_label(o),
                             i == *selected,
-                            cx.listener(move |this, _, _, cx| this.set_field(idx, FieldValue::Text(value.clone()), cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_field(idx, FieldValue::Text(value.clone()), cx);
+                                // A choice can bring fields of its own.
+                                if let Some(i) = this.selected_effect {
+                                    this.select_effect(i, window, cx);
+                                }
+                            }),
                         )
                     })
                     .collect();
