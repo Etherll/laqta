@@ -4,7 +4,7 @@ use laqta_domain::Bitmap;
 use laqta_domain::color::Rgba;
 
 use crate::fx::{self, Img};
-use crate::geom::{PointF, RectF, segment_distance};
+use crate::geom::{self, PointF, RectF, segment_distance};
 
 /// The 22 editor tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -561,6 +561,30 @@ impl AnnotationKind {
                     hs.push((Handle::Control, *tail));
                 }
                 hs
+            }
+        }
+    }
+
+    /// `p` for a handle dragged with Shift: a corner keeps the proportions, a line's end its angle to 45°.
+    pub fn constrained(&self, handle: Handle, p: PointF) -> PointF {
+        match (self, handle) {
+            (AnnotationKind::Line { end, .. } | AnnotationKind::Arrow { end, .. }, Handle::Start) => geom::snap_45(*end, p),
+            (AnnotationKind::Line { start, .. } | AnnotationKind::Arrow { start, .. }, Handle::End) => geom::snap_45(*start, p),
+            (kind, corner) => {
+                let Some(r) = kind.rect().map(RectF::normalized) else { return p };
+                let anchor = match corner {
+                    Handle::NW => PointF::new(r.right(), r.bottom()),
+                    Handle::NE => PointF::new(r.x, r.bottom()),
+                    Handle::SW => PointF::new(r.right(), r.y),
+                    Handle::SE => PointF::new(r.x, r.y),
+                    _ => return p,
+                };
+                if r.w <= 0.0 || r.h <= 0.0 {
+                    return p;
+                }
+                let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+                let scale = (dx.abs() / r.w).max(dy.abs() / r.h);
+                PointF::new(anchor.x + r.w * scale * dx.signum(), anchor.y + r.h * scale * dy.signum())
             }
         }
     }

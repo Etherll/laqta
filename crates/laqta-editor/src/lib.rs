@@ -1090,8 +1090,9 @@ impl Editor {
                     self.annotations[i].kind.translate(dx, dy);
                 }
             }
-            Gesture::Resizing { id, handle, .. } => {
+            Gesture::Resizing { id, handle, before } => {
                 let (id, handle) = (*id, *handle);
+                let p = if mods.shift { before.kind.constrained(handle, p) } else { p };
                 if let Some(i) = self.index_of(id) {
                     self.annotations[i].kind.drag_handle(handle, p);
                 }

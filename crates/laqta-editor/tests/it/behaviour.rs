@@ -274,6 +274,23 @@ fn resize_handle_and_dirty_rects() {
     });
 }
 
+/// Shift keeps the proportions a mark had when the drag of its corner began.
+#[test]
+fn shift_keeps_the_proportions_of_a_resized_mark() {
+    in_pool(|| {
+        let mut e = editor();
+        let shift = Mods { shift: true, ..Mods::default() };
+        drag(&mut e, (10.0, 10.0), (30.0, 20.0), Mods::default());
+        drag(&mut e, (30.0, 20.0), (50.0, 22.0), shift);
+        let r = e.annotations()[0].kind.rect().unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (10.0, 10.0, 40.0, 20.0));
+        // From the other side: the opposite corner stays.
+        drag(&mut e, (10.0, 10.0), (30.0, 12.0), shift);
+        let r = e.annotations()[0].kind.rect().unwrap();
+        assert_eq!((r.right(), r.bottom(), r.w, r.h), (50.0, 30.0, 36.0, 18.0));
+    });
+}
+
 #[test]
 fn style_applies_to_the_selection() {
     in_pool(|| {
