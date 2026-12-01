@@ -75,22 +75,18 @@ impl Registry {
     /// Adds a user's `.sxcu` file (ShareX format, any version). Its id is `custom:<Name>`, and a file
     /// with the same name replaces the earlier one. Returns the id.
     pub fn add_custom(&mut self, json: &str) -> Result<String, SxcuError> {
-        let uploader = CustomUploader::parse(json)?;
-        // ShareX leaves `Name` out when it equals the request URL's host, and shows the host instead
-        // (`CustomUploaderItem.ToString`).
-        let name = match uploader.name.as_deref().map(str::trim) {
-            Some(name) if !name.is_empty() => name.to_owned(),
-            _ => url::Url::parse(&crate::sxcu::with_scheme(uploader.request_url.clone()))
-                .ok()
-                .and_then(|url| url.host_str().map(without_www))
-                .filter(|host| !host.is_empty())
-                .ok_or_else(|| SxcuError::Json("the file has no `Name` and no host in `RequestURL`".into()))?,
-        };
-        let id = format!("custom:{name}");
+        let (id, uploader) = named(json)?;
         if !self.add_uploader(id.clone(), uploader) {
             return Err(SxcuError::Unsupported("the file's DestinationType names no kind this app uploads to".into()));
         }
         Ok(id)
+    }
+
+    /// Takes out the user's `.sxcu` file with this id (see `add_custom`).
+    pub fn remove_custom(&mut self, id: &str) {
+        self.destinations.retain(|entry| entry.id() != id);
+        self.shorteners.retain(|entry| entry.id() != id);
+        self.sharers.retain(|entry| entry.id() != id);
     }
 
     /// Registers a `.sxcu` file as a destination (image, text or file kinds), as a shortener for
@@ -163,6 +159,26 @@ impl fmt::Debug for Registry {
             .field("sharers", &self.sharers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The id `add_custom` gives a `.sxcu` file.
+pub fn custom_id(json: &str) -> Result<String, SxcuError> {
+    named(json).map(|(id, _)| id)
+}
+
+fn named(json: &str) -> Result<(String, CustomUploader), SxcuError> {
+    let uploader = CustomUploader::parse(json)?;
+    // ShareX leaves `Name` out when it equals the request URL's host, and shows the host instead
+    // (`CustomUploaderItem.ToString`).
+    let name = match uploader.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => url::Url::parse(&crate::sxcu::with_scheme(uploader.request_url.clone()))
+            .ok()
+            .and_then(|url| url.host_str().map(without_www))
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| SxcuError::Json("the file has no `Name` and no host in `RequestURL`".into()))?,
+    };
+    Ok((format!("custom:{name}"), uploader))
 }
 
 /// `custom:<Name>` ids as (id, Name).

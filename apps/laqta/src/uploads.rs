@@ -6,7 +6,7 @@ use std::sync::Arc;
 use laqta_domain::hosts::HostAccount;
 use laqta_ports::{Prompt, Rng, SecretStore, Shell};
 use laqta_upload::native::{HostDeps, native_hosts};
-use laqta_upload::registry::Registry;
+use laqta_upload::registry::{Registry, custom_id};
 use laqta_upload::uploaders::SharedRegistry;
 
 /// OS randomness for PKCE verifiers and OAuth state.
@@ -75,6 +75,20 @@ pub fn add_custom(registry: &SharedRegistry, dir: &Path, json: &str) -> Result<S
     Ok(id)
 }
 
+/// Takes a custom uploader out, and its file with it.
+pub fn remove_custom(registry: &SharedRegistry, dir: &Path, id: &str) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        let sxcu = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("sxcu"));
+        let named = || std::fs::read_to_string(&path).ok().and_then(|json| custom_id(&json).ok());
+        if sxcu && named().is_some_and(|named| named == id) {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    registry.update(|r| r.remove_custom(id));
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -82,6 +96,29 @@ mod tests {
     use laqta_ports::fakes::{CountingRng, FakePrompt, FakeSecretStore, FakeShell};
 
     use super::*;
+
+    #[test]
+    fn a_removed_custom_uploader_does_not_come_back() {
+        let data = tempfile::tempdir().unwrap();
+        let load = || registry(data.path(), Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+        let dir = data.path().join("uploaders");
+        let reg = load();
+        let sxcu = |name: &str| {
+            format!(
+                r#"{{"Name":"{name}","DestinationType":"ImageUploader, URLShortener","RequestURL":"https://example.invalid","FileFormName":"f"}}"#
+            )
+        };
+        add_custom(&reg, &dir, &sxcu("My host")).unwrap();
+        add_custom(&reg, &dir, &sxcu("Other")).unwrap();
+        // A file put there by hand has any name.
+        std::fs::write(dir.join("copy.SXCU"), sxcu("My host")).unwrap();
+
+        remove_custom(&reg, &dir, "custom:My host").unwrap();
+        for reg in [reg, load()] {
+            assert!(reg.update(|r| r.destination("custom:My host").is_none() && r.shortener("custom:My host").is_none()));
+            assert!(reg.update(|r| r.destination("custom:Other").is_some()));
+        }
+    }
 
     #[test]
     fn a_removed_account_is_no_longer_a_destination() {

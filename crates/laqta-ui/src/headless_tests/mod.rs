@@ -206,6 +206,7 @@ pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
         uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
         secrets: Arc::new(laqta_ports::fakes::FakeSecretStore::default()),
         add_custom_uploader: Arc::new(|_| Err("tests".into())),
+        remove_custom_uploader: Arc::new(|_| Err("tests".into())),
         import_sharex: Arc::new(|_| Err("tests".into())),
         sxie_read: Arc::new(|_| Err("tests".into())),
         sxie_write: Arc::new(|_| Err("tests".into())),

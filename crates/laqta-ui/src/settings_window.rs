@@ -2538,6 +2538,14 @@ impl SettingsWindow {
             })
             .collect();
         accounts = accounts.child(div().pt(space::S3).child(widgets::menu_button("host-add", "Add account", add_opts)));
+        let custom: Vec<_> = present::custom_uploaders(&*services.uploaders)
+            .into_iter()
+            .map(|(id, name)| {
+                let button = SharedString::from(format!("rm-{id}"));
+                let remove = cx.listener(move |this, _, window, cx| this.remove_sxcu(id.clone(), window, cx));
+                widgets::action_row(name, Some("Custom uploader."), widgets::pill(button, "Remove", Pill::Ghost, true, remove, cx), cx)
+            })
+            .collect();
         page()
             .child(widgets::section("Upload", cx).child(self.sw(
                 "upload-after-capture",
@@ -2565,6 +2573,7 @@ impl SettingsWindow {
                         ),
                         cx,
                     ))
+                    .children(custom)
                     .child(widgets::action_row(
                         "Remote storage",
                         Some("Browse and manage files on S3, FTP or SFTP."),
@@ -2605,6 +2614,25 @@ impl SettingsWindow {
                 Ok(Some(id)) => this.report(Ok(format!("Added {id}. Pick it under Uploads.")), cx),
                 Ok(None) => {}
                 Err(e) => this.report(Err(format!("Couldn't add the uploader: {e}")), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn remove_sxcu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = id.trim_start_matches("custom:").to_owned();
+        let message = format!("Remove “{name}”?");
+        let detail = "Its .sxcu file is deleted from Laqta's folder.";
+        let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
+        let remove = cx.global::<UiState>().services.remove_custom_uploader.clone();
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let removed = cx.background_spawn(async move { remove(id) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let said = removed.map(|()| format!("Removed {name}."));
+                this.report(said.map_err(|e| format!("Couldn't remove the uploader: {e}")), cx);
             });
         })
         .detach();

@@ -1730,6 +1730,11 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 let dir = data.join("uploaders");
                 Arc::new(move |json: String| crate::uploads::add_custom(&uploaders, &dir, &json))
             },
+            remove_custom_uploader: {
+                let uploaders = uploaders.clone();
+                let dir = data.join("uploaders");
+                Arc::new(move |id: String| crate::uploads::remove_custom(&uploaders, &dir, &id))
+            },
         };
         laqta_ui::run(services, ui_rx);
     }

@@ -92,6 +92,16 @@ pub fn shortener_choices(custom: &[(String, String)], hosts: &[laqta_domain::hos
     out
 }
 
+/// The user's own uploaders as (id, name), each once whatever it uploads.
+pub fn custom_uploaders(uploaders: &dyn laqta_ports::Uploaders) -> Vec<(String, String)> {
+    let destinations = uploaders.destination_list().into_iter().filter(|(id, _)| id.starts_with("custom:"));
+    let others = uploaders.custom_shortener_list().into_iter().chain(uploaders.custom_sharer_list());
+    let mut all: Vec<_> = destinations.map(|(id, _)| id).chain(others.map(|(id, _)| id)).collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().map(|id| (id.clone(), id.trim_start_matches("custom:").to_owned())).collect()
+}
+
 /// The kinds that can still be added: an account's keys are stored under its kind, so a second one of a kind would
 /// share them.
 pub fn addable_accounts(hosts: &[laqta_domain::hosts::HostAccount]) -> Vec<laqta_domain::hosts::HostKind> {

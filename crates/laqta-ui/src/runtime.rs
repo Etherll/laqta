@@ -466,6 +466,8 @@ pub struct UiServices {
     pub secrets: Arc<dyn laqta_ports::SecretStore>,
     /// Adds a custom uploader (`.sxcu` JSON): saves it and registers it; returns its id.
     pub add_custom_uploader: Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>,
+    /// Removes the custom uploader with this id, and its file.
+    pub remove_custom_uploader: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
     /// Imports a ShareX folder or `.sxb` backup (settings, workflows, uploaders, secrets, history) and
     /// applies it; returns a summary.
     pub import_sharex: Arc<dyn Fn(PathBuf) -> Result<String, String> + Send + Sync>,
