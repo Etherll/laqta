@@ -147,9 +147,9 @@ pub fn amount(tool: Tool, style: &Style) -> Option<Amount> {
             s.magnify_zoom = (s.magnify_zoom + by * 0.5).clamp(1.5, 8.0);
         }),
         Tool::Spotlight => {
-            let percent = |dim: u8| (f32::from(dim) / 25.5).round() * 10.0;
+            let percent = |dim: u8| (f32::from(dim) / 12.75).round() * 5.0;
             stepped("Dim", "How dark the rest is", format!("{}%", percent(style.spotlight_dim)), &|s, by| {
-                s.spotlight_dim = ((percent(s.spotlight_dim) + by * 10.0).clamp(10.0, 100.0) * 2.55).round() as u8;
+                s.spotlight_dim = ((percent(s.spotlight_dim) + by * 5.0).clamp(10.0, 100.0) * 2.55).round() as u8;
             })
         }
         _ => None,
@@ -231,7 +231,7 @@ mod tests {
             assert_eq!(amount(tool, &style).expect("an amount").less, style, "{tool:?} stops at the least");
         }
         let spot = amount(Tool::Spotlight, &Style::default()).expect("an amount");
-        assert_eq!((spot.value.as_str(), amount(Tool::Spotlight, &spot.more).expect("an amount").value.as_str()), ("50%", "60%"));
+        assert_eq!((spot.value.as_str(), amount(Tool::Spotlight, &spot.more).expect("an amount").value.as_str()), ("55%", "60%"));
     }
 
     #[test]
