@@ -55,7 +55,7 @@ fn to_layout(o: &libwayshot::output::OutputInfo) -> OutputLayout {
 /// Captures every output into physical virtual-desktop space. An output's scale is its
 /// captured width over its logical width. The space uses the largest scale, so a frame whose
 /// capture is smaller is resampled to its physical size.
-pub fn capture_all() -> Result<Vec<Frame>, PortError> {
+pub fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
     let started = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
     let conn = WayshotConnection::new().map_err(fail)?;
@@ -69,7 +69,7 @@ pub fn capture_all() -> Result<Vec<Frame>, PortError> {
     for o in &outputs {
         let mut layout = to_layout(o);
         let shot = std::time::Instant::now();
-        let img = conn.screenshot_single_output(o, false).map_err(fail)?;
+        let img = conn.screenshot_single_output(o, cursor).map_err(fail)?;
         tracing::debug!(target: "laqta::perf", ms = ms(shot), output = %o.name, "wayshot screenshot");
         let convert = std::time::Instant::now();
         let img = img.into_rgba8();

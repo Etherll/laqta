@@ -1,4 +1,4 @@
-//! KDE Plasma: the whole workspace from KWin's `ScreenShot2` D-Bus interface, without the pointer.
+//! KDE Plasma: the whole workspace from KWin's `ScreenShot2` D-Bus interface, with the pointer only when asked.
 //! Plasma's Screenshot portal always draws the pointer into the picture, so the frozen frame under
 //! the region overlay showed a second, stuck pointer. KWin writes raw pixels into a pipe and
 //! describes them in its reply; the picture is split per output like the portal's.
@@ -45,8 +45,8 @@ fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("KWin screenshot: {e}"))
 }
 
-pub async fn capture_all() -> Result<Vec<Frame>, PortError> {
-    future::or(capture(), async {
+pub async fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
+    future::or(capture(cursor), async {
         async_io::Timer::after(BUDGET).await;
         Err(fail("no answer in time"))
     })
@@ -69,7 +69,7 @@ async fn read_all(mut reader: Async<File>) -> std::io::Result<Vec<u8>> {
     }
 }
 
-async fn capture() -> Result<Vec<Frame>, PortError> {
+async fn capture(cursor: bool) -> Result<Vec<Frame>, PortError> {
     let started = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let layout = capture_wayshot::layout_soon();
@@ -82,8 +82,7 @@ async fn capture() -> Result<Vec<Frame>, PortError> {
     // end closes with it instead of leaving a thread waiting on KWin.
     let reader = Async::new(File::from(OwnedFd::from(reader))).map_err(fail)?;
     let pixels = read_all(reader);
-    let options: HashMap<&str, Variant<'_>> =
-        HashMap::from([("include-cursor", Variant::from(false)), ("native-resolution", Variant::from(true))]);
+    let options = options(cursor);
     let call = async {
         let reply = conn
             .call_method(
@@ -120,6 +119,10 @@ async fn capture() -> Result<Vec<Frame>, PortError> {
     tracing::debug!(target: "laqta::perf", ms = ms(lap), frames = frames.len(), "kwin split");
     tracing::debug!(target: "laqta::perf", ms = ms(started), "kwin capture");
     Ok(frames)
+}
+
+fn options(cursor: bool) -> HashMap<&'static str, Variant<'static>> {
+    HashMap::from([("include-cursor", Variant::from(cursor)), ("native-resolution", Variant::from(true))])
 }
 
 /// Tightly packed, opaque pixels from KWin's raw `QImage` bytes, repacked in place so a workspace
@@ -160,6 +163,13 @@ mod tests {
 
     use super::super::layout::OutputLayout;
     use super::*;
+
+    #[test]
+    fn the_pointer_is_drawn_only_when_asked() {
+        for cursor in [true, false] {
+            assert_eq!(bool::try_from(&options(cursor)["include-cursor"]), Ok(cursor));
+        }
+    }
 
     #[test]
     fn raw_rows_become_packed_opaque_pixels() {
