@@ -756,14 +756,13 @@ impl EditorWindow {
     }
 
     fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
+        let app = cx.global::<UiState>().services.app.clone();
         let task = cx.background_spawn(async move {
             let f = rfd::AsyncFileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
-            let decoded = output::read_file(f.path()).map_err(|e| e.to_string());
-            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())))
+            Some(app.decode_file(f.path().to_path_buf()).await)
         });
         let _ = window;
         cx.spawn_in(window, async move |this, cx| {
@@ -774,7 +773,7 @@ impl EditorWindow {
                     this.command(Command::SetTool(Tool::Image), window, cx);
                 }
                 Err(e) => {
-                    this.message = Some(Notice::failure_text("Couldn't open the image", &e));
+                    this.message = Some(Notice::failure("Couldn't open the image", &e));
                     cx.notify();
                 }
             });

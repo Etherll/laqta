@@ -181,16 +181,16 @@ impl MainWindow {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Bitmap, &mut Context<Self>) + 'static,
     ) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
-        let task = cx.background_spawn(async move {
-            let bytes = std::fs::read(&path).map_err(|_| "Couldn't open the image. It may have been moved or deleted.")?;
-            codecs.decode(&bytes).map_err(|_| "Couldn't read the image. The file may be damaged or in a format Laqta can't open.")
-        });
+        let app = cx.global::<UiState>().services.app.clone();
+        let task = cx.background_spawn(async move { app.decode_file(path).await });
         cx.spawn(async move |this, cx| {
             let image = task.await;
             let _ = this.update(cx, |this, cx| match image {
                 Ok(image) => then(this, image, cx),
-                Err(why) => Flash::fail(this, why, cx),
+                Err(laqta_ports::AppError::Unsupported(_)) => {
+                    Flash::fail(this, "Couldn't read the image. The file may be damaged or in a format Laqta can't open.", cx);
+                }
+                Err(_) => Flash::fail(this, "Couldn't open the image. It may have been moved or deleted.", cx),
             });
         })
         .detach();

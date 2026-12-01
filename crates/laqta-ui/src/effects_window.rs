@@ -461,15 +461,14 @@ impl EffectsWindow {
 
     /// Lets the user preview on one of their own images.
     fn open_sample(&mut self, cx: &mut Context<Self>) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
+        let app = cx.global::<UiState>().services.app.clone();
         let task = cx.background_spawn(async move {
             let f = rfd::AsyncFileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
             let path = f.path().to_path_buf();
-            let decoded = crate::presenters::output::read_file(f.path()).map_err(|e| e.to_string());
-            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())).map(|image| (image, path)))
+            Some(app.decode_file(path.clone()).await.map(|image| (image, path)))
         });
         cx.spawn(async move |this, cx| {
             let Some(opened) = task.await else { return };
@@ -483,7 +482,7 @@ impl EffectsWindow {
                     cx.notify();
                 }
                 Err(e) => {
-                    let failure = crate::presenters::notice::Notice::failure_text("Couldn't open the image", &e);
+                    let failure = crate::presenters::notice::Notice::failure("Couldn't open the image", &e);
                     crate::flash::Flash::notice(this, failure, cx);
                 }
             });

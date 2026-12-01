@@ -211,11 +211,6 @@ fn spec(kind: ToolKind) -> Spec {
 
 use crate::gpu_image::render_image;
 
-fn decode_file(path: &Path, codecs: &laqta_imaging::Codecs) -> Result<Bitmap, String> {
-    let bytes = crate::presenters::output::read_file(path)?;
-    codecs.decode(&bytes).map_err(|e| e.to_string())
-}
-
 fn list(paths: &[PathBuf]) -> String {
     if paths.is_empty() {
         return "Nothing was written.".into();
@@ -431,7 +426,6 @@ impl ToolsWindow {
     fn run(&mut self, cx: &mut Context<Self>) {
         let services = cx.global::<UiState>().services.clone();
         let app = services.app.clone();
-        let codecs = services.codecs.clone();
         let kind = self.kind;
         let files = self.files.clone();
         let second = self.second.clone();
@@ -543,7 +537,7 @@ impl ToolsWindow {
         self.failed = false;
         self.output_choice = choice;
         cx.notify();
-        let task = cx.background_spawn(async move { job.run(&app, &codecs).await });
+        let task = cx.background_spawn(async move { job.run(&app).await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| this.finish(r, cx));
@@ -578,7 +572,7 @@ enum Job {
 }
 
 impl Job {
-    async fn run(self, app: &laqta_app::App, codecs: &laqta_imaging::Codecs) -> Result<(String, Option<Bitmap>), String> {
+    async fn run(self, app: &laqta_app::App) -> Result<(String, Option<Bitmap>), String> {
         use t::{ToolJob as J, ToolOutput as O};
         let text = |s: String| Ok((s, None));
         // One tool run through the app. `$out` names the output shape this job produces.
@@ -599,7 +593,7 @@ impl Job {
                 Ok(([f.hex, f.rgb, f.rgba, f.hsl, f.hsv, f.cmyk, f.decimal, f.linear].join("\n"), swatch))
             }
             Job::View(p) => {
-                let b = decode_file(&p, codecs)?;
+                let b = app.decode_file(p.clone()).await.map_err(|e| e.to_string())?;
                 Ok((format!("{} — {}×{}", p.display(), b.width(), b.height()), Some(b)))
             }
             Job::Compare(a, b, tol) => {
@@ -620,7 +614,7 @@ impl Job {
                 let o = if horizontal { Orientation::Horizontal } else { Orientation::Vertical };
                 let out = dir_of(&paths[0]).join("combined.png");
                 let out = run!(J::Combine { paths, orientation: o, align: Align::Start, spacing, out }, O::Path);
-                let img = decode_file(&out, codecs).ok();
+                let img = app.decode_file(out.clone()).await.ok();
                 Ok((format!("Wrote {}", out.display()), img))
             }
             Job::Split(p, rows, cols) => {

@@ -53,11 +53,6 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Reads a whole file. Blocks: call it from a background executor.
-pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 /// Temporary uploads older than this are removed when the next one is written.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -112,7 +107,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("a/b/c.bin");
         write_file(&path, b"xy").unwrap();
-        assert_eq!(read_file(&path).unwrap(), b"xy");
+        assert_eq!(std::fs::read(&path).unwrap(), b"xy");
     }
 
     #[test]
@@ -141,7 +136,7 @@ mod tests {
         let mut paths = std::collections::HashSet::new();
         for writer in writers {
             let (i, path) = writer.join().unwrap();
-            assert_eq!(read_file(&path).unwrap(), [i]);
+            assert_eq!(std::fs::read(&path).unwrap(), [i]);
             assert!(paths.insert(path));
         }
     }
@@ -153,13 +148,13 @@ mod tests {
         let first = write_temp(tmp.path(), "edit", "png", b"1", now).unwrap();
         let second = write_temp(tmp.path(), "edit", "png", b"2", now).unwrap();
         assert_ne!(first, second);
-        assert_eq!(read_file(&first).unwrap(), b"1");
+        assert_eq!(std::fs::read(&first).unwrap(), b"1");
         // Two days later both are stale: the next write removes them, and takes a name of its own (the
         // history entry of an upload still names the old file).
         let third = write_temp(tmp.path(), "edit", "png", b"3", now + Duration::from_secs(2 * 24 * 60 * 60)).unwrap();
         assert_ne!(third, first);
         assert!(!first.exists() && !second.exists());
-        assert_eq!(read_file(&third).unwrap(), b"3");
+        assert_eq!(std::fs::read(&third).unwrap(), b"3");
     }
 
     #[test]
