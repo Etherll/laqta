@@ -185,6 +185,7 @@ fn parse_hex(s: &str) -> Option<Rgba> {
 type Edit = Box<dyn FnOnce(&mut PhotoEditor) -> Result<(), String> + Send>;
 
 struct PhotoWindow {
+    focus: gpui::FocusHandle,
     /// Commands, view cache and render gating (GPUI-free, tested in the presenter).
     interaction: PhotoInteraction,
     compute: ComputeFn,
@@ -260,8 +261,11 @@ impl PhotoWindow {
         let size = (image.width(), image.height());
         let editor = PhotoEditor::from_bitmap(image).with_fonts(services.fonts.clone());
         let compute = crate::editor_window::compute_fn(services.spawner.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut input = |v: &str, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).default_value(v.to_owned()));
         let mut this = PhotoWindow {
+            focus,
             interaction: PhotoInteraction::new(editor, compute.clone()),
             compute,
             queue: std::collections::VecDeque::new(),
@@ -376,6 +380,44 @@ impl PhotoWindow {
 
     fn exec(&mut self, cmd: Command, cx: &mut Context<Self>) {
         self.edit(move |e| e.execute(cmd).map_err(|e| e.to_string()), cx);
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        self.edit(
+            |e| {
+                e.undo();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        self.edit(
+            |e| {
+                e.redo();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    /// A shortcut, when no field has the keyboard.
+    fn key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let m = ev.keystroke.modifiers;
+        let command = m.control || m.platform;
+        match (command, ev.keystroke.key.as_str()) {
+            (true, "z") if !m.shift => self.undo(cx),
+            (true, "z" | "y") => self.redo(cx),
+            (true, "s") => self.save(m.shift, window.window_handle(), cx),
+            (true, "a") => self.exec(Command::Select { shape: SelectShape::All, op: SelectOp::Replace }, cx),
+            (true, "d") => self.exec(Command::Deselect, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn active(&self) -> Option<LayerId> {
@@ -1079,38 +1121,8 @@ impl Render for PhotoWindow {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(widgets::icon_button(
-                        "undo",
-                        IconName::Undo2,
-                        "Undo",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit(
-                                |e| {
-                                    e.undo();
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
-                        cx,
-                    ))
-                    .child(widgets::icon_button(
-                        "redo",
-                        IconName::Redo2,
-                        "Redo",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit(
-                                |e| {
-                                    e.redo();
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
-                        cx,
-                    )),
+                    .child(widgets::icon_button("undo", IconName::Undo2, "Undo", false, cx.listener(|this, _, _, cx| this.undo(cx)), cx))
+                    .child(widgets::icon_button("redo", IconName::Redo2, "Redo", false, cx.listener(|this, _, _, cx| this.redo(cx)), cx)),
             )
             .child(widgets::divider_v(cx))
             .child(
@@ -1197,6 +1209,8 @@ impl Render for PhotoWindow {
         }
         crate::chrome::rounded(div(), window)
             .id("laqta-photo")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev, window, cx| this.key(ev, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1222,6 +1236,7 @@ impl Render for PhotoWindow {
                     if !this.in_canvas(ev.position, window) {
                         return;
                     }
+                    this.focus.focus(window, cx);
                     let p = this.to_doc(ev.position, window);
                     if ev.modifiers.alt && matches!(this.tool, Tool::Clone | Tool::Heal) {
                         this.clone_source = Some(p);
@@ -1242,5 +1257,69 @@ impl Render for PhotoWindow {
                     this.finish_drag(cx);
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(spawner: &QueuedSpawner, dir: &std::path::Path, cx: &mut TestAppContext) -> (Entity<PhotoWindow>, VisualTestContext) {
+        install(cx, services(spawner.clone(), dir));
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let photo = cx.new(|cx| PhotoWindow::new(blank(200, 100), None, window, cx));
+                view = Some(photo.clone());
+                cx.new(|cx| Root::new(photo, window, cx))
+            })
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, _| window.activate_window());
+        settle(spawner, &mut vcx);
+        (view.unwrap(), vcx)
+    }
+
+    fn settle(spawner: &QueuedSpawner, vcx: &mut VisualTestContext) {
+        for _ in 0..6 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        vcx.run_until_parked();
+    }
+
+    /// The usual keys work on the picture, and leave a focused field alone.
+    #[gpui::test]
+    fn shortcuts_undo_and_select(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let layers = |vcx: &mut VisualTestContext| view.read_with(vcx, |this, _| this.interaction.view().layers.len());
+        let selected = |vcx: &mut VisualTestContext| view.read_with(vcx, |this, _| this.doc_read(|d| d.selection.is_some()).unwrap());
+
+        view.update(&mut vcx, |this, cx| this.add_layer(LayerKind::Fill(Fill::Solid(Rgba::BLACK)), "Fill", cx));
+        settle(&spawner, &mut vcx);
+        for (keys, count) in [("ctrl-z", 1), ("ctrl-shift-z", 2), ("ctrl-z", 1), ("ctrl-y", 2)] {
+            vcx.simulate_keystrokes(keys);
+            settle(&spawner, &mut vcx);
+            assert_eq!(layers(&mut vcx), count, "{keys}");
+        }
+        vcx.simulate_keystrokes("ctrl-a");
+        settle(&spawner, &mut vcx);
+        assert!(selected(&mut vcx));
+        vcx.simulate_keystrokes("ctrl-d");
+        settle(&spawner, &mut vcx);
+        assert!(!selected(&mut vcx));
+
+        let field = view.read_with(&vcx, |this, _| this.text.clone());
+        vcx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+        vcx.simulate_keystrokes("ctrl-a ctrl-z");
+        settle(&spawner, &mut vcx);
+        assert_eq!((layers(&mut vcx), selected(&mut vcx)), (2, false));
     }
 }
