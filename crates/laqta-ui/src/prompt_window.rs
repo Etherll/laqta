@@ -43,6 +43,12 @@ fn confirm_height(text: &str) -> f32 {
     (36.0 + 80.0 + 60.0 + 22.0 * lines.max(1) as f32 + 16.0).min(520.0)
 }
 
+/// What a title that wraps adds to a prompt: about 34 characters fit a 28 px line.
+fn title_height(title: &str) -> f32 {
+    let lines: usize = title.lines().map(|l| l.chars().count().div_ceil(34).max(1)).sum();
+    28.0 * lines.saturating_sub(1).min(6) as f32
+}
+
 pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) {
     let (width, height) = match &kind {
         PromptKind::Choose { options } => (460.0, 120.0 + 36.0 * options.len().min(10) as f32),
@@ -52,6 +58,7 @@ pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) 
         PromptKind::Confirm { text } => (460.0, confirm_height(text)),
         _ => (460.0, 170.0),
     };
+    let height = height + title_height(&title);
     let options = WindowOptions {
         window_bounds: Some(crate::chrome::centered(width, height, cx)),
         titlebar: Some(crate::chrome::titlebar(SharedString::from(title.clone()))),
@@ -345,7 +352,14 @@ impl Render for PromptWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::confirm_height;
+    use super::{confirm_height, title_height};
+
+    #[test]
+    fn a_prompt_grows_with_its_title() {
+        assert_eq!(title_height("Image size"), 0.0);
+        assert!(title_height("Size of the picture, as 800 × 600, 800 or a share such as 50%") >= 28.0);
+        assert!(title_height(&"x".repeat(10_000)) <= 200.0);
+    }
 
     #[test]
     fn a_confirm_prompt_grows_with_its_text() {
