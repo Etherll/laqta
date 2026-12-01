@@ -369,6 +369,30 @@ impl AnnotationKind {
         }
     }
 
+    /// The tool that draws it.
+    pub fn tool(&self) -> Tool {
+        match self {
+            AnnotationKind::Rectangle { .. } => Tool::Rectangle,
+            AnnotationKind::Ellipse { .. } => Tool::Ellipse,
+            AnnotationKind::Line { .. } => Tool::Line,
+            AnnotationKind::Arrow { .. } => Tool::Arrow,
+            AnnotationKind::Freehand { .. } => Tool::Freehand,
+            AnnotationKind::Highlight { .. } => Tool::Highlight,
+            AnnotationKind::Text { .. } => Tool::Text,
+            AnnotationKind::SpeechBalloon { .. } => Tool::SpeechBalloon,
+            AnnotationKind::Step { .. } => Tool::Step,
+            AnnotationKind::Image { .. } => Tool::Image,
+            AnnotationKind::Emoji { .. } => Tool::Emoji,
+            AnnotationKind::Cursor { .. } => Tool::Cursor,
+            AnnotationKind::SmartEraser { .. } => Tool::SmartEraser,
+            AnnotationKind::Blur { .. } => Tool::Blur,
+            AnnotationKind::Pixelate { .. } => Tool::Pixelate,
+            AnnotationKind::Magnify { .. } => Tool::Magnify,
+            AnnotationKind::Spotlight { .. } => Tool::Spotlight,
+            AnnotationKind::CloneStamp { .. } => Tool::Clone,
+        }
+    }
+
     /// Bounds of what the annotation covers (before border, shadow).
     pub fn bounds(&self) -> RectF {
         match self {

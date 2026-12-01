@@ -1059,7 +1059,7 @@ impl EditorWindow {
 
     fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chrome = &self.chrome;
-        let controls = editor_toolbar::style_controls(chrome.tool);
+        let controls = editor_toolbar::style_controls(chrome.style_tool);
         let undo = widgets::icon_button_with(
             "undo",
             IconName::Undo2,
@@ -1096,7 +1096,7 @@ impl EditorWindow {
                 .child(editor_toolbar::label(chrome.tool)),
         );
         // The marker draws with its own colour and width, not the border's.
-        let marker = chrome.tool == Tool::Highlight;
+        let marker = chrome.style_tool == Tool::Highlight;
         if controls.color {
             let mut track =
                 div().flex().flex_none().items_center().gap(px(1.)).p(px(3.)).rounded(radius::PILL).bg(cx.theme().foreground.opacity(0.06));

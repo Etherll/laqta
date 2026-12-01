@@ -180,7 +180,10 @@ pub enum EditorRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chrome {
     pub tool: Tool,
+    /// The selected annotation's style, else the one new annotations get.
     pub style: Style,
+    /// The tool `style` belongs to: the one that drew the selected annotation, else `tool`.
+    pub style_tool: Tool,
     pub canvas: (u32, u32),
     /// Bounds of the selected annotation, or the box being dragged with the Object eraser.
     pub selection: Option<RectF>,
@@ -448,7 +451,8 @@ impl Editor {
         });
         Chrome {
             tool: self.tool,
-            style: self.style.clone(),
+            style: sel.map_or(&self.style, |a| &a.style).clone(),
+            style_tool: sel.map_or(self.tool, |a| a.kind.tool()),
             canvas: (self.base.w, self.base.h),
             selection: sel.map(Annotation::pick_box).or_else(|| self.rubber_band()),
             handles: sel.map(|a| a.kind.handles()).unwrap_or_default(),
@@ -537,12 +541,14 @@ impl Editor {
                 }
             }
             Command::SetStyle(s) => {
-                // Applies to new annotations and to the selected one.
+                // With `Select` it is the selected annotation's alone; else new annotations get it too.
                 if let Some(id) = self.selected {
                     let s2 = s.clone();
                     self.modify(id, move |a| a.style = s2);
                 }
-                self.style = s;
+                if self.selected.is_none() || self.tool != Tool::Select {
+                    self.style = s;
+                }
             }
             Command::SetToolImage(b) => self.tool_image = Some(b),
             Command::Undo => self.undo(),

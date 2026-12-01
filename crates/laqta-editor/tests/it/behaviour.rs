@@ -203,6 +203,31 @@ fn style_applies_to_the_selection() {
     });
 }
 
+/// Picking a mark shows its own style, and changing one thing changes nothing else about it.
+#[test]
+fn a_picked_mark_keeps_the_rest_of_its_style() {
+    in_pool(|| {
+        let mut e = editor();
+        let red = Rgba::rgb(255, 0, 0);
+        let blue = Rgba::rgb(0, 0, 255);
+        e.execute(Command::SetStyle(Style { border_color: red, ..Style::default() }));
+        drag(&mut e, (10.0, 10.0), (30.0, 30.0), Mods::default());
+        e.execute(Command::Deselect);
+        e.execute(Command::SetStyle(Style { border_color: blue, ..Style::default() }));
+        e.execute(Command::SetTool(Tool::Select));
+        drag(&mut e, (10.0, 20.0), (10.0, 20.0), Mods::default());
+        let mut style = e.chrome().style;
+        assert_eq!((style.border_color, e.chrome().style_tool), (red, Tool::Rectangle));
+        style.border_size = 9.0;
+        e.execute(Command::SetStyle(style));
+        let mark = &e.annotations()[0].style;
+        assert_eq!((mark.border_color, mark.border_size), (red, 9.0));
+        e.execute(Command::Deselect);
+        let next = e.chrome().style;
+        assert_eq!((next.border_color, next.border_size), (blue, 4.0), "the next mark's style stays");
+    });
+}
+
 #[test]
 fn copy_paste_and_paste_image() {
     in_pool(|| {
