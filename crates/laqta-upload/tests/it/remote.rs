@@ -36,6 +36,27 @@ fn s3_secrets() -> Arc<dyn SecretStore> {
     Arc::new(secrets)
 }
 
+#[test]
+fn an_s3_prefix_s_name_tokens_are_expanded_at_the_upload() {
+    let server = support_oauth::Server::start(vec![Canned::new(200, "")]);
+    let mut account = s3_account(server.url(""));
+    account.values.insert("path_prefix".to_owned(), "shots/%y/img_".to_owned());
+    let hosts = laqta_upload::native::native_hosts(&[account], &deps(s3_secrets()));
+    let s3 = hosts.destinations.iter().find(|destination| destination.id() == "s3").unwrap();
+    let request = laqta_ports::UploadRequest {
+        file_name: "a.png".to_owned(),
+        kind: laqta_ports::UploadKind::Image,
+        data: laqta_ports::UploadData::Bytes(b"PNG".to_vec()),
+        mime: "image/png".to_owned(),
+    };
+    let uploaded = block_on(s3.upload(request, Arc::new(|_, _| {}))).unwrap();
+
+    let target = &server.finish()[0].target;
+    let year = jiff::Zoned::now().year();
+    assert!(target.starts_with(&format!("/bucket/shots/{year}/img_a.png?")), "{target}");
+    assert!(uploaded.url.unwrap().ends_with(&format!("/bucket/shots/{year}/img_a.png")));
+}
+
 /// The first page of a listing: a truncated page that names its continuation token.
 const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">

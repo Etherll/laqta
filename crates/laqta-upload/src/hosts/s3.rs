@@ -20,7 +20,7 @@ pub const SECRET_KEY: &str = "laqta/s3/secret_access_key";
 /// How long a presigned URL stays valid. The upload starts at once.
 const PRESIGN_EXPIRY: Duration = Duration::from_secs(15 * 60);
 
-/// One S3 destination. `path_prefix` is a plain prefix: the caller applies any name pattern.
+/// One S3 destination. `path_prefix` is a plain prefix: the caller expands any name tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3Config {
     /// `https://s3.eu-west-1.amazonaws.com`, or the server of an S3-compatible service.

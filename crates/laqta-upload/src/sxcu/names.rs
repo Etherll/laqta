@@ -20,7 +20,7 @@ pub(super) fn expand_values(pairs: &[(String, String)], rng: &dyn Rng) -> Vec<(S
     pairs.iter().map(|(key, value)| (key.clone(), expand_one(value, rng))).collect()
 }
 
-fn expand_one(value: &str, rng: &dyn Rng) -> String {
+pub(crate) fn expand_one(value: &str, rng: &dyn Rng) -> String {
     if !value.contains('%') {
         return value.to_owned();
     }

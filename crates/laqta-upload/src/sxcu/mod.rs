@@ -3,7 +3,7 @@
 
 mod migrate;
 mod model;
-mod names;
+pub(crate) mod names;
 mod syntax;
 mod xml;
 

@@ -69,6 +69,15 @@ fn start_or(path: String, start: &str) -> String {
     if path.is_empty() { start.to_owned() } else { path }
 }
 
+/// The part of a prefix before its first name token, up to the last `/`: "shots/%y/" starts at "shots/".
+#[cfg(feature = "host-s3")]
+fn literal_folder(prefix: &str) -> &str {
+    match prefix.find('%') {
+        Some(token) => prefix[..token].rfind('/').map_or("", |slash| &prefix[..=slash]),
+        None => prefix,
+    }
+}
+
 /// A folder path with its trailing `/` (S3 folders are prefixes). The root stays empty.
 fn with_slash(path: &str) -> String {
     if path.is_empty() || path.ends_with('/') { path.to_owned() } else { format!("{path}/") }
@@ -150,7 +159,7 @@ fn s3_config(account: &HostAccount) -> crate::hosts::s3::S3Config {
         endpoint: account.get("endpoint").into(),
         region: account.get("region").into(),
         bucket: account.get("bucket").into(),
-        path_prefix: account.get("path_prefix").into(),
+        path_prefix: literal_folder(account.get("path_prefix")).into(),
         access_key_id: account.get("access_key_id").into(),
         use_path_style: account.flag("use_path_style"),
         public_url_base: None,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use laqta_domain::hosts::{HostAccount, HostKind};
-use laqta_ports::{Destination, Rng, SecretStore, Shell, Shortener};
+use laqta_ports::{BoxFuture, Destination, ProgressCallback, Rng, SecretStore, Shell, Shortener, UploadError, UploadRequest, UploadResult};
 
 use crate::oauth::OAuth;
 
@@ -33,6 +33,35 @@ impl std::fmt::Debug for NativeHosts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeHosts").field("destinations", &self.destinations.len()).field("shorteners", &self.shorteners.len()).finish()
     }
+}
+
+/// A destination that stores under a prefix the user wrote, whose name tokens ("shots/%y/%mo/") are read
+/// at each upload.
+struct Prefixed {
+    prefix: String,
+    rng: Arc<dyn Rng>,
+    inner: Arc<dyn Destination>,
+}
+
+impl Destination for Prefixed {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn upload(&self, mut request: UploadRequest, progress: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+        let prefix = crate::sxcu::names::expand_one(&self.prefix, self.rng.as_ref());
+        request.file_name = format!("{prefix}{}", request.file_name);
+        self.inner.upload(request, progress)
+    }
+}
+
+/// `inner`, under the account's path prefix.
+fn prefixed(deps: &HostDeps, account: &HostAccount, inner: Arc<dyn Destination>) -> Arc<dyn Destination> {
+    Arc::new(Prefixed { prefix: account.get("path_prefix").into(), rng: deps.csprng.clone(), inner })
 }
 
 fn oauth(deps: &HostDeps, mut config: crate::oauth::OAuthConfig, client_id: &str, secret: Option<String>, key: &str) -> Arc<OAuth> {
@@ -114,13 +143,13 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     endpoint: a.get("endpoint").into(),
                     region: a.get("region").into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     access_key_id: a.get("access_key_id").into(),
                     use_path_style: a.flag("use_path_style"),
                     public_url_base: opt("public_url_base"),
                     acl_public_read: a.flag("acl_public_read"),
                 };
-                out.destinations.push(Arc::new(s3::S3::new(cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(s3::S3::new(cfg, deps.secrets.clone()))));
             }
             #[cfg(feature = "host-ftp")]
             HostKind::Ftp => {
@@ -264,11 +293,11 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 let cfg = g::GcsConfig {
                     endpoint: g::GCS_ENDPOINT.into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     access_key_id: a.get("access_key_id").into(),
                     public_url_base: public,
                 };
-                out.destinations.push(Arc::new(g::GoogleCloudStorage::new(&cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(g::GoogleCloudStorage::new(&cfg, deps.secrets.clone()))));
             }
             HostKind::AzureBlob => {
                 use crate::hosts::azure_blob as az;
@@ -277,11 +306,11 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 let cfg = az::AzureConfig {
                     account: account.into(),
                     container: a.get("container").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     public_url_base: public,
                     blob_base: format!("https://{account}.blob.core.windows.net"),
                 };
-                out.destinations.push(Arc::new(az::AzureBlob::new(cfg, deps.secrets.clone(), deps.now_unix.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(az::AzureBlob::new(cfg, deps.secrets.clone(), deps.now_unix.clone()))));
             }
             HostKind::BackblazeB2 => {
                 use crate::hosts::b2;
@@ -290,10 +319,10 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     api_base: b2::B2_API.into(),
                     key_id: a.get("key_id").into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     public_url_base: public,
                 };
-                out.destinations.push(Arc::new(b2::BackblazeB2::new(cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(b2::BackblazeB2::new(cfg, deps.secrets.clone()))));
             }
             #[allow(unreachable_patterns)]
             _ => tracing::warn!(kind = ?a.kind, "host not built into this binary"),
