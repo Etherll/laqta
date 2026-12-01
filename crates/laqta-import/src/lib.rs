@@ -151,7 +151,9 @@ fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportErro
     let mut custom_uploaders = Vec::new();
     let mut secrets = Vec::new();
     if let Some(found) = uploaders {
-        settings.hosts = found.hosts;
+        // Laqta keeps one account per kind. Those of a kind ShareX doesn't have stay.
+        settings.hosts.retain(|kept| found.hosts.iter().all(|host| host.kind != kept.kind));
+        settings.hosts.extend(found.hosts);
         custom_uploaders = found.custom;
         secrets = found.secrets;
     }

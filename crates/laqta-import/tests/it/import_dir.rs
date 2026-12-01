@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use laqta_domain::action::Action;
-use laqta_domain::hosts::HostKind;
+use laqta_domain::hosts::{HostAccount, HostKind};
 use laqta_domain::image::ImageFormat;
 use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, FileExistsAction};
 use laqta_domain::{Key, KeyChord, Modifiers, Settings};
@@ -179,6 +179,19 @@ fn custom_uploaders_hosts_and_secrets_are_mapped() {
     assert!(result.secrets.contains(&("laqta/ftp/password".to_owned(), "ftp-pass-plain".to_owned())));
     assert!(result.secrets.contains(&("laqta/bitly/access_token".to_owned(), "bitly-token-plain".to_owned())));
     assert_eq!(result.secrets.len(), 2, "the DPAPI-encrypted S3 secret must not be returned: {:?}", result.secrets);
+}
+
+#[test]
+fn accounts_of_other_kinds_stay() {
+    let mut before = base();
+    let mut s3 = HostAccount::new(HostKind::S3);
+    s3.values.insert("bucket".to_owned(), "mine".to_owned());
+    before.hosts = vec![HostAccount::new(HostKind::Gist), s3];
+    let result = import_dir(&fixtures(), before).unwrap();
+
+    let kinds: Vec<HostKind> = result.settings.hosts.iter().map(|host| host.kind).collect();
+    assert_eq!(kinds, [HostKind::Gist, HostKind::Ftp, HostKind::S3, HostKind::Bitly]);
+    assert_eq!(result.settings.hosts[2].get("bucket"), "shots", "ShareX's account takes the place of the one of its kind");
 }
 
 #[test]
