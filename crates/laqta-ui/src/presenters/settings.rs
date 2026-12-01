@@ -2,7 +2,7 @@
 
 use laqta_domain::hotkey::{KeyChord, find_conflicts};
 use laqta_domain::naming::{self, NameContext};
-use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, TaskSettingsPatch};
+use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, ExternalAction, TaskSettingsPatch};
 use laqta_domain::{ImageFormat, Settings};
 use laqta_ports::HostInfo;
 
@@ -220,9 +220,31 @@ pub fn hotkey_conflicts(settings: &Settings) -> Vec<String> {
     find_conflicts(&bindings).into_iter().map(|(chord, idx)| format!("{chord} is used by {} shortcuts", idx.len())).collect()
 }
 
+/// The custom action a picked program starts as: its own name, given the saved file.
+pub fn new_action(program: std::path::PathBuf) -> ExternalAction {
+    let name = program.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    ExternalAction { name, program, args: "\"%input\"".into(), enabled: true, hidden: true, ..ExternalAction::default() }
+}
+
+/// The extensions in a typed list such as "png, .JPG; gif".
+pub fn extensions(text: &str) -> Vec<String> {
+    text.split([',', ';', ' ']).map(|ext| ext.trim_start_matches(['*', '.'])).filter(|ext| !ext.is_empty()).map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_action_starts_with_the_program_and_the_saved_file() {
+        let action = new_action("/usr/bin/pngquant".into());
+        assert_eq!((action.name.as_str(), action.output_extension.as_str()), ("pngquant", ""));
+        let (argv, output) = action.argv(std::path::Path::new("/a/my shot.png"));
+        assert_eq!((argv, output), (vec!["/a/my shot.png".to_owned()], None));
+        assert!(action.applies_to(std::path::Path::new("/a/x.mp4")));
+        assert_eq!(extensions(" png, .JPG;*.gif "), ["png", "JPG", "gif"]);
+        assert!(extensions("").is_empty());
+    }
 
     #[test]
     fn options_cover_all_flags() {

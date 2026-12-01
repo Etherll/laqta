@@ -61,6 +61,15 @@ enum PathPick {
     File(&'static [&'static str]),
 }
 
+/// The text fields of one custom action.
+struct ActionInputs {
+    name: Entity<InputState>,
+    program: Entity<InputState>,
+    args: Entity<InputState>,
+    output: Entity<InputState>,
+    extensions: Entity<InputState>,
+}
+
 /// Sound files the platform's player takes: Windows plays only WAV.
 const SOUND_FILES: &[&str] = if cfg!(windows) { &["wav"] } else { &["wav", "ogg", "oga", "flac"] };
 
@@ -149,6 +158,8 @@ struct SettingsWindow {
     scroll: [Entity<InputState>; 6],
     /// Per watch folder: folder and filter inputs, parallel to `draft.watch_folders`.
     watch: Vec<(Entity<InputState>, Entity<InputState>)>,
+    /// Per custom action: its inputs, parallel to `draft.actions`.
+    actions: Vec<ActionInputs>,
     ai: ai::AiState,
     custom_name: Entity<InputState>,
     /// Analyzer base URL, model, prompt, key; remove.bg key (keys go to the secret store on save).
@@ -312,6 +323,7 @@ impl SettingsWindow {
             auto_count,
             scroll,
             watch: Vec::new(),
+            actions: Vec::new(),
             // Filled by `refresh_models`: building the rows parses the catalog and checks files.
             ai: ai::AiState::default(),
             custom_name,
@@ -335,6 +347,7 @@ impl SettingsWindow {
         this.rebuild_workflow_inputs(window, cx);
         this.rebuild_host_inputs(window, cx);
         this.rebuild_watch_inputs(window, cx);
+        this.rebuild_action_inputs(window, cx);
         // As the fields show it, so a field's own way of writing a value is no edit.
         if let Ok(shown) = this.filled(cx) {
             this.opened = shown;
@@ -495,6 +508,13 @@ impl SettingsWindow {
             folder.folder = Self::value(dir, cx).into();
             let f = Self::value(filter, cx);
             folder.filter = if f.is_empty() { "*".into() } else { f };
+        }
+        for (action, inputs) in draft.actions.iter_mut().zip(&self.actions) {
+            action.name = Self::value(&inputs.name, cx);
+            action.program = Self::value(&inputs.program, cx).into();
+            action.args = Self::value(&inputs.args, cx);
+            action.output_extension = Self::value(&inputs.output, cx);
+            action.extensions = present::extensions(&Self::value(&inputs.extensions, cx));
         }
         for (account, inputs) in draft.hosts.iter_mut().zip(&self.hosts) {
             for (key, _, input) in inputs.iter().filter(|(_, secret, _)| !secret) {
@@ -682,6 +702,7 @@ impl SettingsWindow {
                     |this, f, on| this.draft.defaults.after_capture.set(f, on),
                     cx,
                 )
+                .child(self.custom_actions(cx))
             }
             Page::Image => self.image(cx),
             Page::Naming => self.naming(cx),
@@ -1356,6 +1377,113 @@ impl SettingsWindow {
             .iter()
             .map(|f| (text_input(f.folder.display().to_string(), window, cx), text_input(f.filter.clone(), window, cx)))
             .collect();
+    }
+
+    fn rebuild_action_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self.draft.actions.clone();
+        self.actions = actions
+            .iter()
+            .map(|a| ActionInputs {
+                name: text_input(a.name.clone(), window, cx),
+                program: text_input(a.program.display().to_string(), window, cx),
+                args: text_input(a.args.clone(), window, cx),
+                output: text_input(a.output_extension.clone(), window, cx),
+                extensions: text_input(a.extensions.join(", "), window, cx),
+            })
+            .collect();
+    }
+
+    /// The programs "Run custom actions" runs, in their order.
+    fn custom_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut list = div().flex().flex_col().gap(space::S3);
+        for (i, (action, inputs)) in self.draft.actions.iter().zip(&self.actions).enumerate() {
+            list = list.child(
+                entity_card(cx)
+                    .child(widgets::row_with("Name", None::<&str>, Slot::Field, Input::new(&inputs.name), cx))
+                    .child(self.path_row(format!("ca-browse-{i}"), "Program", None, &inputs.program, PathPick::File(&[]), None, cx))
+                    .child(widgets::row_with(
+                        "Arguments",
+                        Some("%input is the saved file, %output the file the program makes."),
+                        Slot::Field,
+                        Input::new(&inputs.args),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Output extension",
+                        Some("Such as webp. Empty when the program changes the saved file itself."),
+                        Slot::Number,
+                        Input::new(&inputs.output),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Only for",
+                        Some("Extensions such as png, jpg. Empty for every file."),
+                        Slot::Field,
+                        Input::new(&inputs.extensions),
+                        cx,
+                    ))
+                    .child(self.sw_dyn(
+                        format!("ca-on-{i}"),
+                        "Run this action",
+                        action.enabled,
+                        move |this, v| this.draft.actions[i].enabled = v,
+                        cx,
+                    ))
+                    .when(cfg!(windows), |card| {
+                        card.child(self.sw_dyn(
+                            format!("ca-hidden-{i}"),
+                            "Hide its window",
+                            action.hidden,
+                            move |this, v| this.draft.actions[i].hidden = v,
+                            cx,
+                        ))
+                    })
+                    .child(div().flex().justify_end().child(widgets::pill(
+                        SharedString::from(format!("ca-rm-{i}")),
+                        "Remove action",
+                        Pill::Ghost,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            if !this.collect_before_rebuild(cx) {
+                                return;
+                            }
+                            this.draft.actions.remove(i);
+                            this.rebuild_action_inputs(window, cx);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))),
+            );
+        }
+        let add = widgets::pill(
+            "ca-add",
+            "Add action…",
+            Pill::Default,
+            false,
+            cx.listener(|_this, _, _, cx| {
+                let prompt = cx.global::<UiState>().services.prompt.clone();
+                let task = cx.background_spawn(async move { prompt.pick_file("Choose a program", &[]).await });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(program) = task.await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if !this.collect_before_rebuild(cx) {
+                                return;
+                            }
+                            this.draft.actions.push(present::new_action(program));
+                            this.rebuild_action_inputs(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }),
+            cx,
+        )
+        .debug_selector(|| "ca-add".into());
+        widgets::section("Custom actions", cx)
+            .child(widgets::muted("Programs that “Run custom actions” runs on a saved capture, in this order.", cx).pb(space::S2))
+            .child(list)
+            .child(div().pt(space::S3).child(add))
     }
 
     fn recording(&self, cx: &mut Context<Self>) -> gpui::Div {
