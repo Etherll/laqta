@@ -215,8 +215,8 @@ struct PhotoWindow {
     /// (a save, say) stays until the user dismisses it.
     edit_failed: bool,
     busy: bool,
-    /// The document revision the file on disk holds.
-    saved_revision: u64,
+    /// The edits the file on disk holds.
+    saved_edits: u64,
     /// The window closes once the save it asked for lands (the unsaved-edits prompt's Save).
     close_after_save: bool,
 }
@@ -282,7 +282,7 @@ impl PhotoWindow {
             flash: Default::default(),
             edit_failed: false,
             busy: false,
-            saved_revision: 0,
+            saved_edits: 0,
             close_after_save: false,
         };
         crate::close_guard::install(Self::close_guard, window, cx);
@@ -596,7 +596,7 @@ impl PhotoWindow {
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
             // Edits still queued or running count as unsaved too.
-            dirty: |this| this.interaction.view().revision != this.saved_revision || !this.queue.is_empty() || !this.interaction.idle(),
+            dirty: |this| this.interaction.view().edits != this.saved_edits || !this.queue.is_empty() || !this.interaction.idle(),
             message: |_| "Save changes to this image?",
             detail: |_| "Your edits are lost if you don't save them.",
             keep: |_| "Save",
@@ -614,16 +614,16 @@ impl PhotoWindow {
         let (flat, flattened) = futures_channel::oneshot::channel();
         self.edit(
             move |editor| {
-                let _ = flat.send((editor.flatten(), editor.revision()));
+                let _ = flat.send((editor.flatten(), editor.edits()));
                 Ok(())
             },
             cx,
         );
-        // The revision the file will hold, read in the same queue turn as the flatten.
-        let (rev_tx, saved) = futures_channel::oneshot::channel();
+        // The edits the file will hold, read in the same queue turn as the flatten.
+        let (edits_tx, saved) = futures_channel::oneshot::channel();
         let flattened: laqta_ports::BoxFuture<'static, Option<Bitmap>> = Box::pin(async move {
-            let (bitmap, revision) = flattened.await.ok()?;
-            let _ = rev_tx.send(revision);
+            let (bitmap, edits) = flattened.await.ok()?;
+            let _ = edits_tx.send(edits);
             Some(bitmap)
         });
         let pool = self.compute.clone();
@@ -651,13 +651,13 @@ impl PhotoWindow {
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
-            let revision = saved.await.ok();
+            let edits = saved.await.ok();
             let _ = this.update(cx, |this, cx| {
                 let close = std::mem::take(&mut this.close_after_save) && matches!(r, Ok(Some(_)));
                 match r {
                     Ok(Some(p)) => {
-                        if let Some(revision) = revision {
-                            this.saved_revision = revision;
+                        if let Some(edits) = edits {
+                            this.saved_edits = edits;
                         }
                         crate::thumbnails::forget(&p, cx);
                         this.done(format!("Saved {}", p.display()), cx);

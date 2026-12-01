@@ -86,9 +86,13 @@ fn set_active_counts_as_a_change_and_rejects_an_unknown_layer() {
     assert!(matches!(err, PhotoError::NoSuchLayer(LayerId(999))));
     assert_eq!(ed.revision(), r0);
     assert_eq!(ed.document().active, Some(square));
+    let edits = ed.edits();
     ed.set_active(None).unwrap();
     assert!(ed.revision() > r0);
     assert_eq!(ed.document().active, None);
+    assert_eq!(ed.edits(), edits, "nothing to save");
+    ed.execute(Command::SetOpacity { layer: square, opacity: 0.5 }).unwrap();
+    assert!(ed.edits() > edits);
 }
 
 #[test]

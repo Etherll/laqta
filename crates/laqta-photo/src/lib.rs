@@ -64,13 +64,14 @@ pub struct PhotoEditor {
     fonts: Fonts,
     next_id: u64,
     revision: u64,
+    edits: u64,
 }
 
 impl PhotoEditor {
     /// An editor over `doc`. Fonts start empty, so text draws nothing until [`with_fonts`](Self::with_fonts).
     pub fn new(doc: Document) -> PhotoEditor {
         let next_id = max_id(&doc.layers) + 1;
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id, revision: 0 }
+        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id, revision: 0, edits: 0 }
     }
 
     /// A one-layer document: the bitmap as a raster layer named "Background", at the bitmap's size.
@@ -79,7 +80,7 @@ impl PhotoEditor {
         let mut doc = Document { width: bitmap.width(), height: bitmap.height(), layers: Vec::new(), selection: None, active: None };
         doc.layers.push(Layer::new(id, "Background", LayerKind::Raster(bitmap)));
         doc.active = Some(id);
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id: 2, revision: 0 }
+        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id: 2, revision: 0, edits: 0 }
     }
 
     /// Sets the fonts that text layers and text effects render with.
@@ -118,7 +119,7 @@ impl PhotoEditor {
         }
         self.fix_active();
         self.history.push(Entry { changes });
-        self.revision += 1;
+        self.edited();
         Ok(())
     }
 
@@ -130,7 +131,7 @@ impl PhotoEditor {
         }
         self.history.redo.push(entry);
         self.fix_active();
-        self.revision += 1;
+        self.edited();
         true
     }
 
@@ -142,7 +143,7 @@ impl PhotoEditor {
         }
         self.history.undo.push(entry);
         self.fix_active();
-        self.revision += 1;
+        self.edited();
         true
     }
 
@@ -171,6 +172,16 @@ impl PhotoEditor {
     /// document while the revision is unchanged.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The [`revision`](Self::revision) without the choices of an active layer, which change nothing a save would hold.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    fn edited(&mut self) {
+        self.revision += 1;
+        self.edits += 1;
     }
 
     /// A copy of the document and fonts to render later, possibly on another thread. Its
