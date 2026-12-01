@@ -1698,6 +1698,9 @@ impl Render for EditorWindow {
                 if let Some(b) = button(ev.button) {
                     let (x, y) = this.to_image(ev.position, window);
                     this.input(EditorInput::PointerUp { x, y, button: b, mods: mods(&ev.modifiers) }, window, cx);
+                    if ev.click_count == 2 && b == PointerButton::Left && this.pressed && this.chrome.tool == Tool::Select {
+                        this.submit(Work::Command(Command::EditText), window, cx);
+                    }
                 }
                 this.pressed = false;
                 // Space came up during the drag: the drawing tool comes back now it is over.
@@ -1753,13 +1756,69 @@ impl Render for EditorWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
     use laqta_domain::effects::draw::{Placement, SizeMode};
     use laqta_domain::effects::{Draw, Effect, EffectItem, Preset};
     use laqta_domain::geometry::PhysRect;
 
     use super::*;
     use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(ui: crate::runtime::UiServices, cx: &mut TestAppContext) -> (Entity<EditorWindow>, VisualTestContext) {
+        install(cx, ui);
+        let image = Bitmap::new(400, 300, laqta_domain::PixelFormat::Rgba8, vec![255; 400 * 300 * 4].into()).expect("an image");
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(image, None, None, window, cx));
+                view = Some(editor.clone());
+                cx.new(|cx| Root::new(editor, window, cx))
+            })
+            .expect("a window")
+        });
+        (view.expect("the editor"), VisualTestContext::from_window(window.into(), cx))
+    }
+
+    /// A double click on a text with Select types in it again.
+    #[gpui::test]
+    fn a_double_click_types_in_a_text_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(services(spawner.clone(), dir.path()), cx);
+        let drain = |vcx: &mut VisualTestContext| {
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                spawner.run_all();
+            }
+            vcx.run_until_parked();
+        };
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        drain(&mut vcx);
+        let spot = vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.select_tool(Tool::Text, window, cx);
+                let (x, y, z) = this.layout(window);
+                gpui::point(px(x + 100.0 * z), px(y + 100.0 * z))
+            })
+        });
+        let click = |vcx: &mut VisualTestContext, position, click_count| {
+            let (modifiers, button) = (gpui::Modifiers::default(), MouseButton::Left);
+            vcx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            vcx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+            drain(vcx);
+        };
+        click(&mut vcx, spot, 1);
+        vcx.simulate_input("hi");
+        vcx.simulate_keystrokes("escape");
+        drain(&mut vcx);
+        vcx.update(|window, cx| view.update(cx, |this, cx| this.select_tool(Tool::Select, window, cx)));
+        // The box's corner is a resize handle.
+        let inside = gpui::point(spot.x + px(30.), spot.y + px(20.));
+        click(&mut vcx, inside, 1);
+        assert!(!view.read_with(&vcx, |this, _| this.chrome.editing_text));
+        click(&mut vcx, inside, 2);
+        assert!(view.read_with(&vcx, |this, _| this.chrome.editing_text));
+    }
 
     /// A preset whose image can't be read changes nothing: the marks stay marks, and the window says why.
     #[gpui::test]
@@ -1778,18 +1837,7 @@ mod tests {
         settings.effect_presets =
             vec![Preset { name: "Logo".into(), effects: vec![EffectItem { effect: Effect::Draw(logo), enabled: true }] }];
         ui.app.set_settings(settings);
-        install(cx, ui);
-        let image = Bitmap::new(8, 8, laqta_domain::PixelFormat::Rgba8, vec![255; 256].into()).expect("an image");
-        let mut view = None;
-        let window = cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                let editor = cx.new(|cx| EditorWindow::new(image, None, None, window, cx));
-                view = Some(editor.clone());
-                cx.new(|cx| Root::new(editor, window, cx))
-            })
-            .expect("a window")
-        });
-        let (view, mut vcx) = (view.expect("the editor"), VisualTestContext::from_window(window.into(), cx));
+        let (view, mut vcx) = open(ui, cx);
         vcx.update(|window, cx| view.update(cx, |this, cx| this.smart(Smart::Effect(0), window, cx)));
         for _ in 0..10 {
             vcx.run_until_parked();

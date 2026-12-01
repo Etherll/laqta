@@ -108,6 +108,8 @@ pub enum Command {
     MoveDown,
     SelectAll,
     Deselect,
+    /// Types in the selected text or balloon again.
+    EditText,
     Nudge {
         dx: f32,
         dy: f32,
@@ -613,6 +615,15 @@ impl Editor {
                 self.finish_editing();
                 self.selected = None;
                 self.pending = None;
+            }
+            Command::EditText => {
+                self.finish_editing();
+                if let Some(a) = self.selected.and_then(|id| self.find(id)).cloned()
+                    && matches!(a.kind, AnnotationKind::Text { .. } | AnnotationKind::SpeechBalloon { .. })
+                {
+                    self.gesture = Gesture::Idle;
+                    self.editing = Some((a.id, Box::new(a)));
+                }
             }
             Command::Nudge { dx, dy } => {
                 if let Some(id) = self.selected {

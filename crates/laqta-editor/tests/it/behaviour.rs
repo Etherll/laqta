@@ -82,6 +82,36 @@ fn a_clone_at_the_edge_stays_on_the_canvas() {
     });
 }
 
+/// A text mark is typed in again, and one undo brings the first text back.
+#[test]
+fn a_picked_text_is_typed_in_again() {
+    let text = |e: &Editor| match &e.annotations()[0].kind {
+        laqta_editor::AnnotationKind::Text { text, .. } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let escape = || EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() };
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (50.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("helo".into()));
+        e.handle(escape());
+        e.execute(Command::SetTool(Tool::Select));
+        e.execute(Command::Deselect);
+        e.execute(Command::EditText);
+        assert!(!e.chrome().editing_text, "nothing is picked");
+        drag(&mut e, (20.0, 20.0), (20.0, 20.0), Mods::default());
+        e.execute(Command::EditText);
+        assert!(e.chrome().editing_text);
+        e.handle(EditorInput::Key { key: EditorKey::Backspace, mods: Mods::default() });
+        e.handle(EditorInput::Text("lo".into()));
+        e.handle(escape());
+        assert_eq!(text(&e), "hello");
+        e.execute(Command::Undo);
+        assert_eq!(text(&e), "helo");
+    });
+}
+
 #[test]
 fn export_matches_view() {
     in_pool(|| {
