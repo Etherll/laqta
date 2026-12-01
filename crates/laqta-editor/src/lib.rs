@@ -662,7 +662,7 @@ impl Editor {
                 }
             }
             Command::Rotate90 { clockwise } => self.rotate(clockwise),
-            Command::Flip { horizontal } => self.destructive(|img| fx::flip(img, horizontal)),
+            Command::Flip { horizontal } => self.flip(horizontal),
             Command::AutoCrop => self.destructive(|img| img.crop(fx::auto_crop_rect(img))),
             Command::ApplyEffect(preset) => {
                 let fonts = self.fonts.clone();
@@ -834,6 +834,18 @@ impl Editor {
         }
         let turned = fx::rotate90(&self.base, clockwise);
         self.commit_base(turned, annotations);
+    }
+
+    /// Mirrors the base and the annotations with it.
+    fn flip(&mut self, horizontal: bool) {
+        self.finish_editing();
+        let (w, h) = (self.base.w as f32, self.base.h as f32);
+        let mut annotations = self.annotations.clone();
+        for a in &mut annotations {
+            a.kind.flip(w, h, horizontal);
+        }
+        let mirrored = fx::flip(&self.base, horizontal);
+        self.commit_base(mirrored, annotations);
     }
 
     /// Makes `result` the base and `annotations` the annotations, and records one undo step holding

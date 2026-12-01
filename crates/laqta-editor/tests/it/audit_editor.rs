@@ -96,6 +96,28 @@ fn audit_bug_empty_text_box_is_kept() {
     });
 }
 
+/// Drawn and then mirrored, a mark covers what its pixels mirrored would.
+#[test]
+fn flip_keeps_annotations_editable() {
+    in_pool(|| {
+        for horizontal in [true, false] {
+            let mut e = editor();
+            e.execute(Command::SetTool(Tool::Rectangle));
+            drag(&mut e, (6.0, 8.0), (26.0, 20.0), Mods::default());
+            let before = e.export();
+            e.execute(Command::Flip { horizontal });
+            assert_eq!(e.annotations().len(), 1, "the rectangle survives the flip");
+            let (after, w, h) = (e.export(), before.width(), before.height());
+            for (x, y) in [(6, 12), (16, 8), (26, 12), (16, 14), (40, 30)] {
+                let (mx, my) = if horizontal { (w - 1 - x, y) } else { (x, h - 1 - y) };
+                assert_eq!(px(&after, mx, my), px(&before, x, y), "{x},{y}");
+            }
+            e.execute(Command::Flip { horizontal });
+            assert_eq!(e.export().pixels(), before.pixels(), "twice is as it was");
+        }
+    });
+}
+
 #[test]
 fn a_style_chosen_before_typing_does_not_keep_the_empty_box() {
     in_pool(|| {

@@ -454,19 +454,31 @@ impl AnnotationKind {
         let rect = |r: RectF| {
             if clockwise { RectF::new(h - r.y - r.h, r.x, r.h, r.w) } else { RectF::new(r.y, w - r.x - r.w, r.h, r.w) }
         };
+        self.map(point, rect, |img| fx::rotate90(img, clockwise));
+    }
+
+    /// Mirrors the annotation with the base image, as `rotate90` turns it.
+    pub fn flip(&mut self, w: f32, h: f32, horizontal: bool) {
+        let point = |p: PointF| if horizontal { PointF::new(w - p.x, p.y) } else { PointF::new(p.x, h - p.y) };
+        let rect =
+            |r: RectF| RectF { x: if horizontal { w - r.x - r.w } else { r.x }, y: if horizontal { r.y } else { h - r.y - r.h }, ..r };
+        self.map(point, rect, |img| fx::flip(img, horizontal));
+    }
+
+    fn map(&mut self, point: impl Fn(PointF) -> PointF, rect: impl Fn(RectF) -> RectF, picture: impl Fn(&Img) -> Img) {
         // A box that keeps its width and height, centred where the turned box would be.
         let upright = |r: RectF| {
             let c = point(r.center());
             RectF::new(c.x - r.w / 2.0, c.y - r.h / 2.0, r.w, r.h)
         };
         let turn = |p: &mut Picture| {
-            p.0 = fx::rotate90(&Img::from_bitmap(&p.0), clockwise).to_bitmap();
+            p.0 = picture(&Img::from_bitmap(&p.0)).to_bitmap();
         };
         match self {
             AnnotationKind::Line { start, end, curve } | AnnotationKind::Arrow { start, end, curve } => {
                 *start = point(*start);
                 *end = point(*end);
-                *curve = curve.map(point);
+                *curve = curve.map(&point);
             }
             AnnotationKind::Freehand { points } | AnnotationKind::Highlight { points } => points.iter_mut().for_each(|p| *p = point(*p)),
             AnnotationKind::Step { center, .. } => *center = point(*center),
