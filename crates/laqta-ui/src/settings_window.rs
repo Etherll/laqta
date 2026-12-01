@@ -1670,6 +1670,14 @@ impl SettingsWindow {
                         cx,
                     ))
                     .child(self.sw(
+                        "rec-hide-bar",
+                        "Hide the recording bar when it would be in the video",
+                        Some("When the area leaves no room for the bar and the system can't leave it out. Start a recording again to stop, or use a shortcut."),
+                        |s| s.defaults.recording.hide_bar_in_video,
+                        rec(|r, c| r.hide_bar_in_video = c),
+                        cx,
+                    ))
+                    .child(self.sw(
                         "rec-highlight",
                         "Highlight the mouse",
                         Some("Not available on Wayland."),

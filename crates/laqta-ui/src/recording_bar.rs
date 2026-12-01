@@ -45,6 +45,13 @@ struct Bar {
     /// because the display it landed on has another one.
     placed_scale: f32,
     moves: u8,
+    /// The bar is on another display than the area. Its scale says nothing about the area's then.
+    elsewhere: bool,
+    /// Show no bar where it would be in the video.
+    hide_in_video: bool,
+    /// The system keeps the recording windows out of the video. Asked once per recording: the answer
+    /// may take a moment, and must not change under an open bar.
+    excluded: bool,
     /// Where the bar was meant to open (not on Wayland), until its first render checked it.
     wanted_y: Option<gpui::Pixels>,
 }
@@ -161,6 +168,9 @@ fn layer_kind(_: Place) -> WindowKind {
 /// Space between the bar and the screen bottom or the area.
 const BAR_MARGIN: f32 = 48.0;
 const BAR_SIZE: (f32, f32) = (360.0, 44.0);
+/// What the window frame adds on each side of the bar on a Wayland compositor without server-side
+/// decorations (gpui-component's `SHADOW_SIZE`). Known only once the bar has been drawn.
+const WAYLAND_FRAME: f32 = 20.0;
 
 fn close_all(cx: &mut App) {
     let w = std::mem::take(&mut cx.global_mut::<UiState>().recording);
@@ -179,7 +189,7 @@ pub(crate) fn resync(cx: &mut App) {
 pub(crate) fn on_event(event: &TaskEvent, cx: &mut App) {
     match event {
         TaskEvent::RecordingCountdown { seconds_left, area, .. } => countdown(*seconds_left, *area, cx),
-        TaskEvent::RecordingStarted { area, show_border, .. } => start(*area, *show_border, cx),
+        TaskEvent::RecordingStarted { area, show_border, hide_bar_in_video, .. } => start(*area, *show_border, *hide_bar_in_video, cx),
         TaskEvent::RecordingFinishing { .. } => update(cx, |b| b.saving = true),
         TaskEvent::RecordingTick { elapsed_secs, .. } => update(cx, |b| b.elapsed = *elapsed_secs),
         TaskEvent::RecordingPaused { .. } => update(cx, |b| b.paused = true),
@@ -257,45 +267,134 @@ fn open_scale(cx: &mut App) -> f32 {
     cx.windows().into_iter().find_map(|w| w.update(cx, |_, window, _| window.scale_factor()).ok()).unwrap_or(1.0)
 }
 
-/// `border` is the started task's own setting (a workflow can override the defaults).
-fn start(area: PhysRect, border: bool, cx: &mut App) {
+/// `border` and `hide_in_video` are the started task's own settings (a workflow can override the defaults).
+fn start(area: PhysRect, border: bool, hide_in_video: bool, cx: &mut App) {
     // A second start for the same recording (its area was clipped to one monitor) replaces the bar
     // and border, so every window this recording opened is closed first. Its clock and pause carry over.
     let (elapsed, paused) = current_bar(cx).map_or((0, false), |b| (b.elapsed, b.paused));
     close_all(cx);
     let scale = open_scale(cx);
-    let bar = Bar { elapsed, paused, area, border, saving: false, border_scale: None, placed_scale: scale, moves: 0, wanted_y: None };
+    let bar = Bar {
+        elapsed,
+        paused,
+        area,
+        border,
+        saving: false,
+        border_scale: None,
+        placed_scale: scale,
+        moves: 0,
+        elsewhere: false,
+        hide_in_video,
+        excluded: (cx.global::<UiState>().services.excludes_from_capture)(),
+        wanted_y: None,
+    };
     open_bar(bar, cx);
 }
 
 /// Keeps a recording window (bar, border, countdown) out of the video where the OS can: on Windows
-/// a full-screen recording would otherwise hold the bar, which then sits inside the area.
-/// Elsewhere the windows stay outside the area, as placed.
-fn exclude_from_capture(window: &mut gpui::Window, cx: &mut App) {
+/// and KDE Plasma a full-screen recording would otherwise hold the bar, which then sits inside the
+/// area. Elsewhere the bar is placed outside the area (`outside`), as the border always is.
+/// Whether it is left out.
+fn exclude_from_capture(window: &mut gpui::Window, cx: &mut App) -> bool {
     let native = cx.global::<UiState>().services.native_window.clone();
-    native(window, crate::runtime::NativeWindow::ExcludeFromCapture);
+    native(window, crate::runtime::NativeWindow::ExcludeFromCapture)
+}
+
+/// Where the bar goes when it must stay off the area itself.
+enum Spot {
+    /// Off the area. With the scale that places the area, where it is known for sure (Wayland).
+    Off { place: Place, display: gpui::DisplayId, elsewhere: bool, scale: f32 },
+    /// No room anywhere: the bar would be in the video.
+    NoRoom { scale: f32 },
+    /// The screens cannot be told, so neither can that.
+    Unknown,
+}
+
+/// The bar's place off the recorded area. `scale` as in `bar_bounds`; on Wayland the compositor's own
+/// layout is used instead, as GPUI's displays are off where an output is scaled.
+fn outside(area: PhysRect, scale: f32, cx: &App) -> Spot {
+    use crate::presenters::monitor_placement::{Rect, bar_outside, home_screen, wayland_scale};
+    let as_rect = |b: Bounds<gpui::Pixels>| Rect {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        w: f32::from(b.size.width),
+        h: f32::from(b.size.height),
+    };
+    let displays = cx.displays();
+    // Each display's whole and free part.
+    let (a, scale, screens) = if is_wayland() {
+        let outputs = cx.global::<UiState>().services.wayland_outputs.as_ref().map(|read| read()).unwrap_or_default();
+        let id = |uuid| displays.iter().find(|d| d.uuid().is_ok_and(|u| u.as_u128() == uuid)).map(|d| d.id());
+        // One GPUI has no display for (just plugged in) cannot take the bar.
+        let screens: Vec<_> = outputs.iter().filter_map(|o| Some((id(o.display)?, o.bounds(), o.bounds()))).collect();
+        let scale = wayland_scale(&outputs);
+        (as_rect(logical_from(area, scale, None)), scale, screens)
+    } else {
+        let screens = displays.iter().map(|d| (d.id(), as_rect(d.bounds()), as_rect(d.visible_bounds()))).collect();
+        (as_rect(logical(area, scale, cx)), scale, screens)
+    };
+    let whole: Vec<Rect> = screens.iter().map(|s| s.1).collect();
+    let Some(home) = home_screen(a, &whole) else { return Spot::Unknown };
+    let others: Vec<usize> = (0..screens.len()).filter(|i| *i != home).collect();
+    let free: Vec<Rect> = others.iter().map(|i| screens[*i].2).collect();
+    // Room for the frame too: the bar then is off the area whether or not it gets one.
+    let (frame, gap) = if is_wayland() { (2.0 * WAYLAND_FRAME, 4.0) } else { (0.0, 8.0) };
+    let bar = (BAR_SIZE.0 + frame, BAR_SIZE.1 + frame);
+    let Some((other, spot)) = bar_outside(a, bar, gap, BAR_MARGIN, screens[home].2, &free) else { return Spot::NoRoom { scale } };
+    let (display, bounds, _) = screens[other.map_or(home, |i| others[i])];
+    // A layer surface is placed from its display's origin.
+    let spot = if is_wayland() { Rect { x: spot.x - bounds.x, y: spot.y - bounds.y, ..spot } } else { spot };
+    Spot::Off { place: Place::At(crate::placement::bounds(spot)), display, elsewhere: other.is_some(), scale }
 }
 
 /// Opens the bar for `state`, in place of any bar already open.
 fn open_bar(mut state: Bar, cx: &mut App) {
+    if let Some(old) = cx.global_mut::<UiState>().recording.bar.take() {
+        let _ = old.update(cx, |_, window, _| window.remove_window());
+    }
     let bar = size(px(BAR_SIZE.0), px(BAR_SIZE.1));
-    let place = if is_wayland() { Place::BottomCenter } else { Place::At(bar_bounds(state.area, state.placed_scale, bar, cx)) };
+    let spot = if state.excluded { Spot::Unknown } else { outside(state.area, state.placed_scale, cx) };
+    // Elsewhere than on Wayland the scale is only known from the bar's first render, which checks this.
+    if is_wayland()
+        && state.hide_in_video
+        && let Spot::NoRoom { scale } = spot
+    {
+        if state.border {
+            place_border(state, scale, cx);
+        }
+        return;
+    }
+    let inside = if is_wayland() { Place::BottomCenter } else { Place::At(bar_bounds(state.area, state.placed_scale, bar, cx)) };
+    let (place, off_display) = match spot {
+        Spot::Off { place, display, elsewhere, scale } => {
+            (state.elsewhere, state.placed_scale) = (elsewhere, scale);
+            (place, Some(display))
+        }
+        Spot::NoRoom { .. } | Spot::Unknown => {
+            state.elsewhere = false;
+            (inside, None)
+        }
+    };
     state.wanted_y = match place {
         Place::At(bounds) => Some(bounds.origin.y),
         _ => None,
     };
-    if let Some(old) = cx.global_mut::<UiState>().recording.bar.take() {
-        let _ = old.update(cx, |_, window, _| window.remove_window());
-    }
     // On the area's monitor (on Wayland the compositor would pick one).
-    let display = crate::placement::display_at(cx, logical(state.area, state.placed_scale, cx)).map(|d| d.id());
+    let display = off_display.or_else(|| crate::placement::display_at(cx, logical(state.area, state.placed_scale, cx)).map(|d| d.id()));
+    let mut left_out = false;
     if let Ok(handle) = crate::popup::open(popup_on(place, bar, display, cx), cx, |window, cx| {
-        exclude_from_capture(window, cx);
+        // Not asked again where it was refused: the answer may take a moment.
+        left_out = state.excluded && exclude_from_capture(window, cx);
         let view = cx.new(|_| state);
         // The view is rounded: keep the root's square theme background out of the corners.
         cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
     }) {
         cx.global_mut::<UiState>().recording.bar = Some(handle.into());
+        // The system refused after all: the bar must stay off the area.
+        if state.excluded && !left_out {
+            state.excluded = false;
+            open_bar(state, cx);
+        }
     }
 }
 
@@ -336,9 +435,6 @@ enum Paint {
 /// Four thin windows just outside the area, so the border never appears in the recording. Any
 /// border from an earlier placement is closed first. `bar` is the bar's state at `scale`.
 fn place_border(bar: Bar, scale: f32, cx: &mut App) {
-    if cx.global::<UiState>().recording.bar.is_none() {
-        return;
-    }
     for h in std::mem::take(&mut cx.global_mut::<UiState>().recording.border) {
         let _ = h.update(cx, |_, window, _| window.remove_window());
     }
@@ -382,7 +478,9 @@ fn place_border(bar: Bar, scale: f32, cx: &mut App) {
         let b = Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) };
         // `popup_on` finds the display a strip lies on where none is given.
         if let Ok(handle) = crate::popup::open(popup_on(Place::At(b), b.size, wayland_display, cx), cx, |window, cx| {
-            exclude_from_capture(window, cx);
+            if bar.excluded {
+                exclude_from_capture(window, cx);
+            }
             cx.new(|_| BorderStrip { paint, edge, thickness: t })
         }) {
             strips.push(handle.into());
@@ -390,8 +488,8 @@ fn place_border(bar: Bar, scale: f32, cx: &mut App) {
     }
     cx.global_mut::<UiState>().recording.border = strips;
     // The transparent part of the bottom strip covers the bar and would take its clicks, so the
-    // bar is opened again, above the strips.
-    if cfg!(windows) {
+    // bar is opened again, above the strips. Not a hidden bar.
+    if cfg!(windows) && cx.global::<UiState>().recording.bar.is_some() {
         open_bar(bar, cx);
     }
 }
@@ -447,11 +545,12 @@ impl Render for Countdown {
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = window.scale_factor();
+        let scale = if self.elsewhere { self.placed_scale } else { window.scale_factor() };
         if let Some(wanted_y) = self.wanted_y.take() {
             crate::popup::observe(window, wanted_y);
         }
         // The bar landed on a display with another scale than its position assumed: place it again.
+        // Not on Wayland, where the place does not come from this scale.
         if !is_wayland() && (scale - self.placed_scale).abs() > 0.01 && self.moves < 2 {
             let again = Bar { border_scale: None, placed_scale: scale, moves: self.moves + 1, ..*self };
             // Only while the recording still has its bar: a stop before the deferred run closed it.
@@ -460,10 +559,27 @@ impl Render for Bar {
                     open_bar(again, cx);
                 }
             });
+        } else if self.hide_in_video && !is_wayland() && !self.excluded && matches!(outside(self.area, scale, cx), Spot::NoRoom { .. }) {
+            let (bar, handle) = (*self, window.window_handle());
+            // Only this bar, if it is still the one: another may have replaced it by then.
+            cx.defer(move |cx| {
+                if cx.global::<UiState>().recording.bar != Some(handle) {
+                    return;
+                }
+                cx.global_mut::<UiState>().recording.bar = None;
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                if bar.border {
+                    place_border(bar, scale, cx);
+                }
+            });
         } else if self.border && self.border_scale != Some(scale) {
             self.border_scale = Some(scale);
             let bar = *self;
-            cx.defer(move |cx| place_border(bar, scale, cx));
+            cx.defer(move |cx| {
+                if cx.global::<UiState>().recording.bar.is_some() {
+                    place_border(bar, scale, cx);
+                }
+            });
         }
         let app = cx.global::<UiState>().services.app.clone();
         let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());

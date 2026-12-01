@@ -17,6 +17,12 @@ pub fn layout() -> Result<Vec<OutputLayout>, PortError> {
     Ok(conn.get_all_outputs().iter().map(to_layout).collect())
 }
 
+/// Each output's name, logical rect and mode in pixels; empty when they cannot be read.
+pub fn outputs() -> Vec<(String, PhysRect, (u32, u32))> {
+    let Ok(conn) = WayshotConnection::new() else { return Vec::new() };
+    conn.get_all_outputs().iter().map(|o| (o.name.clone(), to_layout(o).logical, (o.physical_size.width, o.physical_size.height))).collect()
+}
+
 /// Starts reading the outputs' layout on the blocking pool. A capture starts it first and awaits it
 /// once it has its picture, so the Wayland round trip runs while the compositor takes the picture
 /// instead of after it. It is read fresh every time: a layout kept from an earlier capture could not

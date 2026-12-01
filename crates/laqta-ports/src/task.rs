@@ -209,6 +209,8 @@ pub enum TaskEvent {
         area: laqta_domain::geometry::PhysRect,
         /// Whether to draw the border around `area`: the started task's own setting, not the defaults.
         show_border: bool,
+        /// Whether to show no bar where it would be in the video; the started task's own setting too.
+        hide_bar_in_video: bool,
     },
     RecordingPaused {
         id: TaskId,

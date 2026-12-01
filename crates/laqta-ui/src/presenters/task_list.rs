@@ -341,7 +341,12 @@ mod tests {
             area: laqta_domain::geometry::PhysRect { x: 0, y: 0, width: 10, height: 10 },
         });
         assert_eq!(list.rows()[0].status, TaskStatus::Preparing);
-        list.apply(&TaskEvent::RecordingStarted { id, area: laqta_domain::geometry::PhysRect::default(), show_border: true });
+        list.apply(&TaskEvent::RecordingStarted {
+            id,
+            area: laqta_domain::geometry::PhysRect::default(),
+            show_border: true,
+            hide_bar_in_video: false,
+        });
         list.apply(&TaskEvent::RecordingTick { id, elapsed_secs: 65 });
         assert_eq!((list.rows()[0].status, list.rows()[0].detail.as_str()), (TaskStatus::Working, "Recording 1:05"));
         assert!(list.is_running());

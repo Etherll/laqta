@@ -96,7 +96,7 @@ pub(crate) fn snipping_takes_print_screen() -> bool {
 
 /// The Windows build number from `HKLM`, or 0 when it cannot be read.
 #[cfg(windows)]
-fn windows_build() -> u32 {
+pub(crate) fn windows_build() -> u32 {
     RegKey::open(HKEY_LOCAL_MACHINE, BUILD_KEY, KEY_READ)
         .ok()
         .flatten()

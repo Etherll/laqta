@@ -196,6 +196,77 @@ pub fn chrome_owner(slots: &[Slot], cursor: (i32, i32), selection: Option<PhysRe
     holding(i64::from(cursor.0), i64::from(cursor.1)).or(usable.first().copied()).unwrap_or(0)
 }
 
+/// A Wayland output as the compositor lays it out. GPUI does not know that layout: it has a display's
+/// size from its mode and whole-number buffer scale, and its position from `wl_output.geometry`, which
+/// wlroots compositors leave at 0,0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaylandOutput {
+    /// The UUID GPUI gives the output's display, made from the output's name.
+    pub display: u128,
+    pub logical: PhysRect,
+    /// The mode in pixels, rotated or not.
+    pub mode: (u32, u32),
+}
+
+impl WaylandOutput {
+    fn scale(&self) -> f32 {
+        let long = |(w, h): (u32, u32)| w.max(h) as f32;
+        let logical = long((self.logical.width, self.logical.height));
+        if logical > 0.0 && long(self.mode) > 0.0 { long(self.mode) / logical } else { 1.0 }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        let r = self.logical;
+        Rect { x: r.x as f32, y: r.y as f32, w: r.width as f32, h: r.height as f32 }
+    }
+}
+
+/// Physical pixels per logical one in Laqta's desktop on Wayland: the largest scale of any output.
+pub fn wayland_scale(outputs: &[WaylandOutput]) -> f32 {
+    outputs.iter().map(WaylandOutput::scale).reduce(f32::max).unwrap_or(1.0)
+}
+
+/// The index of the screen holding the area's centre, else of the one it covers most.
+pub fn home_screen(area: Rect, screens: &[Rect]) -> Option<usize> {
+    let (cx, cy) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+    let covered = |s: &Rect| {
+        let w = s.right().min(area.right()) - s.x.max(area.x);
+        let h = s.bottom().min(area.bottom()) - s.y.max(area.y);
+        if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+    };
+    screens.iter().position(|s| cx >= s.x && cx < s.right() && cy >= s.y && cy < s.bottom()).or_else(|| {
+        let most = screens.iter().enumerate().max_by(|(_, a), (_, b)| covered(a).total_cmp(&covered(b)))?;
+        (covered(most.1) > 0.0).then_some(most.0)
+    })
+}
+
+/// Where the recording bar goes so that it is not in the recorded picture, for a system that cannot
+/// leave a window out of a capture: below the area, above it, right or left of it on `home`, else
+/// bottom middle of another screen the area does not touch. With it comes that screen's index in
+/// `others` (none: on `home`). Nothing when the area leaves no room. One logical space throughout.
+pub fn bar_outside(area: Rect, bar: (f32, f32), gap: f32, margin: f32, home: Rect, others: &[Rect]) -> Option<(Option<usize>, Rect)> {
+    let (w, h) = bar;
+    let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+    let fits = |r: &Rect| r.x >= home.x && r.y >= home.y && r.right() <= home.right() && r.bottom() <= home.bottom() && !overlaps(*r, area);
+    let x = area.x.min(home.right() - w).max(home.x);
+    let y = (area.bottom() - h).min(home.bottom() - h).max(home.y);
+    let beside = [
+        Rect { x, y: area.bottom() + gap, w, h },
+        Rect { x, y: area.y - gap - h, w, h },
+        Rect { x: area.right() + gap, y, w, h },
+        Rect { x: area.x - gap - w, y, w, h },
+    ];
+    if let Some(r) = beside.into_iter().find(fits) {
+        return Some((None, r));
+    }
+    others
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.w >= w && s.h >= h + margin && !overlaps(**s, area))
+        .map(|(i, s)| (Some(i), Rect { x: s.x + (s.w - w) / 2.0, y: s.bottom() - h - margin, w, h }))
+        .next()
+}
+
 /// Which side of a recording area a border strip runs along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -410,6 +481,57 @@ mod tests {
     /// Two monitors side by side, logical pixels.
     fn side_by_side() -> Vec<Rect> {
         vec![rect(0.0, 0.0, 1920.0, 1080.0), rect(1920.0, 0.0, 1920.0, 1080.0)]
+    }
+
+    #[test]
+    fn the_wayland_scale_is_the_largest_output_scale() {
+        // A 4K output at 1.5, then a 1080p one at 1 that is rotated.
+        let large = WaylandOutput { display: 1, logical: phys(0, 0, 2560, 1440), mode: (3840, 2160) };
+        let rotated = WaylandOutput { display: 2, logical: phys(2560, 0, 1080, 1920), mode: (1920, 1080) };
+        assert_eq!(wayland_scale(&[rotated, large]), 1.5);
+        assert_eq!(wayland_scale(&[rotated]), 1.0);
+        assert_eq!(wayland_scale(&[WaylandOutput { mode: (0, 0), ..large }]), 1.0);
+        assert_eq!(wayland_scale(&[]), 1.0);
+        assert_eq!(large.bounds(), rect(0.0, 0.0, 2560.0, 1440.0));
+    }
+
+    #[test]
+    fn the_home_screen_holds_the_centre_or_most_of_the_area() {
+        let screens = [rect(0.0, 0.0, 1920.0, 1080.0), rect(1920.0, 0.0, 1280.0, 720.0)];
+        assert_eq!(home_screen(rect(2000.0, 10.0, 100.0, 100.0), &screens), Some(1));
+        // The centre is below the smaller screen.
+        assert_eq!(home_screen(rect(1800.0, 600.0, 900.0, 480.0), &screens), Some(1));
+        assert_eq!(home_screen(rect(5000.0, 0.0, 100.0, 100.0), &screens), None);
+    }
+
+    const BAR: (f32, f32) = (360.0, 44.0);
+
+    fn outside(area: Rect, others: &[Rect]) -> Option<(Option<usize>, Rect)> {
+        bar_outside(area, BAR, 8.0, 48.0, rect(0.0, 0.0, 1920.0, 1080.0), others)
+    }
+
+    #[test]
+    fn the_bar_goes_below_above_or_beside_the_area() {
+        assert_eq!(outside(rect(100.0, 200.0, 800.0, 600.0), &[]), Some((None, rect(100.0, 808.0, 360.0, 44.0))));
+        // No room below.
+        assert_eq!(outside(rect(100.0, 200.0, 800.0, 880.0), &[]), Some((None, rect(100.0, 148.0, 360.0, 44.0))));
+        // Full height: right of it, then left of it.
+        assert_eq!(outside(rect(0.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(808.0, 1036.0, 360.0, 44.0))));
+        assert_eq!(outside(rect(1120.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(752.0, 1036.0, 360.0, 44.0))));
+        // Kept on screen at the right edge.
+        assert_eq!(outside(rect(1800.0, 200.0, 120.0, 100.0), &[]), Some((None, rect(1560.0, 308.0, 360.0, 44.0))));
+    }
+
+    #[test]
+    fn the_bar_of_a_full_screen_goes_to_a_screen_the_area_does_not_touch() {
+        let full = rect(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(outside(full, &[]), None);
+        assert_eq!(outside(full, &[rect(1920.0, 0.0, 1280.0, 720.0)]), Some((Some(0), rect(2380.0, 628.0, 360.0, 44.0))));
+        // Too small to hold it, then one left of the recorded one.
+        let others = [rect(1920.0, 0.0, 300.0, 300.0), rect(-1920.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(outside(full, &others), Some((Some(1), rect(-1140.0, 988.0, 360.0, 44.0))));
+        // The area covers both screens.
+        assert_eq!(outside(rect(0.0, 0.0, 3840.0, 1080.0), &[rect(1920.0, 0.0, 1920.0, 1080.0)]), None);
     }
 
     fn sides(strips: &[Strip]) -> Vec<Side> {

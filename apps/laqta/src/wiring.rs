@@ -329,7 +329,8 @@ fn installed_with(args: &crate::cli::Args, exe: &std::path::Path, default: &std:
     !args.sandbox && !args.portable && laqta_library::data_dir(Some(exe), default.to_owned()) == default
 }
 
-/// Hands a GPUI window's native handle to the Windows or macOS adapter. A platform answers false
+/// Hands a GPUI window's native handle to the Windows or macOS adapter (the Linux one finds its
+/// windows by process). A platform answers false
 /// to a call it does not need.
 fn native_window(window: &gpui::Window, what: laqta_ui::NativeWindow) -> bool {
     #[cfg(windows)]
@@ -347,7 +348,7 @@ fn native_window(window: &gpui::Window, what: laqta_ui::NativeWindow) -> bool {
                 NativeWindow::CoverScreen => return false,
                 NativeWindow::RememberForeground => laqta_platform_windows::remember_foreground(),
                 NativeWindow::RestoreForeground => laqta_platform_windows::restore_foreground(),
-                // False before Windows 10 2004, which has no exclude-from-capture affinity.
+                // False before Windows 10 2004 and in a Remote Desktop session.
                 NativeWindow::ExcludeFromCapture => return laqta_platform_windows::exclude_from_capture(hwnd),
             }
             return true;
@@ -363,8 +364,59 @@ fn native_window(window: &gpui::Window, what: laqta_ui::NativeWindow) -> bool {
             return laqta_platform_macos::cover_screen(appkit.ns_view);
         }
     }
+    // The stream's filter does it.
+    #[cfg(target_os = "macos")]
+    if what == laqta_ui::NativeWindow::ExcludeFromCapture {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if what == laqta_ui::NativeWindow::ExcludeFromCapture {
+        return laqta_platform_linux::exclude_from_capture();
+    }
     let _ = (window, what);
     false
+}
+
+/// Whether a recording leaves the recording windows out on this system.
+fn excludes_from_capture() -> bool {
+    #[cfg(windows)]
+    {
+        laqta_platform_windows::excludes_from_capture()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        laqta_platform_linux::excludes_from_capture()
+    }
+    // The stream's filter leaves every window of this process out.
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// The compositor's output layout, in a Wayland session.
+fn wayland_outputs() -> Option<laqta_ui::WaylandOutputsHook> {
+    #[cfg(target_os = "linux")]
+    if laqta_platform_linux::Session::detect() == Some(laqta_platform_linux::Session::Wayland) {
+        use laqta_ui::presenters::monitor_placement::WaylandOutput;
+        return Some(Arc::new(|| {
+            let outputs = laqta_platform_linux::wayland_outputs();
+            outputs
+                .into_iter()
+                .map(|(name, logical, mode)| WaylandOutput {
+                    // As GPUI makes it (`WaylandDisplay::uuid`).
+                    display: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes()).as_u128(),
+                    logical,
+                    mode,
+                })
+                .collect()
+        }));
+    }
+    None
 }
 
 /// The platform's mapping from physical to logical desktop pixels, where it has one (macOS, and
@@ -1568,6 +1620,8 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             secrets: platform.secrets.clone(),
             prompt: Arc::new(ui.clone()),
             native_window: Arc::new(native_window),
+            excludes_from_capture: Arc::new(excludes_from_capture),
+            wayland_outputs: wayland_outputs(),
             logical_rect: logical_rect(),
             permissions: permissions(),
             fonts: fonts.clone(),

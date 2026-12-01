@@ -262,7 +262,12 @@ impl App {
         }
         // This closes the countdown window, so it goes before the stream opens: the countdown must be gone before the
         // first frame is captured.
-        self.emit(TaskEvent::RecordingStarted { id, area: rect, show_border: ts.recording.show_border });
+        self.emit(TaskEvent::RecordingStarted {
+            id,
+            area: rect,
+            show_border: ts.recording.show_border,
+            hide_bar_in_video: ts.recording.hide_bar_in_video,
+        });
         // The output is prepared before the stream opens, so no error path below drops an open stream.
         let dir = self.settings.get().screenshots_dir_for(&ts);
         let output =
@@ -330,7 +335,12 @@ impl App {
                     reason: "The area spans more than one monitor, so only the part on the largest one is recorded.".to_owned(),
                 });
                 // The bar and border follow the area that is recorded, not the one that was asked for.
-                self.emit(TaskEvent::RecordingStarted { id, area: part, show_border: ts.recording.show_border });
+                self.emit(TaskEvent::RecordingStarted {
+                    id,
+                    area: part,
+                    show_border: ts.recording.show_border,
+                    hide_bar_in_video: ts.recording.hide_bar_in_video,
+                });
                 part
             }
             None => rect,

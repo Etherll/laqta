@@ -27,6 +27,8 @@ pub use autostart::appimage;
 pub use secrets::SecretServiceStore;
 pub use session::Session;
 pub use sound::play_sound;
+pub use wayland::capture_wayshot::outputs as wayland_outputs;
+pub use wayland::exclude_kwin::{exclude_from_capture, excludes_from_capture};
 
 /// Every port Linux provides, for the session `main` detected.
 #[allow(missing_debug_implementations)]

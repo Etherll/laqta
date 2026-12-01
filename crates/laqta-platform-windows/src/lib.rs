@@ -282,13 +282,28 @@ mod imp {
         }
     }
 
+    /// Whether a window may be left out of captures. Windows before 10 2004 (build 19041) takes
+    /// `WDA_EXCLUDEFROMCAPTURE` as `WDA_MONITOR`: a black box in the video instead of the bar. And a Remote
+    /// Desktop session is itself a capture, so the person in it would not see the bar.
+    pub fn excludes_from_capture() -> bool {
+        use std::sync::OnceLock;
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        static BUILD: OnceLock<u32> = OnceLock::new();
+        // SAFETY: a plain Win32 call without pointers.
+        let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+        !remote && *BUILD.get_or_init(crate::print_screen::windows_build) >= 19041
+    }
+
     /// Leaves the window `hwnd` out of screen captures and recordings (`WDA_EXCLUDEFROMCAPTURE`), so the
-    /// recording bar and its border never end up in the video. Windows 10 2004 or later; on an older
-    /// system the call fails and the window stays visible to captures: it returns whether the exclusion took
-    /// effect. Call it on the thread that owns the window.
+    /// recording bar and its border never end up in the video. Where `excludes_from_capture` is false the
+    /// window is left as it is. Returns whether the exclusion took effect. Call it on the thread that owns
+    /// the window.
     pub fn exclude_from_capture(hwnd: isize) -> bool {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+        if !excludes_from_capture() {
+            return false;
+        }
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         // SAFETY: a plain Win32 call; a handle that is no longer a window makes it fail, which is reported as false.
         unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
