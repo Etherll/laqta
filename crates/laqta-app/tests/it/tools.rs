@@ -523,6 +523,7 @@ fn a_bad_file_does_not_stop_the_batch() {
 
             let error = convert_files(&h.ports, &[one, bad, two], ImageFormat::Jpeg, 80, dir.path()).await.unwrap_err().to_string();
             assert!(error.contains("saved 2 of 3. bad.png: "), "{error}");
+            assert!(["one.jpg", "two.jpg"].iter().all(|name| error.contains(name)), "{error}");
             assert!(dir.path().join("one.jpg").exists() && dir.path().join("two.jpg").exists());
         })
     });

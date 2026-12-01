@@ -102,7 +102,12 @@ impl Batch {
         }
         let reasons: Vec<String> = self.failed.iter().map(|(name, error)| format!("{name}: {error}")).collect();
         let total = self.saved.len() + self.failed.len();
-        Err(AppError::Io(format!("saved {} of {total}. {}", self.saved.len(), reasons.join("; "))))
+        let mut report = format!("saved {} of {total}. {}", self.saved.len(), reasons.join("; "));
+        if !self.saved.is_empty() {
+            let saved: Vec<String> = self.saved.iter().map(|path| path.display().to_string()).collect();
+            report = format!("{report}\n\nSaved:\n{}", saved.join("\n"));
+        }
+        Err(AppError::Io(report))
     }
 }
 
