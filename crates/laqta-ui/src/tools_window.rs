@@ -355,9 +355,17 @@ impl ToolsWindow {
                         this.second = paths.into_iter().next();
                     } else {
                         this.files = paths;
-                        if this.kind == ToolKind::ImageViewer {
-                            this.run(cx);
-                        }
+                    }
+                    // The result shown is the last choice's.
+                    if !this.busy {
+                        this.output.clear();
+                        this.image = None;
+                        this.made = None;
+                        this.failed = false;
+                        this.note = None;
+                    }
+                    if !second && this.kind == ToolKind::ImageViewer {
+                        this.run(cx);
                     }
                     cx.notify();
                 });
