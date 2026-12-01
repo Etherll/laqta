@@ -170,7 +170,9 @@ fn item_labels(key: &str, len: usize) -> Vec<String> {
 }
 
 fn walk(value: &Value, path: Vec<Key>, label: String, key: &str, form: &mut Form) {
-    if let Some(selected) = size_mode(value) {
+    if key == "size_mode"
+        && let Some(selected) = size_mode(value)
+    {
         let kind = FieldKind::Choice { options: &SIZE_MODES, selected };
         form.fields.push(Field { path: path.clone(), label: label.clone(), kind });
         if value.is_string() {
@@ -262,9 +264,9 @@ pub fn set(effect: &Effect, path: &[Key], value: FieldValue) -> Option<Effect> {
             Key::Index(i) => slot.get_mut(*i)?,
         };
     }
-    *slot = match (size_mode(slot), value) {
-        (Some(_), FieldValue::Text(mode)) => new_size_mode(&mode)?,
-        (_, value) => to_json(value, slot),
+    *slot = match value {
+        FieldValue::Text(mode) if path == [Key::Name("size_mode".into())] => new_size_mode(&mode)?,
+        value => to_json(value, slot),
     };
     serde_json::from_value(root).ok()
 }
@@ -428,6 +430,13 @@ mod tests {
         let percent = set(&wider, &mode(&wider).path, FieldValue::Text("Percentage".into())).unwrap();
         assert!(matches!(percent, Effect::Draw(Draw::Image { size_mode: SizeMode::Percentage(p), .. }) if p == 100.0));
         assert_eq!(set(&percent, &mode(&percent).path, FieldValue::Text("DontResize".into())), Some(image));
+
+        // Text that reads like a mode stays text.
+        let text = Draw::defaults().into_iter().find(|d| matches!(d, Draw::Text { .. })).map(Effect::Draw).unwrap();
+        let field = form(&text).fields.into_iter().find(|f| f.label == "Text").unwrap();
+        let typed = set(&text, &field.path, FieldValue::Text("Absolute".into())).unwrap();
+        assert!(form(&typed).fields.iter().any(|f| f.kind == FieldKind::Text("Absolute".into())));
+        assert!(set(&typed, &field.path, FieldValue::Text("Absolute!".into())).is_some());
     }
 
     #[test]
