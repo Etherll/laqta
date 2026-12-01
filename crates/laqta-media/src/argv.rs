@@ -302,10 +302,11 @@ pub fn transcode_palette_args(spec: &TranscodeSpec, input: &Path, palette: &Path
     if let Some(start) = spec.start_secs {
         a.opt("-ss", seconds(start));
     }
-    a.flag(&["-i"]).push(input.to_string_lossy().into_owned());
+    // Before the input: after it, the length cuts the output, and the palette takes in the rest of the clip.
     if let Some(duration) = spec.duration_secs {
         a.opt("-t", seconds(duration));
     }
+    a.flag(&["-i"]).push(input.to_string_lossy().into_owned());
     a.opt("-vf", format!("{},palettegen=stats_mode=diff", gif_prefilter(spec)));
     a.flag(&["-update", "1"]).push(palette.to_string_lossy().into_owned());
     a.finish()
@@ -2135,7 +2136,7 @@ mod tests {
         };
         let palette = transcode_palette_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"));
         assert!(
-            seq(&palette, &["-ss", "1.500", "-i", "/in.mp4", "-t", "3.000", "-vf", "scale=480:-2,fps=10,palettegen=stats_mode=diff"]),
+            seq(&palette, &["-ss", "1.500", "-t", "3.000", "-i", "/in.mp4", "-vf", "scale=480:-2,fps=10,palettegen=stats_mode=diff"]),
             "{palette:?}"
         );
         let gif = transcode_gif_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"), Path::new("/out.gif"));
