@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError};
 
 use laqta_domain::Action;
 use laqta_domain::settings::WatchFolder;
-use laqta_ports::WatchCallback;
+use laqta_ports::{Toast, WatchCallback};
 
 use crate::dispatcher::{ActionInput, App};
 use crate::files;
@@ -28,6 +28,7 @@ impl App {
             // (an "Inbox" inside the screenshots folder) is.
             if saves_into(&folder.folder, &outputs, &subfolder_patterns(&settings)) {
                 tracing::warn!(folder = %folder.folder.display(), "watch folder skipped: it is a screenshots folder");
+                self.watch_notice("Folder not watched", &folder.folder, "captures are saved there");
                 continue;
             }
             if let Some(same) = running.iter().position(|(watched, _)| watched == folder) {
@@ -37,8 +38,21 @@ impl App {
             let on_file = self.watch_callback(folder.clone());
             match self.ports.watcher.watch(&folder.folder, folder.include_subfolders, on_file) {
                 Ok(handle) => watches.push((folder.clone(), handle)),
-                Err(error) => tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started"),
+                Err(error) => {
+                    tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started");
+                    self.watch_notice("Folder not watched", &folder.folder, &error.to_string());
+                }
             }
+        }
+    }
+
+    /// Tells the user what a watch does not do: nobody looks at the app when it happens.
+    fn watch_notice(&self, title: &str, path: &Path, why: &str) {
+        let options = self.settings.get().defaults.general.toast.clone();
+        let body = format!("{}: {why}", path.display());
+        if let Err(error) = self.ports.notifier.toast(Toast { title: title.to_owned(), body, image: None, path: None, url: None, options })
+        {
+            tracing::warn!(%error, "the watch folder notice was not shown");
         }
     }
 
@@ -83,6 +97,7 @@ impl App {
                 Ok(moved) => moved,
                 Err(error) => {
                     tracing::warn!(file = %path.display(), %error, "watched file not moved");
+                    self.watch_notice("File not uploaded", &path, &format!("it could not be moved to the screenshots folder: {error}"));
                     return;
                 }
             }
