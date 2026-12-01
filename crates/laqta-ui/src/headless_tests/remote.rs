@@ -1,8 +1,8 @@
-//! The remote storage window: which files it lists.
+//! The remote storage window: what it asks before it deletes, and whose files it lists.
 
 use std::sync::{Arc, Mutex};
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use laqta_ports::{BoxFuture, PortError, RemoteEntry, RemoteStorage};
 
 use super::{QueuedSpawner, install, services};
@@ -56,6 +56,21 @@ fn draw(vcx: &mut VisualTestContext) {
     vcx.run_until_parked();
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn delete_asks_first(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::default());
+    let (mut vcx, _dir) = open(cx, store.clone());
+    for (answer, deleted) in [("Cancel", 0), ("Delete", 1)] {
+        let button = vcx.debug_bounds("rm-0").expect("the row's Delete");
+        vcx.simulate_click(button.center(), Modifiers::default());
+        draw(&mut vcx);
+        assert!(vcx.has_pending_prompt());
+        vcx.simulate_prompt_answer(answer);
+        draw(&mut vcx);
+        assert_eq!(store.deleted.lock().unwrap().len(), deleted, "{answer}");
+    }
 }
 
 #[gpui::test]

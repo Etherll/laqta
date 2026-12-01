@@ -222,6 +222,28 @@ impl RemoteWindow {
         self.run("Rename", async move { store.rename(entry.path, to).await.map(|()| "Renamed.".into()).map_err(|e| e.to_string()) }, cx);
     }
 
+    fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("Delete “{}”?", entry.name);
+        let detail = if entry.is_dir {
+            "The folder is deleted from the server. This can't be undone."
+        } else {
+            "The file is deleted from the server. This can't be undone."
+        };
+        let account = self.current;
+        let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(detail), &["Delete", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.current == account {
+                    this.delete(entry, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn delete(&mut self, entry: RemoteEntry, cx: &mut Context<Self>) {
         let Some(store) = self.store() else { return };
         self.run("Delete", async move { store.delete(entry.path).await.map(|()| "Deleted.".into()).map_err(|e| e.to_string()) }, cx);
@@ -378,7 +400,7 @@ impl Render for RemoteWindow {
                         .xsmall()
                         .ghost()
                         .debug_selector(move || format!("rm-{i}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete(del.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete(del.clone(), window, cx))),
                 );
             list = list.child(row);
         }
