@@ -1526,7 +1526,11 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         }
     }
 
-    app.start_watch_folders();
+    {
+        // It lists the folders' files, so it doesn't hold up the window.
+        let (app, blocking) = (app.clone(), spawner.clone());
+        spawner.spawn(Box::pin(async move { blocking.run_blocking(Box::new(move || app.start_watch_folders())).await }));
+    }
 
     // Startup requests run in order. `-autoclose` quits once they and the tasks they started are done.
     // Without `-silent`, a plain start opens the main window.
