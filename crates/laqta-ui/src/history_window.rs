@@ -64,6 +64,8 @@ struct HistoryWindow {
     more: bool,
     /// Counts queries, so only the newest one fills the list when an older one answers late.
     reloads: u64,
+    /// The task list's count of library changes at the last reload.
+    library_generation: u64,
     error: Option<String>,
     /// History is turned off in Settings: nothing to load, and nothing failed.
     off: bool,
@@ -99,6 +101,16 @@ impl HistoryWindow {
         })
         .detach();
         crate::vanish::restore_on_activation(window, cx).detach();
+        let tasks = cx.global::<UiState>().tasks.clone();
+        let library_generation = tasks.read(cx).library_generation();
+        cx.observe(&tasks, |this, tasks, cx| {
+            let generation = tasks.read(cx).library_generation();
+            if generation != this.library_generation {
+                this.library_generation = generation;
+                this.reload(cx);
+            }
+        })
+        .detach();
         let mut this = HistoryWindow {
             search,
             tags,
@@ -110,6 +122,7 @@ impl HistoryWindow {
             rows: Vec::new(),
             more: false,
             reloads: 0,
+            library_generation,
             error: None,
             off: false,
             loaded: false,
