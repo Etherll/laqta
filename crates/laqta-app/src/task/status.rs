@@ -78,7 +78,36 @@ pub(super) struct Jobs {
 
 struct Entry {
     running: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
+}
+
+/// Whether a job was asked to stop.
+#[derive(Default)]
+pub(super) struct StopFlag {
+    set: AtomicBool,
+    waiting: Mutex<Vec<oneshot::Sender<()>>>,
+}
+
+impl StopFlag {
+    pub(super) fn is_set(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        for waiter in self.waiting.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Ends when the stop is asked for.
+    pub(super) async fn wait(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
+        if !self.is_set() {
+            let _ = rx.await;
+        }
+    }
 }
 
 /// What a stop request found.
@@ -86,7 +115,7 @@ pub(super) enum Stop {
     Unknown,
     /// Still waiting for a capture slot. It is removed, so it never runs.
     Queued,
-    /// Running. Its flag is set, and it stops at its next checkpoint.
+    /// Running. Its flag is set, and it stops at its next checkpoint, or in the middle of its upload.
     Running,
 }
 
@@ -96,7 +125,7 @@ impl Jobs {
     }
 
     pub(super) fn add(&self, id: TaskId) {
-        self.lock().insert(id, Entry { running: false, stop: Arc::new(AtomicBool::new(false)) });
+        self.lock().insert(id, Entry { running: false, stop: Arc::default() });
     }
 
     pub(super) fn contains(&self, id: TaskId) -> bool {
@@ -104,7 +133,7 @@ impl Jobs {
     }
 
     /// Marks the job running and returns its stop flag. `None` if it was stopped while queued.
-    pub(super) fn start(&self, id: TaskId) -> Option<Arc<AtomicBool>> {
+    pub(super) fn start(&self, id: TaskId) -> Option<Arc<StopFlag>> {
         let mut entries = self.lock();
         let entry = entries.get_mut(&id)?;
         entry.running = true;
@@ -119,7 +148,7 @@ impl Jobs {
         let mut entries = self.lock();
         let Some(entry) = entries.get(&id) else { return Stop::Unknown };
         if entry.running {
-            entry.stop.store(true, Ordering::SeqCst);
+            entry.stop.set();
             return Stop::Running;
         }
         entries.remove(&id);

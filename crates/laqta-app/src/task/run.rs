@@ -23,6 +23,7 @@ use laqta_ports::{AppError, Clipboard, PortError, TaskEvent, TaskId, TaskStatus,
 
 use super::encode::{self, Encoded, Plan, Prepared};
 use super::save::{self, Outcome, SavedFile};
+use super::status::StopFlag;
 use super::upload::{self, Ended, Sent};
 use super::{CaptureImage, CaptureInfo, Context, compute};
 use crate::files;
@@ -37,14 +38,7 @@ pub(super) struct Halt;
 const QUICK_MENU: [&str; 7] = ["Save and copy", "Save", "Copy", "Upload", "Save and upload", "Annotate", "Cancel"];
 
 /// Runs one Capture job from `Preparing` to its last step.
-pub(super) async fn capture(
-    cx: Context,
-    id: TaskId,
-    input: CaptureImage,
-    settings: TaskSettings,
-    info: CaptureInfo,
-    stop: Arc<AtomicBool>,
-) {
+pub(super) async fn capture(cx: Context, id: TaskId, input: CaptureImage, settings: TaskSettings, info: CaptureInfo, stop: Arc<StopFlag>) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
     let mut job =
@@ -73,7 +67,7 @@ pub(super) struct Job {
     pub(super) id: TaskId,
     pub(super) settings: TaskSettings,
     pub(super) info: CaptureInfo,
-    pub(super) stop: Arc<AtomicBool>,
+    pub(super) stop: Arc<StopFlag>,
     /// The file this job wrote and later steps use. `DELETE_FILE` removes it when the job ends, whatever the outcome.
     pub(super) file: Option<PathBuf>,
     /// An upload already played the task-completed sound (`play_sound_after_upload`), so the end of
@@ -847,7 +841,7 @@ impl Job {
     /// Stops the job when a stop was requested. Emits `Stopping`, then `Stopped`. A saved file stays, unless
     /// `DELETE_FILE` is set: `finally` removes it.
     pub(super) fn checkpoint(&self) -> Step {
-        if !self.stop.load(Ordering::SeqCst) {
+        if !self.stop.is_set() {
             return Ok(());
         }
         self.cx.reporter.status(self.id, TaskStatus::Stopping);

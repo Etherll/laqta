@@ -19,7 +19,7 @@ use laqta_ports::fakes::{
 use laqta_ports::{AppError, BoxFuture, HostInfo, Spawner, TaskEvent, TaskId};
 use tempfile::TempDir;
 
-use super::{CaptureImage, CaptureInfo, Task, TaskJob};
+use super::{CaptureImage, CaptureInfo, Task, TaskJob, UploadSource};
 use crate::dispatcher::{Ports, SettingsCell};
 
 fn in_compute_pool<R: Send>(body: impl FnOnce() -> R + Send) -> R {
@@ -404,6 +404,54 @@ fn stop_after_save() {
         // The stop came after the save, so the file stays, and the steps after the checkpoint never ran.
         assert_eq!(png_size(&tmp.path().join("2026-11/Laqta_2026-11-07_14-03-22.png")), (8, 4));
     });
+}
+
+/// A host that takes the upload and never answers.
+struct Stuck;
+
+impl laqta_ports::Destination for Stuck {
+    fn id(&self) -> &str {
+        "stuck"
+    }
+    fn name(&self) -> &str {
+        "stuck"
+    }
+    fn upload(
+        &self,
+        _: laqta_ports::UploadRequest,
+        _: laqta_ports::ProgressCallback,
+    ) -> BoxFuture<'_, Result<laqta_ports::UploadResult, laqta_ports::UploadError>> {
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+#[test]
+fn stop_ends_an_upload_in_the_middle() {
+    let tmp = TempDir::new().unwrap();
+    let spawner = Arc::new(InlineSpawner::default());
+    let mut settings = settings_in(tmp.path());
+    settings.defaults.upload.text_destination = "stuck".into();
+    let uploaders = laqta_ports::fakes::FakeUploaders::default();
+    uploaders.destinations.lock().unwrap().push(Arc::new(Stuck));
+    let mut ports = ports(spawner.clone());
+    Arc::get_mut(&mut ports).unwrap().uploaders = Arc::new(uploaders);
+    let (mut tx, mut events) = async_broadcast::broadcast::<TaskEvent>(256);
+    tx.set_overflow(true);
+    let task = Task::new(ports, Arc::new(SettingsCell::new(settings.clone())), Arc::default(), tx);
+
+    task.submit(TaskJob::Upload { source: UploadSource::Text("hello".into()), settings: settings.task_settings(None) });
+    let mut jobs: Vec<_> = spawner.take_spawned().into_iter().map(Some).collect();
+    poll_pass(&mut jobs);
+    assert!(jobs[0].is_some(), "the upload is waiting for the host");
+    assert!(task.stop(TaskId(1)));
+    poll_pass(&mut jobs);
+
+    assert!(jobs[0].is_none());
+    let mut last = None;
+    while let Ok(event) = events.try_recv() {
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(TaskEvent::StatusChanged { status: laqta_ports::TaskStatus::Stopped, .. })), "{last:?}");
 }
 
 /// A stop after the save ends the job at its next checkpoint, and `DELETE_FILE` still removes the file.

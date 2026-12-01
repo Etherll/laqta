@@ -4,16 +4,17 @@
 //! (text, file, URL to download, URL to shorten) share these steps.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_lite::future;
 use laqta_domain::hosts::HostKind;
 use laqta_domain::naming::{self, UploadInfo};
 use laqta_domain::workflow::{AfterUploadTasks, TaskSettings};
 use laqta_ports::{AppError, ProgressCallback, TaskEvent, TaskId, TaskStatus, UploadData, UploadKind, UploadRequest, UploadResult};
 
 use super::run::{Halt, Job, Step};
+use super::status::StopFlag;
 use super::{CaptureInfo, Context, UploadSource, save};
 use crate::files;
 
@@ -50,7 +51,7 @@ pub(super) struct Sent {
 }
 
 /// Runs an Upload job. Its statuses follow a capture's: `Preparing`, `Working`, then the last step.
-pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<AtomicBool>) {
+pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<StopFlag>) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
     let mut job = Job {
@@ -196,7 +197,17 @@ impl Job {
         self.emit(TaskEvent::UploadStarted { id: self.id, destination: destination_id.clone() });
         let mut retries = 0;
         loop {
-            match destination.upload(request.clone(), self.progress_callback()).await {
+            let upload = async { Some(destination.upload(request.clone(), self.progress_callback()).await) };
+            let stopped = async {
+                self.stop.wait().await;
+                None
+            };
+            // Dropping the upload ends the transfer.
+            let Some(sent) = future::or(upload, stopped).await else {
+                self.checkpoint()?;
+                return Err(Ended::Stopped);
+            };
+            match sent {
                 Ok(result) => return Ok(result),
                 Err(error) if error.is_retryable() && retries < settings.retries => {
                     retries += 1;
