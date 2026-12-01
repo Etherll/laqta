@@ -223,6 +223,15 @@ impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.global::<UiState>().services.app.settings();
         let mut this = Self::build(draft, window, cx);
+        // Nor must a window left mid-recording: the keys pressed now are meant for another app.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording.take().is_some() {
+                this.rec_error = None;
+                this.sync_key_hook(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         // A window closed mid-recording must not leave the global shortcuts off.
         cx.on_release(|_, cx| (cx.global::<UiState>().services.hold_hotkeys)(false)).detach();
         this.refresh_models(cx);

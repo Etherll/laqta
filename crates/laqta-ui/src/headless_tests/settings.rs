@@ -139,6 +139,37 @@ fn a_chord_from_the_key_hook_ends_the_recording(cx: &mut TestAppContext) {
     assert!(stopped.load(Ordering::SeqCst), "the recorded chord ended the recording and its hook");
 }
 
+/// Switching to another app in the middle of a recording gives the global shortcuts back.
+#[gpui::test]
+fn leaving_the_window_ends_the_shortcut_recording(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    ui.hold_hotkeys = Arc::new({
+        let held = held.clone();
+        move |hold| held.store(hold, Ordering::SeqCst)
+    });
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.update(|window, _| window.activate_window());
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Shortcuts").expect("the Shortcuts page in the sidebar");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    let chip = vcx.debug_bounds("wf-key-0").expect("the first shortcut's key");
+    vcx.simulate_click(chip.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(held.load(Ordering::SeqCst), "shortcuts are off while recording");
+
+    vcx.deactivate_window();
+    vcx.run_until_parked();
+    assert!(!held.load(Ordering::SeqCst));
+}
+
 /// A shortcut with its own copy of a page's settings is named under that page's header, since
 /// changes on the page don't reach it (ADR 008).
 #[gpui::test]
