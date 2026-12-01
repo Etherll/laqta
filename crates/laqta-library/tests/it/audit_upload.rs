@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures_lite::future::block_on;
 use jiff::civil::date;
-use laqta_domain::history::HistoryQuery;
+use laqta_domain::history::{HistoryKind, HistoryQuery};
 use laqta_library::{History, record_task_events};
 use laqta_ports::fakes::ManualClock;
 use laqta_ports::{Clock, TaskEvent, TaskId};
@@ -29,6 +29,7 @@ fn audit_bug_uploads_never_reach_history() {
                 thumbnail_url: Some("https://i.example/abcm.png".into()),
                 deletion_url: Some("https://i.example/delete/xyz".into()),
                 path: Some(path.clone()),
+                file_name: "shot.png".into(),
             })
             .await
             .unwrap();
@@ -40,6 +41,7 @@ fn audit_bug_uploads_never_reach_history() {
                 thumbnail_url: None,
                 deletion_url: None,
                 path: None,
+                file_name: "note.txt".into(),
             })
             .await
             .unwrap();
@@ -51,5 +53,7 @@ fn audit_bug_uploads_never_reach_history() {
         items.iter().any(|item| item.url.as_deref() == Some("https://i.example/abc.png")),
         "the uploaded URL is not in history: {items:?}"
     );
-    assert!(items.iter().any(|item| item.url.as_deref() == Some("https://paste.example/q")), "the text upload has no history entry");
+    let text = items.iter().find(|item| item.url.as_deref() == Some("https://paste.example/q"));
+    let text = text.map(|item| (item.kind, item.file_name.as_str()));
+    assert_eq!(text, Some((HistoryKind::Text, "note.txt")), "the text upload's entry");
 }

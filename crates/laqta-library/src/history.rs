@@ -405,7 +405,7 @@ const LINKABLE_SAVES: usize = 64;
 
 /// Writes a history entry for each `TaskEvent::Saved` and records each `TaskEvent::Uploaded` until
 /// the channel closes. An upload of a saved file fills in that file's entry; an upload of a file from
-/// disk adds an entry for that file; an upload with no file (text, a URL) adds an entry of kind `Url`. A failure is logged and that event is skipped.
+/// disk adds an entry for that file; an upload with no file adds one under the name it was sent. A failure is logged and that event is skipped.
 /// Each entry is timestamped with `clock.now()`.
 ///
 /// After each entry, the oldest entries beyond `max_items()` are deleted (the setting
@@ -436,7 +436,7 @@ pub async fn record_task_events(
                     tracing::warn!(%error, "history: could not remove the oldest entries");
                 }
             }
-            Ok(TaskEvent::Uploaded { id, url, thumbnail_url, deletion_url, path }) => {
+            Ok(TaskEvent::Uploaded { id, url, thumbnail_url, deletion_url, path, file_name }) => {
                 // A task can save twice (to its folder and through the dialog): the upload names the file it sent.
                 let at = match &path {
                     Some(path) => saves.iter().rposition(|(task, saved, _)| *task == id && saved == path),
@@ -452,7 +452,7 @@ pub async fn record_task_events(
                         Err(error) => tracing::warn!(path = %path.display(), %error, "history: could not record an uploaded file"),
                     }
                 }
-                match record_upload(&history, saved, &url, thumbnail_url.as_deref(), deletion_url.as_deref(), clock.now()) {
+                match record_upload(&history, saved, &file_name, &url, thumbnail_url.as_deref(), deletion_url.as_deref(), clock.now()) {
                     Ok(entry) => {
                         if uploads.len() == LINKABLE_SAVES {
                             uploads.pop_front();
@@ -551,10 +551,11 @@ fn record_short(history: &History, upload: Option<(i64, String)>, short_url: &st
 }
 
 /// Links an upload to the entry of its saved file when that entry still exists. Otherwise adds an
-/// entry of kind `Url`, named after the last segment of the URL. Returns the entry's id.
+/// entry named `file_name`. Returns the entry's id.
 fn record_upload(
     history: &History,
     saved: Option<(i64, PathBuf)>,
+    file_name: &str,
     url: &str,
     thumbnail_url: Option<&str>,
     deletion_url: Option<&str>,
@@ -568,8 +569,8 @@ fn record_upload(
     }
     history.add(&NewHistoryItem {
         time: now,
-        kind: HistoryKind::Url,
-        file_name: upload_file_name(url),
+        kind: kind_for_path(Path::new(file_name)),
+        file_name: file_name.to_owned(),
         path: None,
         url: Some(url.to_owned()),
         thumbnail_url: thumbnail_url.map(str::to_owned),

@@ -171,6 +171,8 @@ pub enum TaskEvent {
         /// The file on disk the upload came from, when it had one (a capture's saved file, or a file
         /// uploaded from disk).
         path: Option<PathBuf>,
+        /// The name the upload was sent under.
+        file_name: String,
     },
     Shortened {
         id: TaskId,
@@ -308,7 +310,14 @@ mod tests {
         let secret = || "SECRET".to_owned();
         let events = [
             TaskEvent::TextFound { id, step: "qr", text: secret() },
-            TaskEvent::Uploaded { id, url: secret(), thumbnail_url: Some(secret()), deletion_url: Some(secret()), path: None },
+            TaskEvent::Uploaded {
+                id,
+                url: secret(),
+                thumbnail_url: Some(secret()),
+                deletion_url: Some(secret()),
+                path: None,
+                file_name: secret(),
+            },
             TaskEvent::Shortened { id, url: secret() },
             TaskEvent::UrlCopied { id, text: secret() },
             TaskEvent::UrlOpened { id, url: secret() },

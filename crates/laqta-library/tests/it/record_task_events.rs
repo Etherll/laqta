@@ -133,8 +133,14 @@ fn shortened_links_are_kept_with_their_upload() {
     block_on(async {
         let id = TaskId(1);
         sender.broadcast(TaskEvent::Saved { id, path: png_path.clone() }).await.unwrap();
-        let uploaded =
-            TaskEvent::Uploaded { id, url: "https://h.example/a.png".into(), thumbnail_url: None, deletion_url: None, path: None };
+        let uploaded = TaskEvent::Uploaded {
+            id,
+            url: "https://h.example/a.png".into(),
+            thumbnail_url: None,
+            deletion_url: None,
+            path: None,
+            file_name: "a.png".into(),
+        };
         sender.broadcast(uploaded).await.unwrap();
         sender.broadcast(TaskEvent::Shortened { id, url: "https://s.example/x".into() }).await.unwrap();
         sender.broadcast(TaskEvent::Shortened { id: TaskId(2), url: "https://s.example/y".into() }).await.unwrap();
@@ -169,6 +175,7 @@ fn a_file_uploaded_from_disk_gets_a_file_entry() {
             thumbnail_url: None,
             deletion_url: None,
             path: Some(png_path.clone()),
+            file_name: "shot.png".into(),
         };
         sender.broadcast(uploaded).await.unwrap();
         drop(sender);
@@ -184,7 +191,14 @@ fn a_file_uploaded_from_disk_gets_a_file_entry() {
 }
 
 fn uploaded(id: u64, url: &str, path: &Path) -> TaskEvent {
-    TaskEvent::Uploaded { id: TaskId(id), url: url.into(), thumbnail_url: None, deletion_url: None, path: Some(path.to_path_buf()) }
+    TaskEvent::Uploaded {
+        id: TaskId(id),
+        url: url.into(),
+        thumbnail_url: None,
+        deletion_url: None,
+        path: Some(path.to_path_buf()),
+        file_name: "a.png".into(),
+    }
 }
 
 /// A capture saved both to its folder and through the dialog uploads the folder's file: the link goes

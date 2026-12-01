@@ -328,7 +328,14 @@ mod tests {
         list.apply(&TaskEvent::Progress { id, sent: 50, total: Some(200) });
         assert_eq!(list.rows()[0].detail, "Uploading 25%");
         assert!(list.rows()[0].uploading);
-        list.apply(&TaskEvent::Uploaded { id, url: "https://x/y".into(), thumbnail_url: None, deletion_url: None, path: None });
+        list.apply(&TaskEvent::Uploaded {
+            id,
+            url: "https://x/y".into(),
+            thumbnail_url: None,
+            deletion_url: None,
+            path: None,
+            file_name: "y".into(),
+        });
         assert!(!list.rows()[0].uploading, "nothing is left to stop");
         assert_eq!(list.rows()[0].url.as_deref(), Some("https://x/y"));
     }
