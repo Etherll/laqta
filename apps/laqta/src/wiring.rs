@@ -603,6 +603,21 @@ fn repair_loaded(s: &mut Settings) {
     }
 }
 
+/// Asks before a quit that would drop what is being uploaded or saved.
+async fn may_exit(app: &App, prompt: &dyn laqta_ports::Prompt) -> bool {
+    let text = match app.unfinished_tasks().len() {
+        0 => return true,
+        1 => "A capture or upload is not finished, and is lost if Laqta exits now. Exit?".to_owned(),
+        n => format!("{n} captures or uploads are not finished, and are lost if Laqta exits now. Exit?"),
+    };
+    match prompt.confirm("Exit Laqta", &text).await {
+        Ok(exit) => exit,
+        Err(PortError::Cancelled) => false,
+        // No way to ask.
+        Err(_) => true,
+    }
+}
+
 /// Stops a running recording, and holds a quit while its file is being made and for a moment after, so Task can
 /// record the file. A second quit ends the wait.
 fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
@@ -1229,8 +1244,10 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let notifier = notifier.clone();
         let save_slot = save_slot.clone();
         let app = app.clone();
+        let prompt: Arc<dyn laqta_ports::Prompt> = Arc::new(ui.clone());
         Arc::new(move |action: Action, workflow: Option<WorkflowId>| {
             let app = app.clone();
+            let prompt = prompt.clone();
             let quit_tx = quit_tx.clone();
             let hotkeys = hotkeys.clone();
             let registered = registered.clone();
@@ -1241,7 +1258,9 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             spawner.spawn(Box::pin(async move {
                 match app.dispatch(action, workflow).await {
                     Ok(Dispatched::Exit) => {
-                        let _ = quit_tx.send(());
+                        if may_exit(&app, prompt.as_ref()).await {
+                            let _ = quit_tx.send(());
+                        }
                     }
                     Ok(Dispatched::HotkeysToggled(off)) => {
                         // The toggle is a setting: it goes through the save path, which keeps it across a restart,
