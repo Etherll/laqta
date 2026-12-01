@@ -126,6 +126,33 @@ fn post_multipart_sends_parts_and_boundary() {
 }
 
 #[test]
+fn post_multipart_reports_progress_to_the_total() {
+    let _serial = serial();
+    let server = Server::start(vec![Canned::ok("ok")]);
+    let data = vec![7u8; 300_000];
+    let mut request = Request::new(Method::Post, server.url("/form"));
+    request.body = Body::Multipart(vec![
+        Part::Text { name: "key".into(), value: "12345".into() },
+        Part::File { name: "file".into(), file_name: "a.png".into(), mime: "image/png".into(), data: data.clone() },
+        Part::Text { name: "end".into(), value: "x".into() },
+    ]);
+    let (reports, progress) = recorder();
+
+    block_on(send_with_progress(request, progress)).expect("upload succeeds");
+    let seen = server.finish();
+
+    assert!(contains(&seen[0].body, &data));
+    assert!(contains(&seen[0].body, b"name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png"));
+    assert_eq!(seen[0].header("content-length"), Some(seen[0].body.len().to_string().as_str()), "not sent in chunks");
+    let reports = reports.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(reports.len() > 3, "expected several reports, got {reports:?}");
+    assert!(reports.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{reports:?}");
+    assert!(reports.iter().any(|(sent, _)| (1..300_000).contains(sent)), "{reports:?}");
+    assert_eq!(reports.first(), Some(&(0, Some(300_006))));
+    assert_eq!(reports.last(), Some(&(300_006, Some(300_006))));
+}
+
+#[test]
 fn post_bytes_reports_progress_to_the_total() {
     let _serial = serial();
     let server = Server::start(vec![Canned::ok("ok")]);

@@ -129,8 +129,7 @@ pub async fn send(request: Request) -> Result<Response, HttpError> {
 
 /// Same, reporting upload progress (bytes sent, total) for Bytes and Multipart bodies.
 ///
-/// A multipart body reports its start and its completion only: reqwest does not expose the encoded
-/// length, so the total is the size of the parts' data.
+/// A multipart body's total is the size of its parts' data: reqwest does not expose the encoded length.
 pub async fn send_with_progress(request: Request, progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>) -> Result<Response, HttpError> {
     send_request(request, Some(progress)).await
 }

@@ -38,8 +38,8 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
         builder = builder.header(name.as_str(), value.as_str());
     }
 
-    // Progress reported once the request has been sent: the total for a multipart body, whose
-    // encoded length reqwest does not expose.
+    // Progress reported once the request has been sent: a body with nothing to stream, or a form
+    // whose last part is text.
     let mut completion = None;
     builder = match request.body {
         Body::Empty => builder,
@@ -59,7 +59,7 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
         }
         Body::Form(pairs) => builder.header("content-type", "application/x-www-form-urlencoded").body(encode_form(&pairs)),
         Body::Multipart(parts) => {
-            let (form, total) = multipart_form(parts)?;
+            let (form, total) = multipart_form(parts, progress.as_ref())?;
             if let Some(report) = &progress {
                 report(0, Some(total));
                 completion = Some(total);
@@ -93,13 +93,7 @@ fn time_limit(request: &Request) -> Option<Duration> {
     let sent = match &request.body {
         Body::Empty | Body::Form(_) => 0,
         Body::Bytes { data, .. } => data.len() as u64,
-        Body::Multipart(parts) => parts
-            .iter()
-            .map(|part| match part {
-                Part::Text { value, .. } => value.len() as u64,
-                Part::File { data, .. } => data.len() as u64,
-            })
-            .sum(),
+        Body::Multipart(parts) => data_len(parts),
     };
     let extra = sent / SLOWEST_UPLOAD;
     (extra > 0).then(|| DEFAULT_TIMEOUT.saturating_add(Duration::from_secs(extra)).min(MAX_TIMEOUT))
@@ -157,6 +151,15 @@ fn describe(err: &reqwest::Error) -> String {
     text
 }
 
+/// The size of the parts' data, without the headers between them.
+fn data_len(parts: &[Part]) -> u64 {
+    let len = |part: &Part| match part {
+        Part::Text { value, .. } => value.len(),
+        Part::File { data, .. } => data.len(),
+    };
+    parts.iter().map(|part| len(part) as u64).sum()
+}
+
 fn checked_url(raw: &str, query: &[(String, String)]) -> Result<url::Url, HttpError> {
     let mut url = url::Url::parse(raw).map_err(|err| HttpError::Invalid(format!("{raw}: {err}")))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -184,21 +187,31 @@ fn encode_form(pairs: &[(String, String)]) -> String {
     url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
 }
 
-fn multipart_form(parts: Vec<Part>) -> Result<(Form, u64), HttpError> {
+/// The form and the size of its parts' data. With `progress`, each file reports the form's data sent so far.
+fn multipart_form(parts: Vec<Part>, progress: Option<&Progress>) -> Result<(Form, u64), HttpError> {
     let mut form = Form::new();
-    let mut total = 0u64;
+    let total = data_len(&parts);
+    let mut before = 0u64;
     for part in parts {
         match part {
             Part::Text { name, value } => {
-                total += value.len() as u64;
+                before += value.len() as u64;
                 form = form.text(name, value);
             }
             Part::File { name, file_name, mime, data } => {
-                total += data.len() as u64;
-                let part = FormPart::bytes(data)
-                    .file_name(file_name)
-                    .mime_str(&mime)
-                    .map_err(|err| HttpError::Invalid(format!("content type {mime}: {err}")))?;
+                let len = data.len() as u64;
+                let part = match progress {
+                    Some(report) if len > 0 => {
+                        let report = Arc::clone(report);
+                        let start = before;
+                        let whole: Progress = Arc::new(move |sent, _| report(start + sent, Some(total)));
+                        FormPart::stream_with_length(streamed(data, whole), len)
+                    }
+                    _ => FormPart::bytes(data),
+                };
+                before += len;
+                let part =
+                    part.file_name(file_name).mime_str(&mime).map_err(|err| HttpError::Invalid(format!("content type {mime}: {err}")))?;
                 form = form.part(name, part);
             }
         }
