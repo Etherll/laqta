@@ -27,7 +27,13 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
     let panel = if area == display.bounds() { 40.0 } else { 0.0 };
     let has_image = toast.image.is_some();
     let w = (toast.options.width as f32).clamp(240.0, 600.0);
-    let h = if has_image { (toast.options.height as f32).clamp(120.0, 500.0) } else { 72.0 };
+    let h = if has_image {
+        (toast.options.height as f32).clamp(120.0, 500.0)
+    } else if wraps(&toast.body, w) {
+        104.0
+    } else {
+        72.0
+    };
     let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
     let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
     let (x, y) = match toast.options.placement {
@@ -78,6 +84,14 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
     if let Err(e) = result {
         tracing::warn!("toast window failed: {e:#}");
     }
+}
+
+/// The most lines of a toast's text.
+const BODY_LINES: usize = 3;
+
+/// True when `body` likely needs more than one line of a toast `width` wide.
+fn wraps(body: &str, width: f32) -> bool {
+    body.contains('\n') || body.chars().count() as f32 * 6.5 > width - 32.0
 }
 
 /// How long the offer to restart as administrator stays when nobody answers it.
@@ -227,6 +241,8 @@ impl ToastView {
         let path = self.toast.path.clone();
         let result = match (action, path) {
             (ToastClickAction::OpenFile, Some(p)) => shell.open_path(&p),
+            // An upload of text or a picture that has no file: its link is what there is to open.
+            (ToastClickAction::OpenFile, None) => self.toast.url.as_ref().map_or(Ok(()), |url| shell.open_url(url)),
             (ToastClickAction::OpenFolder, Some(p)) => shell.reveal(&p),
             (ToastClickAction::OpenUrl, _) | (ToastClickAction::CopyUrl, _) => match &self.toast.url {
                 Some(u) if action == ToastClickAction::OpenUrl => shell.open_url(u),
@@ -280,6 +296,7 @@ impl Render for ToastView {
                     .child(img(image.clone()).size_full()),
             );
         }
+        let text = div().text_size(crate::theme::text::CAPTION).text_color(t.muted_foreground).child(self.toast.body.clone());
         body = body.child(
             div()
                 .px(px(4.))
@@ -287,9 +304,7 @@ impl Render for ToastView {
                 .flex_col()
                 .gap(px(2.))
                 .child(div().text_size(crate::theme::text::ROW).font_weight(gpui::FontWeight::MEDIUM).child(self.toast.title.clone()))
-                .child(
-                    div().text_size(crate::theme::text::CAPTION).text_color(t.muted_foreground).truncate().child(self.toast.body.clone()),
-                ),
+                .child(if self.image.is_some() { text.truncate() } else { text.line_clamp(BODY_LINES) }),
         );
         let (l, r, m) = (o.left_click, o.right_click, o.middle_click);
         let body = body
