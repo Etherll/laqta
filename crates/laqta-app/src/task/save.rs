@@ -164,7 +164,7 @@ fn subfolder(expanded: &str) -> String {
     expanded
         .split(['/', '\\'])
         .map(|segment| segment.chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect::<String>())
-        .map(|segment| segment.trim_end_matches(['.', ' ']).to_owned())
+        .map(|segment| naming::shortened(&segment).to_owned())
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/")

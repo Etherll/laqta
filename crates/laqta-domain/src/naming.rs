@@ -20,6 +20,9 @@ pub const DEFAULT_SUBFOLDER_PATTERN: &str = "%y-%mo";
 
 /// Longest file name `file_name` returns, in characters.
 const MAX_NAME_CHARS: usize = 200;
+/// The same in UTF-8 bytes: file systems on Linux and macOS take 255, and the number, the thumbnail
+/// suffix, the extension and `.part` come after the name.
+const MAX_NAME_BYTES: usize = 220;
 
 /// Everything a name pattern can read. The caller fills it in: nothing here reads the clock, the
 /// environment or the file system.
@@ -99,14 +102,22 @@ pub fn expand(pattern: &str, ctx: &mut NameContext<'_>) -> String {
 }
 
 /// [`expand`], then made safe as a file name: `\ / : * ? " < > |` and control characters become
-/// `_`, the result is cut to 200 characters, trailing dots and spaces are dropped, and an empty
-/// result becomes `Laqta`.
+/// `_`, the result is cut to 200 characters and 220 bytes, trailing dots and spaces are dropped, and
+/// an empty result becomes `Laqta`.
 pub fn file_name(pattern: &str, ctx: &mut NameContext<'_>) -> String {
     let expanded = expand(pattern, ctx);
-    let safe: String =
-        expanded.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(MAX_NAME_CHARS).collect();
-    let trimmed = safe.trim_end_matches(['.', ' ']);
+    let safe: String = expanded.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let trimmed = shortened(&safe);
     if trimmed.is_empty() { "Laqta".to_owned() } else { trimmed.to_owned() }
+}
+
+/// `name` cut to the longest a file or folder name may be, without the dots and spaces it then ends in.
+pub fn shortened(name: &str) -> &str {
+    let mut end = name.char_indices().nth(MAX_NAME_CHARS).map_or(name.len(), |(at, _)| at);
+    if end > MAX_NAME_BYTES {
+        end = name.floor_char_boundary(MAX_NAME_BYTES);
+    }
+    name[..end].trim_end_matches(['.', ' '])
 }
 
 /// Candidate paths in order: `<dir>/<sub>/<stem>.<ext>`, then `_2`, `_3`, … up to 999. An empty
@@ -933,10 +944,10 @@ mod tests {
     }
 
     #[test]
-    fn file_name_caps_at_200_characters() {
+    fn file_name_caps_at_200_characters_and_220_bytes() {
         assert_eq!(file(&"a".repeat(300)), "a".repeat(200));
-        assert_eq!(file(&"ق".repeat(300)), "ق".repeat(200));
-        assert_eq!(file(&"%remoji".repeat(210)).chars().count(), 200);
+        assert_eq!(file(&"ق".repeat(300)), "ق".repeat(110), "two bytes each");
+        assert!(file(&"%remoji".repeat(210)).len() <= 220);
         // The cap comes before the trim, so a space cut at the limit does not survive.
         assert_eq!(file(&format!("{} b", "a".repeat(199))), "a".repeat(199));
     }
