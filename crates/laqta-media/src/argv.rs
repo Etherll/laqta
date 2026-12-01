@@ -250,7 +250,7 @@ fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option
             // The last one counts: libvpx refuses a second pass in real time.
             a.flag(&["-deadline", "good"]);
         }
-        if spec.fit.is_some() && !first_pass {
+        if !first_pass {
             mp4_flags(&mut a, codec, output);
         }
         if first_pass {
@@ -2080,6 +2080,15 @@ mod tests {
         assert!(seq(&args, &["-c:a", "aac", "-b:a", "192k"]));
         assert!(seq(&args, &["-r", "15"]));
         assert!(seq(&args, &["-t", "2.000", "/out.mp4"]));
+    }
+
+    #[test]
+    fn a_converted_hevc_mp4_plays_on_apple_devices() {
+        let spec = TranscodeSpec { codec: Some(VideoCodec::X265), ..TranscodeSpec::default() };
+        let args = transcode_args(&spec, Path::new("/in.mkv"), Path::new("/out.mp4"));
+        assert!(seq(&args, &["-movflags", "+faststart", "-tag:v", "hvc1"]), "{args:?}");
+        let mkv = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mkv"));
+        assert!(!mkv.iter().any(|arg| arg == "hvc1"));
     }
 
     #[test]
