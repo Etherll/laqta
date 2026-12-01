@@ -96,6 +96,36 @@ fn audit_bug_empty_text_box_is_kept() {
     });
 }
 
+#[test]
+fn a_style_chosen_before_typing_does_not_keep_the_empty_box() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        let mut style = e.chrome().style;
+        style.border_size += 3.0;
+        e.execute(Command::SetStyle(style));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        assert_eq!(e.annotations().len(), 0);
+        assert!(!e.can_undo() && !e.is_modified(), "it leaves no trace");
+    });
+}
+
+#[test]
+fn text_deleted_later_can_be_brought_back() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("a".into()));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        e.execute(Command::EditText);
+        e.handle(EditorInput::Key { key: EditorKey::Backspace, mods: Mods::default() });
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        assert!(e.can_undo());
+    });
+}
+
 // ---------------------------------------------------------------- independent pixel checks
 
 #[test]

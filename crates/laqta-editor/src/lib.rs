@@ -1281,10 +1281,14 @@ impl Editor {
     fn finish_editing(&mut self) -> bool {
         let Some((id, before)) = self.editing.take() else { return false };
         let Some(a) = self.find(id).cloned() else { return false };
-        let empty = matches!(&a.kind, AnnotationKind::Text { text, .. } | AnnotationKind::SpeechBalloon { text, .. } if text.is_empty());
-        let fresh = matches!(self.history.undo.last(), Some(Entry::Add { annotation, .. }) if annotation.id == id);
-        if empty && fresh {
-            self.history.undo.pop();
+        let blank = |a: &Annotation| matches!(&a.kind, AnnotationKind::Text { text, .. } | AnnotationKind::SpeechBalloon { text, .. } if text.is_empty());
+        // A style chosen before any typing follows the Add.
+        let styling = |e: &&Entry| matches!(e, Entry::Modify { after, .. } if after.id == id && blank(after));
+        let styled = self.history.undo.iter().rev().take_while(styling).count();
+        let added = self.history.undo.len().checked_sub(styled + 1);
+        let fresh = added.filter(|at| matches!(&self.history.undo[*at], Entry::Add { annotation, .. } if annotation.id == id));
+        if let Some(at) = fresh.filter(|_| blank(&a)) {
+            self.history.undo.truncate(at);
             self.modified = !self.history.at_saved();
             if let Some(i) = self.index_of(id) {
                 self.annotations.remove(i);
