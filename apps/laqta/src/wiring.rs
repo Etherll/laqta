@@ -523,7 +523,12 @@ async fn run_request(
             let added = importer.uploader(&path).map(|id| id.strip_prefix("custom:").unwrap_or(&id).to_owned());
             importer.announce(&path, "Custom uploader added", added)
         }
-        Route::ImportBackup(path) => importer.announce(&path, "ShareX backup imported", importer.sharex(&path)),
+        Route::ImportBackup(path) => {
+            if !importer.may_replace_settings(&path).await {
+                return Ok(Some(vec![]));
+            }
+            importer.announce(&path, "ShareX backup imported", importer.sharex(&path))
+        }
         Route::ImportEffect(path) => importer.announce(&path, "Effect preset added", importer.effect(&path)),
     }
 }
@@ -1399,6 +1404,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         secrets: platform.secrets.clone(),
         history: history.clone(),
         notifier: notifier.clone(),
+        prompt: Arc::new(ui.clone()),
     };
 
     // IPC: secondary instances and the native-messaging host; replies after the request has run.

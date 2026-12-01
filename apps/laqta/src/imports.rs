@@ -7,7 +7,7 @@ use std::sync::Arc;
 use laqta_app::App;
 use laqta_domain::Settings;
 use laqta_library::History;
-use laqta_ports::{Notifier, SecretStore, TaskId, Toast};
+use laqta_ports::{Notifier, PortError, Prompt, SecretStore, TaskId, Toast};
 use laqta_upload::uploaders::SharedRegistry;
 
 pub type SaveSettings = Arc<dyn Fn(Settings) -> Result<(), String> + Send + Sync>;
@@ -21,6 +21,7 @@ pub struct Importer {
     pub secrets: Arc<dyn SecretStore>,
     pub history: Option<Arc<History>>,
     pub notifier: Arc<dyn Notifier>,
+    pub prompt: Arc<dyn Prompt>,
 }
 
 impl Importer {
@@ -38,6 +39,17 @@ impl Importer {
             tracing::warn!(%error, "the import notice was not shown");
         }
         done.map(|_| Some(vec![]))
+    }
+
+    /// Asks before the backup at `path`, opened from the desktop, replaces the settings.
+    pub async fn may_replace_settings(&self, path: &Path) -> bool {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        match self.prompt.confirm("Import from ShareX", &format!("Import {name}? Its shortcuts and settings replace yours.")).await {
+            Ok(confirmed) => confirmed,
+            // No way to ask.
+            Err(PortError::Unsupported(_)) => true,
+            Err(_) => false,
+        }
     }
 
     pub fn uploader(&self, path: &Path) -> Result<String, String> {
