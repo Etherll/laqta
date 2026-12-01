@@ -542,14 +542,16 @@ impl Editor {
         if from == to {
             return;
         }
-        let kept = self.styles.iter().find(|(tool, _)| *tool == to).map(|(_, style)| style.clone());
-        let style = kept.unwrap_or_else(|| {
-            let mut style = self.style.clone();
+        let kept = |tool: Tool| self.styles.iter().find(|(kept, _)| *kept == tool).map(|(_, style)| style.clone());
+        let style = kept(to).unwrap_or_else(|| {
+            // From the style of the shapes, also when the other of the two is in hand.
+            let shapes = if from == Tool::Select { None } else { kept(Tool::Select) };
+            let mut style = shapes.unwrap_or_else(|| self.style.clone());
             style.font = FontStyle::default();
             match to {
                 Tool::Text => {
                     style.border_size = 0.0;
-                    style.font.color = self.style.border_color;
+                    style.font.color = style.border_color;
                 }
                 // A balloon is white inside until it is filled.
                 _ => style.font.color = Rgba::rgb(0x11, 0x11, 0x11),

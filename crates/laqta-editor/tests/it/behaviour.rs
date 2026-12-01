@@ -326,6 +326,7 @@ fn text_and_balloons_keep_styles_of_their_own() {
         e.execute(Command::SetStyle(text));
         e.execute(Command::SetTool(Tool::SpeechBalloon));
         assert_ne!(e.chrome().style.font.color, Rgba::WHITE, "a balloon is white inside");
+        assert_eq!(e.chrome().style.border_size, 6.0, "and has the border of the shapes");
         e.execute(Command::SetTool(Tool::Rectangle));
         assert_eq!((e.chrome().style.border_color, e.chrome().style.border_size), (blue, 6.0));
         e.execute(Command::SetTool(Tool::Text));
