@@ -95,6 +95,12 @@ pub mod limits {
     pub const GIF_MAX_WIDTH: (u32, u32) = (16, 7_680);
     /// Thumbnail width or height, in pixels (0: follows the other side).
     pub const THUMBNAIL_PX: (u32, u32) = (0, 4_096);
+    /// Background and padding: the space around the image, its corners and its shadow, in pixels, and how dark the
+    /// shadow is, in percent.
+    pub const BEAUTIFY_PADDING: (u32, u32) = (0, 1_000);
+    pub const BEAUTIFY_CORNERS: (u32, u32) = (0, 500);
+    pub const BEAUTIFY_SHADOW: (u32, u32) = (0, 200);
+    pub const BEAUTIFY_SHADOW_PERCENT: (u32, u32) = (0, 100);
     /// Scrolling capture: fixed rows at the top or bottom, in pixels.
     pub const IGNORE_ROWS: (u32, u32) = (0, 10_000);
 }
@@ -195,6 +201,9 @@ impl Settings {
         moved.extend(clamp_number("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX));
         moved.extend(clamp_number("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX));
         moved.extend(clamp_number("retries", &mut d.upload.retries, limits::RETRIES));
+        moved.extend(clamp_number("beautify.padding", &mut d.beautify.padding, limits::BEAUTIFY_PADDING));
+        moved.extend(clamp_number("beautify.corner_radius", &mut d.beautify.corner_radius, limits::BEAUTIFY_CORNERS));
+        moved.extend(clamp_number("beautify.shadow_size", &mut d.beautify.shadow_size, limits::BEAUTIFY_SHADOW));
         // The window refuses an empty region, and an untouched one would block every later Save.
         if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
             d.capture.custom_region = None;
@@ -675,6 +684,9 @@ mod tests {
         d.image.thumbnail_width = u32::MAX;
         d.image.thumbnail_height = u32::MAX;
         d.upload.retries = u32::MAX;
+        d.beautify.padding = u32::MAX;
+        d.beautify.corner_radius = u32::MAX;
+        d.beautify.shadow_size = u32::MAX;
         d.capture.scrolling.start_delay_ms = u32::MAX;
         d.capture.scrolling.scroll_delay_ms = u32::MAX;
         d.capture.scrolling.max_frames = u32::MAX;
@@ -691,7 +703,7 @@ mod tests {
             webp_quality: u8::MAX,
             ..EncodeOptions::default()
         };
-        assert_eq!(s.bring_into_range().len(), 23);
+        assert_eq!(s.bring_into_range().len(), 26);
         let d = &s.defaults;
         let e = &d.recording.encode;
         assert_eq!(
@@ -706,6 +718,9 @@ mod tests {
                 d.image.thumbnail_width,
                 d.image.thumbnail_height,
                 d.upload.retries,
+                d.beautify.padding,
+                d.beautify.corner_radius,
+                d.beautify.shadow_size,
                 d.capture.scrolling.start_delay_ms,
                 d.capture.scrolling.scroll_delay_ms,
                 d.capture.scrolling.max_frames,
@@ -730,6 +745,9 @@ mod tests {
                 limits::THUMBNAIL_PX.1,
                 limits::THUMBNAIL_PX.1,
                 limits::RETRIES.1,
+                limits::BEAUTIFY_PADDING.1,
+                limits::BEAUTIFY_CORNERS.1,
+                limits::BEAUTIFY_SHADOW.1,
                 limits::DELAY_MS.1,
                 limits::SCROLL_DELAY_MS.1,
                 limits::SCROLL_FRAMES.1,

@@ -156,6 +156,7 @@ struct SettingsWindow {
     auto_interval: Entity<InputState>,
     auto_count: Entity<InputState>,
     scroll: [Entity<InputState>; 6],
+    beautify: [Entity<InputState>; 6],
     /// Per watch folder: folder and filter inputs, parallel to `draft.watch_folders`.
     watch: Vec<(Entity<InputState>, Entity<InputState>)>,
     /// Per custom action: its inputs, parallel to `draft.actions`.
@@ -289,6 +290,7 @@ impl SettingsWindow {
         };
         let (auto_interval, auto_count) = (input(&x.auto_interval), input(&x.auto_count));
         let scroll = [0, 1, 2, 3, 4, 5].map(|i| input(&x.scroll[i]));
+        let beautify = [0, 1, 2, 3, 4, 5].map(|i| input(&x.beautify[i]));
         let analyzer = [0, 1, 2].map(|i| input(&x.cloud[i]));
         let custom_name = text_input("My model", window, cx);
         let mut this = SettingsWindow {
@@ -328,6 +330,7 @@ impl SettingsWindow {
             auto_interval,
             auto_count,
             scroll,
+            beautify,
             watch: Vec::new(),
             actions: Vec::new(),
             // Filled by `refresh_models`: building the rows parses the catalog and checks files.
@@ -476,6 +479,7 @@ impl SettingsWindow {
             auto_interval: v(&self.auto_interval),
             auto_count: v(&self.auto_count),
             scroll: self.scroll.each_ref().map(v),
+            beautify: self.beautify.each_ref().map(v),
             cloud: [v(&self.cloud[0]), v(&self.cloud[1]), v(&self.cloud[2])],
         }
     }
@@ -2985,6 +2989,63 @@ impl SettingsWindow {
                         Slot::Number,
                         &self.thumb_h,
                         |d| &d.thumb_h,
+                        cx,
+                    )),
+            )
+            .child(
+                widgets::section("Background and padding", cx)
+                    .child(self.input_row(
+                        "beautify-0-reset",
+                        "Padding",
+                        Some("Pixels around the image. Used by “Add a background and padding” under After capture."),
+                        Slot::Number,
+                        &self.beautify[0],
+                        |d| &d.beautify[0],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-1-reset",
+                        "Background color",
+                        Some("A color such as #6a5acd."),
+                        Slot::Field,
+                        &self.beautify[1],
+                        |d| &d.beautify[1],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-2-reset",
+                        "Second color",
+                        Some("Makes a diagonal gradient. Leave empty for one color."),
+                        Slot::Field,
+                        &self.beautify[2],
+                        |d| &d.beautify[2],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-3-reset",
+                        "Corner radius",
+                        Some("Pixels. 0 keeps the corners square."),
+                        Slot::Number,
+                        &self.beautify[3],
+                        |d| &d.beautify[3],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-4-reset",
+                        "Shadow size",
+                        Some("Pixels. 0 draws no shadow."),
+                        Slot::Number,
+                        &self.beautify[4],
+                        |d| &d.beautify[4],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-5-reset",
+                        "Shadow strength",
+                        Some("Percent."),
+                        Slot::Number,
+                        &self.beautify[5],
+                        |d| &d.beautify[5],
                         cx,
                     )),
             )

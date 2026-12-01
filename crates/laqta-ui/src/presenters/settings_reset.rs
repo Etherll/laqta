@@ -86,7 +86,6 @@ pub fn changed(scope: Scope, draft: &Settings, defaults: &Settings) -> usize {
             + differ(&draft.tray_click, &defaults.tray_click)
             + differ(&draft.editor_hidden_tools, &defaults.editor_hidden_tools)
             + differ(&draft.history.max_items, &defaults.history.max_items)
-            + differ(&draft.defaults.beautify, &defaults.defaults.beautify)
             + differ(&draft.defaults.effect_preset, &defaults.defaults.effect_preset)
             + differ(&draft.defaults.screenshots_dir, &defaults.defaults.screenshots_dir)
             + draft
@@ -121,7 +120,10 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
             d.general.clone_from(&f.general);
         }
         Scope::AfterCapture => d.after_capture = f.after_capture,
-        Scope::Image => d.image.clone_from(&f.image),
+        Scope::Image => {
+            d.image.clone_from(&f.image);
+            d.beautify.clone_from(&f.beautify);
+        }
         Scope::Naming => d.naming.clone_from(&f.naming),
         Scope::Capture => {
             let scrolling = d.capture.scrolling.clone();
@@ -163,7 +165,6 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
                 reset(page, draft, defaults);
             }
             let (d, f) = (&mut draft.defaults, &defaults.defaults);
-            d.beautify.clone_from(&f.beautify);
             d.effect_preset.clone_from(&f.effect_preset);
             d.screenshots_dir.clone_from(&f.screenshots_dir);
             draft.tray_click = defaults.tray_click;
@@ -256,12 +257,19 @@ pub struct InputTexts {
     pub auto_count: String,
     /// Start delay, scroll delay, max frames, scroll amount, ignore top, ignore bottom.
     pub scroll: [String; 6],
+    /// Background and padding: padding, background, second background, corner radius, shadow size, shadow percent.
+    pub beautify: [String; 6],
     /// The analyzer's base URL, model and prompt.
     pub cloud: [String; 3],
 }
 
 fn path_text(p: &Option<std::path::PathBuf>) -> String {
     p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// A shadow's opacity as the whole percent its field shows.
+pub fn shadow_percent(opacity: f32) -> u32 {
+    (opacity.clamp(0.0, 1.0) * 100.0).round() as u32
 }
 
 impl InputTexts {
@@ -287,6 +295,14 @@ impl InputTexts {
             sound_error: path_text(&d.general.custom_error_sound),
             clipboard_format: d.upload.clipboard_format.clone(),
             retries: d.upload.retries.to_string(),
+            beautify: [
+                d.beautify.padding.to_string(),
+                d.beautify.background.to_hex(),
+                d.beautify.background_end.map(|c| c.to_hex()).unwrap_or_default(),
+                d.beautify.corner_radius.to_string(),
+                d.beautify.shadow_size.to_string(),
+                shadow_percent(d.beautify.shadow_opacity).to_string(),
+            ],
             rec_fps: d.recording.fps.to_string(),
             rec_gif_fps: d.recording.gif_fps.to_string(),
             rec_gif_max_width: d.recording.gif_max_width.to_string(),

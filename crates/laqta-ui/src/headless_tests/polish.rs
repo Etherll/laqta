@@ -119,6 +119,25 @@ fn a_search_hit_opens_the_page_that_draws_its_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_background_of_a_capture_can_be_set(cx: &mut TestAppContext) {
+    // The window's field differs from the default, so it offers its reset and the page counts one change.
+    let (mut vcx, _dir) = open_settings_with_defaults(cx, |d| d.defaults.beautify.padding += 1);
+    let search = vcx.debug_bounds("settings-search").expect("the search box");
+    vcx.simulate_click(search.center(), Modifiers::default());
+    vcx.simulate_input("pixels around the image");
+    redraw(&mut vcx);
+    let hit = vcx.debug_bounds("search-hit-0").expect("the padding row");
+    vcx.simulate_click(hit.center(), Modifiers::default());
+    redraw(&mut vcx);
+    redraw(&mut vcx);
+
+    let reset = vcx.debug_bounds("beautify-0-reset").expect("the padding's reset");
+    vcx.simulate_click(reset.center(), Modifiers::default());
+    redraw(&mut vcx);
+    assert!(vcx.debug_bounds("beautify-0-reset").is_none(), "the padding is back at its default");
+}
+
+#[gpui::test]
 fn a_search_hit_below_the_fold_is_scrolled_to(cx: &mut TestAppContext) {
     let (mut vcx, _dir) = open_settings_with_defaults(cx, |d| d.defaults.capture.scrolling.ignore_bottom += 1);
     let search = vcx.debug_bounds("settings-search").expect("the search box");
