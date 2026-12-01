@@ -132,13 +132,14 @@ async fn transfer(
     let url = file_url(&config.url_base, &name);
     let job = move || put(&config, &password, &name, request.data, progress);
     on_worker(job).await??;
-    Ok(UploadResult { url: Some(url), ..UploadResult::default() })
+    Ok(UploadResult { url, ..UploadResult::default() })
 }
 
-/// The URL that users see for a file: the base plus the encoded file name.
-pub fn file_url(url_base: &str, name: &str) -> String {
-    let encoded = utf8_percent_encode(name, SEGMENT).to_string();
-    format!("{}/{encoded}", url_base.trim_end_matches('/'))
+/// The URL that users see for a file: the base plus the encoded file name. None without a base.
+pub fn file_url(url_base: &str, name: &str) -> Option<String> {
+    let base = url_base.trim();
+    let encoded = utf8_percent_encode(name, SEGMENT);
+    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::sxcu::with_scheme(base.to_owned()).trim_end_matches('/')))
 }
 
 /// Characters that stay literal in a URL path segment.

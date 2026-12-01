@@ -154,8 +154,12 @@ fn s3_object_urls_for_path_style_virtual_host_and_public_base() {
 
 #[test]
 fn ftp_file_urls_join_the_base_and_encode_the_name() {
-    assert_eq!(ftp::file_url("https://files.example.com/pub/", "Laqta 1#2.png"), "https://files.example.com/pub/Laqta%201%232.png");
-    assert_eq!(ftp::file_url("https://files.example.com", "a.png"), "https://files.example.com/a.png");
+    let url = |base, name| ftp::file_url(base, name).unwrap();
+    assert_eq!(url("https://files.example.com/pub/", "Laqta 1#2.png"), "https://files.example.com/pub/Laqta%201%232.png");
+    assert_eq!(url("https://files.example.com", "a.png"), "https://files.example.com/a.png");
+    assert_eq!(url("files.example.com/pub", "a.png"), "https://files.example.com/pub/a.png");
+    assert_eq!(url("ftp://files.example.com", "a.png"), "ftp://files.example.com/a.png");
+    assert_eq!(ftp::file_url(" ", "a.png"), None, "a name alone is no link");
 }
 
 #[test]

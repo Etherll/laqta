@@ -91,7 +91,7 @@ async fn transfer(
     let name = leaf_name(&request.file_name)?.to_owned();
     let url = join_url(&config.url_base, &name);
     put(config, secrets, name, request.data, progress).await?;
-    Ok(UploadResult { url: Some(url), ..UploadResult::default() })
+    Ok(UploadResult { url, ..UploadResult::default() })
 }
 
 /// Splits a remote directory into the directory to `cd` into and the prefixes to create, outermost
@@ -593,9 +593,11 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-fn join_url(base: &str, name: &str) -> String {
-    let encoded = utf8_percent_encode(name, SEGMENT).to_string();
-    format!("{}/{encoded}", base.trim_end_matches('/'))
+/// None without a base.
+fn join_url(base: &str, name: &str) -> Option<String> {
+    let base = base.trim();
+    let encoded = utf8_percent_encode(name, SEGMENT);
+    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::sxcu::with_scheme(base.to_owned()).trim_end_matches('/')))
 }
 
 fn read_secret(store: &dyn SecretStore, key: &str) -> Result<Option<String>, UploadError> {
