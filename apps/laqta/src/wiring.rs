@@ -497,7 +497,14 @@ async fn run_request(
 ) -> Result<Option<Vec<laqta_ports::TaskId>>, String> {
     use crate::requests::Route;
     match crate::requests::route(request, &app.settings())? {
-        Route::Dispatch(action, workflow) => dispatched(app.dispatch(action, workflow).await),
+        Route::Dispatch(action, workflow) => {
+            let result = app.dispatch(action, workflow).await;
+            if matches!(result, Ok(Dispatched::HotkeysToggled(_))) {
+                // The save registers or releases the shortcuts, as it does for the tray.
+                persist_hotkey_toggle(app.settings(), &importer.save);
+            }
+            dispatched(result)
+        }
         Route::DispatchFile(action, path, workflow) => {
             dispatched(app.dispatch_with(action, laqta_app::ActionInput::Files(vec![path]), workflow).await)
         }
