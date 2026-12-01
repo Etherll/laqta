@@ -75,15 +75,18 @@ pub(crate) struct History {
     pub undo: Vec<Entry>,
     pub redo: Vec<Entry>,
     pub cap: usize,
+    /// How many undo entries the saved image had, or `None` once no undo or redo leads back to it.
+    pub saved: Option<usize>,
 }
 
 impl History {
     pub fn new() -> History {
-        History { undo: Vec::new(), redo: Vec::new(), cap: DEFAULT_SNAPSHOT_CAP }
+        History { undo: Vec::new(), redo: Vec::new(), cap: DEFAULT_SNAPSHOT_CAP, saved: Some(0) }
     }
 
     pub fn push(&mut self, e: Entry) {
         self.redo.clear();
+        self.saved = self.saved.filter(|saved| *saved <= self.undo.len());
         self.undo.push(e);
         self.enforce_cap();
     }
@@ -93,7 +96,13 @@ impl History {
         let total = |h: &History| h.undo.iter().chain(&h.redo).map(Entry::bytes).sum::<usize>();
         while total(self) > self.cap && !self.undo.is_empty() {
             self.undo.remove(0);
+            self.saved = self.saved.and_then(|saved| saved.checked_sub(1));
         }
+    }
+
+    /// Whether the image is the saved one.
+    pub fn at_saved(&self) -> bool {
+        self.saved == Some(self.undo.len())
     }
 
     pub fn snapshot_bytes(&self) -> usize {

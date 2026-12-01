@@ -384,6 +384,8 @@ impl Editor {
     /// Marks the image as saved: `is_modified` is false until the next edit.
     pub fn mark_saved(&mut self) {
         self.modified = false;
+        // Text being typed is in the saved image and in no entry yet.
+        self.history.saved = self.editing.is_none().then_some(self.history.undo.len());
     }
 
     /// Changes the undo snapshot cap (bytes); drops old entries if needed.
@@ -855,7 +857,7 @@ impl Editor {
         self.undo_entry(&e);
         self.history.redo.push(e);
         self.selected = self.selected.filter(|id| self.find(*id).is_some());
-        self.modified = true;
+        self.modified = !self.history.at_saved();
         self.cleanup_cache();
     }
 
@@ -864,7 +866,7 @@ impl Editor {
         self.redo_entry(&e);
         self.history.undo.push(e);
         self.selected = self.selected.filter(|id| self.find(*id).is_some());
-        self.modified = true;
+        self.modified = !self.history.at_saved();
         self.cleanup_cache();
     }
 
@@ -1260,6 +1262,7 @@ impl Editor {
         let fresh = matches!(self.history.undo.last(), Some(Entry::Add { annotation, .. }) if annotation.id == id);
         if empty && fresh {
             self.history.undo.pop();
+            self.modified = !self.history.at_saved();
             if let Some(i) = self.index_of(id) {
                 self.annotations.remove(i);
             }

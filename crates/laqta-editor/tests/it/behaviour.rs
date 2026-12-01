@@ -30,6 +30,29 @@ fn undo_redo_round_trips() {
     });
 }
 
+/// Undoing back to the saved image leaves nothing to save; a new edit after that does.
+#[test]
+fn undo_back_to_the_saved_image_is_unmodified() {
+    in_pool(|| {
+        let mut e = editor();
+        drag(&mut e, (5.0, 5.0), (30.0, 30.0), Mods::default());
+        e.execute(Command::Undo);
+        assert!(!e.is_modified());
+        e.execute(Command::Redo);
+        assert!(e.is_modified());
+        e.mark_saved();
+        e.execute(Command::Undo);
+        assert!(e.is_modified(), "the saved image has the mark");
+        e.execute(Command::Redo);
+        assert!(!e.is_modified());
+        e.execute(Command::Undo);
+        drag(&mut e, (8.0, 8.0), (20.0, 20.0), Mods::default());
+        assert!(e.is_modified(), "as many edits as the saved image, but not the same");
+        e.execute(Command::Undo);
+        assert!(e.is_modified());
+    });
+}
+
 #[test]
 fn export_matches_view() {
     in_pool(|| {
