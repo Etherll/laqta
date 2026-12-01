@@ -1900,7 +1900,7 @@ impl Render for EditorWindow {
                     "v" if m.ctrl => return this.paste(window, cx),
                     // With no mark to copy, Ctrl+C copies the picture.
                     "c" if m.ctrl && this.chrome.selection.is_none() && !this.chrome.editing_text => return this.copy(window, cx),
-                    "c" | "x" if m.ctrl && this.chrome.selection.is_some() => this.mark_copied = true,
+                    "c" | "x" if m.ctrl && this.chrome.selection.is_some() && !this.chrome.editing_text => this.mark_copied = true,
                     _ => {}
                 }
                 if let Some(key) = editor_key(key) {
@@ -2064,6 +2064,9 @@ mod tests {
         }
         holds(ClipboardContent::Text("two\r\nlines".into()));
         press(&mut vcx, "secondary-v");
+        view.update(&mut vcx, |this, _| this.mark_copied = false);
+        press(&mut vcx, "secondary-c");
+        assert!(!view.read_with(&vcx, |this, _| this.mark_copied), "nothing is copied while typing");
         press(&mut vcx, "escape");
         // A box left empty goes with the typing.
         assert_eq!(state(&vcx).0, 3);
