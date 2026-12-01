@@ -141,6 +141,28 @@ fn text_matches_file_name_prefix_url_and_host() {
 }
 
 #[test]
+fn text_finds_parts_of_names_and_tags() {
+    let db = History::open_in_memory().unwrap();
+    let mut login = new_item(date(2026, 11, 7).at(9, 0, 0, 0), HistoryKind::Image, "mylogin_100%.png");
+    login.tags = vec!["Bug 12".into()];
+    db.add(&login).unwrap();
+    db.add(&new_item(date(2026, 11, 7).at(9, 1, 0, 0), HistoryKind::Image, "スクリーンショット.png")).unwrap();
+    let found = |text: &str| -> Vec<String> {
+        let query = HistoryQuery { text: Some(text.into()), ..Default::default() };
+        db.query(&query).unwrap().into_iter().map(|item| item.file_name).collect()
+    };
+
+    assert_eq!(found("login"), ["mylogin_100%.png"]);
+    assert_eq!(found("ショット"), ["スクリーンショット.png"]);
+    assert_eq!(found("bug login"), ["mylogin_100%.png"]);
+    assert_eq!(found("0%"), ["mylogin_100%.png"]);
+    assert!(found("bug ショット").is_empty());
+
+    let tag = HistoryQuery { tag: Some("bug 12".into()), ..Default::default() };
+    assert_eq!(names(&db.query(&tag).unwrap()), ["mylogin_100%.png"], "a tag in any case");
+}
+
+#[test]
 fn text_with_fts_syntax_characters_does_not_error() {
     let (db, _) = seeded();
     let text = |text: &str| HistoryQuery { text: Some(text.into()), ..Default::default() };

@@ -233,23 +233,24 @@ impl History {
         let mut sql = format!("SELECT {COLUMNS} FROM history AS h WHERE 1 = 1");
         let mut params: Vec<Value> = Vec::new();
 
-        // Each word must match somewhere: a file-name prefix (FTS5), or a substring of the URL or host.
+        // Each word must match somewhere: a word of the file name (FTS5), or a part of the file name, the URL, the host
+        // or a tag.
         for word in q.text.as_deref().unwrap_or_default().split_whitespace() {
             sql.push_str(
                 " AND (h.id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) \
-                 OR h.url LIKE ? ESCAPE '\\' OR h.host LIKE ? ESCAPE '\\')",
+                 OR h.file_name LIKE ? ESCAPE '\\' OR h.url LIKE ? ESCAPE '\\' OR h.host LIKE ? ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM history_tags AS w WHERE w.item_id = h.id AND w.tag LIKE ? ESCAPE '\\'))",
             );
             let like = format!("%{}%", escape_like(word));
             params.push(Value::Text(fts_phrase(word)));
-            params.push(Value::Text(like.clone()));
-            params.push(Value::Text(like));
+            params.extend(std::iter::repeat_n(Value::Text(like), 4));
         }
         if let Some(kind) = q.kind {
             sql.push_str(" AND h.kind = ?");
             params.push(Value::Text(kind_text(kind).to_owned()));
         }
         if let Some(tag) = &q.tag {
-            sql.push_str(" AND EXISTS (SELECT 1 FROM history_tags AS t WHERE t.item_id = h.id AND t.tag = ?)");
+            sql.push_str(" AND EXISTS (SELECT 1 FROM history_tags AS t WHERE t.item_id = h.id AND t.tag = ? COLLATE NOCASE)");
             params.push(Value::Text(tag.clone()));
         }
         if q.uploaded {

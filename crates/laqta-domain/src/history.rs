@@ -62,8 +62,8 @@ pub struct NewHistoryItem {
     pub tags: Vec<String>,
 }
 
-/// Filters are ANDed. `text` matches each whitespace-separated word against the file name (prefix
-/// match) or the URL and host (substring). `from` and `to` are both inclusive. `limit` 0 means no
+/// Filters are ANDed. `text` matches each whitespace-separated word against a part of the file name,
+/// the URL, the host or a tag. `tag` ignores case. `from` and `to` are both inclusive. `limit` 0 means no
 /// limit. Results are newest first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HistoryQuery {
