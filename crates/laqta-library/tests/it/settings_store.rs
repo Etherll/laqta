@@ -111,6 +111,9 @@ fn newer_version_is_an_error_and_is_left_alone() {
     assert!(matches!(error, LibraryError::TooNew { found: 9, supported: 3 }), "{error}");
     assert!(store.path().exists());
     assert!(!dir.path().join("settings.json.corrupt-1").exists());
+    // The next save replaces the file, so a copy stays.
+    store.save(&prefs("older", 1), 3, at(10)).unwrap();
+    assert_eq!(read_json(&dir.path().join("settings.json.version-9"))["name"], "future");
 }
 
 #[test]

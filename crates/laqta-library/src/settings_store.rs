@@ -39,7 +39,7 @@ impl SettingsStore {
     /// A missing file gives `T::default()`. A file that cannot be parsed or migrated into `T` is
     /// corrupt: the newest backup that loads is returned instead. If no backup loads, the bad file
     /// is renamed to `settings.json.corrupt-<n>` and `T::default()` is returned. A file from a newer
-    /// version is an error, and nothing is renamed.
+    /// version is an error; it is copied to `settings.json.version-<n>`, since the next save replaces it.
     pub fn load<T: DeserializeOwned + Default>(&self, current: u32, migrations: &[Migration]) -> Result<T, LibraryError> {
         let path = self.path();
         let bytes = match fs::read(&path) {
@@ -47,7 +47,15 @@ impl SettingsStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
             Err(error) => return Err(error.into()),
         };
-        if let Some(value) = decode::<T>(&bytes, current, migrations)? {
+        let decoded = decode::<T>(&bytes, current, migrations);
+        if let Err(LibraryError::TooNew { found, .. }) = &decoded {
+            let aside = self.dir.join(format!("settings.json.version-{found}"));
+            match fs::copy(&path, &aside) {
+                Ok(_) => tracing::warn!(kept_as = %aside.display(), "settings are from a newer version"),
+                Err(error) => tracing::warn!(%error, "could not keep a copy of the newer settings"),
+            }
+        }
+        if let Some(value) = decoded? {
             return Ok(value);
         }
 
