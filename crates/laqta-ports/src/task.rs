@@ -152,6 +152,7 @@ pub enum TaskEvent {
     UploadStarted {
         id: TaskId,
         destination: String,
+        file_name: String,
     },
     Progress {
         id: TaskId,

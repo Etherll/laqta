@@ -196,7 +196,7 @@ impl Job {
                 return Err(Ended::Failed(AppError::Cancelled));
             }
         }
-        self.emit(TaskEvent::UploadStarted { id: self.id, destination: destination_id.clone() });
+        self.emit(TaskEvent::UploadStarted { id: self.id, destination: destination_id.clone(), file_name: request.file_name.clone() });
         let mut retries = 0;
         loop {
             let upload = async { Some(destination.upload(request.clone(), self.progress_callback()).await) };

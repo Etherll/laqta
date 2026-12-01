@@ -160,7 +160,11 @@ impl TaskList {
                 row.error = Some(error.to_string());
                 row.detail = error.to_string();
             }
-            TaskEvent::UploadStarted { destination, .. } => {
+            TaskEvent::UploadStarted { destination, file_name, .. } => {
+                // A file picked for upload is not saved first, so no event named it yet.
+                if row.path.is_none() {
+                    row.title.clone_from(file_name);
+                }
                 row.uploading = true;
                 row.detail = format!("Uploading to {destination}");
             }
@@ -324,7 +328,8 @@ mod tests {
     fn upload_progress() {
         let mut list = TaskList::default();
         let id = TaskId(9);
-        list.apply(&TaskEvent::UploadStarted { id, destination: "imgur".into() });
+        list.apply(&TaskEvent::UploadStarted { id, destination: "imgur".into(), file_name: "notes.pdf".into() });
+        assert_eq!(list.rows()[0].title, "notes.pdf");
         list.apply(&TaskEvent::Progress { id, sent: 50, total: Some(200) });
         assert_eq!(list.rows()[0].detail, "Uploading 25%");
         assert!(list.rows()[0].uploading);

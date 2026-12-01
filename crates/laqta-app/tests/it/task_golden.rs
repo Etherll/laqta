@@ -195,7 +195,7 @@ fn describe(event: &TaskEvent, dir: &Path) -> (u64, String) {
         TaskEvent::Printed { id, path } => (id.0, format!("printed {}", relative(dir, path))),
         TaskEvent::TextFound { id, step, text } => (id.0, format!("text_found {step} {text:?}")),
         TaskEvent::Failed { id, error } => (id.0, format!("failed {}", error_kind(error))),
-        TaskEvent::UploadStarted { id, destination } => (id.0, format!("upload_started {destination}")),
+        TaskEvent::UploadStarted { id, destination, .. } => (id.0, format!("upload_started {destination}")),
         TaskEvent::Progress { id, sent, total } => (id.0, format!("progress {sent} {total:?}")),
         TaskEvent::UploadRetry { id, attempt, .. } => (id.0, format!("upload_retry {attempt}")),
         TaskEvent::Uploaded { id, .. } => (id.0, "uploaded".to_owned()),
