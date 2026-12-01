@@ -134,6 +134,11 @@ struct EffectsWindow {
     flash: crate::flash::Flash,
 }
 
+/// The first "Preset N" no preset has: presets are looked up by name.
+fn free_name(presets: &[Preset]) -> String {
+    (presets.len() + 1..).map(|n| format!("Preset {n}")).find(|name| presets.iter().all(|p| p.name != *name)).unwrap_or_default()
+}
+
 /// A checkerboard-and-gradient sample, used until the user opens an image.
 fn sample_image() -> Bitmap {
     let (w, h) = (480u32, 300u32);
@@ -503,24 +508,22 @@ impl EffectsWindow {
         cx.notify();
     }
 
-    fn import_sxie(&mut self, cx: &mut Context<Self>) {
+    fn import_sxie(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.global::<UiState>().services.sxie_read.clone();
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX effect", &["sxie"]).pick_file().await else { return Ok(None) };
             let bytes = std::fs::read(file.path()).map_err(|e| e.to_string())?;
             read(&bytes).map(Some)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match r {
                     Ok(Some(preset)) => {
                         this.say((format!("Imported \"{}\". Save to keep it.", preset.name), true), cx);
                         this.presets.retain(|p| p.name != preset.name);
                         this.presets.push(preset);
-                        this.selected = this.presets.len() - 1;
-                        this.selected_effect = None;
-                        this.render_preview(cx);
+                        this.select_preset(this.presets.len() - 1, window, cx);
                     }
                     Ok(None) => {}
                     Err(e) => this.say((crate::presenters::notice::failure_line("Couldn't import the effect", &e.to_string()), false), cx),
@@ -669,8 +672,7 @@ impl EffectsWindow {
                         "New preset",
                         false,
                         cx.listener(|this, _, w, cx| {
-                            let n = this.presets.len() + 1;
-                            this.presets.push(Preset { name: format!("Preset {n}"), effects: Vec::new() });
+                            this.presets.push(Preset { name: free_name(&this.presets), effects: Vec::new() });
                             let last = this.presets.len() - 1;
                             this.select_preset(last, w, cx);
                         }),
@@ -702,7 +704,7 @@ impl EffectsWindow {
                 "sxie-import",
                 IconName::FolderOpen,
                 "Import .sxie…",
-                Box::new(cx.listener(|this, _, _, cx| this.import_sxie(cx))),
+                Box::new(cx.listener(|this, _, window, cx| this.import_sxie(window, cx))),
             ))
             .child(ghost_row(
                 "sxie-export",
@@ -1069,7 +1071,11 @@ impl EffectsWindow {
                     false,
                     cx.listener(|this, _, w, cx| {
                         if this.presets.len() > 1 {
-                            this.presets.remove(this.selected);
+                            let removed = this.presets.remove(this.selected);
+                            // Empty means the first preset; a name no preset has would fail every capture.
+                            if this.after_capture == removed.name {
+                                this.after_capture.clear();
+                            }
                             let i = this.selected.saturating_sub(1);
                             this.select_preset(i, w, cx);
                         }
@@ -1296,5 +1302,12 @@ mod tests {
         spawner.run_all();
         vcx.run_until_parked();
         assert_eq!(spawner.calls(), first + 1, "then one more, with the newest settings");
+    }
+
+    #[test]
+    fn a_new_preset_takes_a_name_no_preset_has() {
+        let presets: Vec<Preset> = ["Preset 2", "Preset 3"].map(|name| Preset { name: name.into(), effects: Vec::new() }).into();
+        assert_eq!(free_name(&presets), "Preset 4");
+        assert_eq!(free_name(&presets[..1]), "Preset 3");
     }
 }
