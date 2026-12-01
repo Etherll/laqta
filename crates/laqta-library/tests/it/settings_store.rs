@@ -180,6 +180,22 @@ fn backups_rotate_to_the_newest_five() {
 }
 
 #[test]
+fn the_newest_backup_of_each_of_the_last_seven_days_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    for day in 1..=10 {
+        for hour in [9, 10] {
+            store.save(&prefs("daily", 1), 1, date(2026, 11, day).at(hour, 0, 0, 0)).unwrap();
+        }
+    }
+    let names = backup_names(&dir);
+    let days: std::collections::BTreeSet<&str> = names.iter().map(|name| &name[9..17]).collect();
+    assert_eq!(days.into_iter().collect::<Vec<_>>(), ["20261104", "20261105", "20261106", "20261107", "20261108", "20261109", "20261110"]);
+    assert!(names.contains(&"settings-20261104-100000.json".to_owned()), "the day's newest: {names:?}");
+    assert_eq!(names.len(), 9, "the five newest, and one for each of the four days before them: {names:?}");
+}
+
+#[test]
 fn weekly_backup_is_written_once_per_iso_week() {
     let dir = tempfile::tempdir().unwrap();
     let store = store_in(&dir);

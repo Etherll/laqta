@@ -14,8 +14,10 @@ use crate::LibraryError;
 /// Upgrades settings from version `i + 1` to version `i + 2`. Version 1 is the first.
 pub type Migration = fn(Value) -> Value;
 
-/// Daily backups kept in `backups/`. Weekly ones are kept without a limit.
-const DAILY_BACKUPS_KEPT: usize = 5;
+/// Backups kept in `backups/`: the newest ones, and the newest of each of the last days. Weekly ones are kept without
+/// a limit.
+const NEWEST_BACKUPS_KEPT: usize = 5;
+const DAYS_OF_BACKUPS_KEPT: usize = 7;
 
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
@@ -188,8 +190,17 @@ fn is_backup_name(path: &Path) -> bool {
 
 fn prune_daily_backups(backups: &Path) {
     let files = backup_files(backups);
-    let excess = files.len().saturating_sub(DAILY_BACKUPS_KEPT);
-    for old in &files[..excess] {
+    let mut days = Vec::new();
+    for (age, old) in files.iter().rev().enumerate() {
+        // "settings-20261107": the files are newest first, so the first of a day is its newest.
+        let day = old.file_name().and_then(|name| name.to_str()).and_then(|name| name.get(..17)).map(str::to_owned);
+        let newest_of_its_day = day.is_some() && !days.contains(&day);
+        if newest_of_its_day {
+            days.push(day);
+        }
+        if age < NEWEST_BACKUPS_KEPT || (newest_of_its_day && days.len() <= DAYS_OF_BACKUPS_KEPT) {
+            continue;
+        }
         if let Err(error) = fs::remove_file(old) {
             tracing::warn!(path = %old.display(), %error, "could not remove an old settings backup");
         }
