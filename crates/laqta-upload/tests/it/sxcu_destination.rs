@@ -188,6 +188,7 @@ fn paste_ee_sends_the_text_as_escaped_json() {
     let seen = server.finish();
 
     assert_eq!(seen[0].header("content-type"), Some("application/json"));
+    assert!(seen[0].header("x-auth-token").is_some(), "Paste.ee answers 401 without an application key");
     let sent: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
     assert_eq!(sent["sections"][0]["contents"], body);
     assert_eq!(result.url.as_deref(), Some("https://paste.ee/p/xyz"));
