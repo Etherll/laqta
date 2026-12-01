@@ -185,7 +185,7 @@ enum Deferred {
     Smart(Smart),
 }
 
-/// The editor's AI tools, run on the whole current image.
+/// The editor's AI tools and effect presets, run on the whole current image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Smart {
     CopyText,
@@ -193,6 +193,8 @@ enum Smart {
     /// Fill the box (image pixels) with what the model thinks is behind it.
     Erase(laqta_domain::geometry::PhysRect),
     Describe,
+    /// The effect preset at this place in the settings. Through the app, so its image files are read.
+    Effect(usize),
 }
 
 impl Smart {
@@ -203,6 +205,7 @@ impl Smart {
             Smart::RemoveBackground => AiTool::RemoveBackground,
             Smart::Erase(_) => AiTool::Erase,
             Smart::Describe => AiTool::Describe,
+            Smart::Effect(_) => AiTool::Effect,
         }
     }
 }
@@ -666,6 +669,10 @@ impl EditorWindow {
                     let text = app.analyze(image.clone(), prompt).await?;
                     SmartResult::Description { image, text }
                 }
+                Smart::Effect(i) => match app.settings().effect_presets.get(i) {
+                    Some(preset) => SmartResult::Image(app.apply_preset(image, preset.clone()).await?),
+                    None => return Err(laqta_ports::AppError::Cancelled),
+                },
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1268,6 +1275,12 @@ impl EditorWindow {
                         let _ = entity.update(cx, |this, cx| this.command(c, window, cx));
                     }
                 };
+                let effect = |i: usize| {
+                    let entity = entity.clone();
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = entity.update(cx, |this, cx| this.smart(Smart::Effect(i), window, cx));
+                    }
+                };
                 menu = menu
                     .item(
                         PopupMenuItem::new("Rotate left")
@@ -1297,8 +1310,7 @@ impl EditorWindow {
                 }
                 for (i, p) in presets.iter().enumerate() {
                     let name = if p.name.is_empty() { format!("Preset {}", i + 1) } else { p.name.clone() };
-                    menu = menu
-                        .item(PopupMenuItem::new(name).icon(Icon::new(IconName::Sparkles)).on_click(run(Command::ApplyEffect(p.clone()))));
+                    menu = menu.item(PopupMenuItem::new(name).icon(Icon::new(IconName::Sparkles)).on_click(effect(i)));
                 }
                 menu
             },
@@ -1736,9 +1748,54 @@ impl Render for EditorWindow {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use laqta_domain::effects::draw::{Placement, SizeMode};
+    use laqta_domain::effects::{Draw, Effect, EffectItem, Preset};
     use laqta_domain::geometry::PhysRect;
 
-    use super::rect_mask;
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    /// A preset whose image can't be read changes nothing: the marks stay marks, and the window says why.
+    #[gpui::test]
+    fn an_effect_preset_that_fails_leaves_the_edit_alone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let ui = services(spawner.clone(), dir.path());
+        let mut settings = ui.app.settings();
+        let logo = Draw::Image {
+            path: dir.path().join("gone.png").display().to_string(),
+            placement: Placement::TopLeft,
+            offset: (0, 0),
+            size_mode: SizeMode::DontResize,
+            opacity: 1.0,
+        };
+        settings.effect_presets =
+            vec![Preset { name: "Logo".into(), effects: vec![EffectItem { effect: Effect::Draw(logo), enabled: true }] }];
+        ui.app.set_settings(settings);
+        install(cx, ui);
+        let image = Bitmap::new(8, 8, laqta_domain::PixelFormat::Rgba8, vec![255; 256].into()).expect("an image");
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(image, None, None, window, cx));
+                view = Some(editor.clone());
+                cx.new(|cx| Root::new(editor, window, cx))
+            })
+            .expect("a window")
+        });
+        let (view, mut vcx) = (view.expect("the editor"), VisualTestContext::from_window(window.into(), cx));
+        vcx.update(|window, cx| view.update(cx, |this, cx| this.smart(Smart::Effect(0), window, cx)));
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        vcx.run_until_parked();
+        view.read_with(&vcx, |this, _| {
+            assert!(this.message.as_ref().is_some_and(|m| m.error), "it says so");
+            assert!(!this.chrome.can_undo, "nothing was changed");
+        });
+    }
 
     #[test]
     fn the_erase_mask_covers_the_box_clamped_to_the_image() {

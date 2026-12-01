@@ -96,13 +96,14 @@ fn sentence(message: &str) -> String {
     first + chars.as_str()
 }
 
-/// The editor's AI tools, by what their notices say.
+/// The editor's AI tools and effect presets, by what their notices say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiTool {
     CopyText,
     RemoveBackground,
     Erase,
     Describe,
+    Effect,
 }
 
 impl AiTool {
@@ -113,6 +114,7 @@ impl AiTool {
             AiTool::RemoveBackground => "Removing the background…",
             AiTool::Erase => "Erasing…",
             AiTool::Describe => "Describing the image…",
+            AiTool::Effect => "Applying the effects…",
         }
     }
 
@@ -123,6 +125,7 @@ impl AiTool {
             AiTool::RemoveBackground => "Couldn't remove the background",
             AiTool::Erase => "Couldn't erase that",
             AiTool::Describe => "Couldn't describe the image",
+            AiTool::Effect => "Couldn't apply the effects",
         }
     }
 }
