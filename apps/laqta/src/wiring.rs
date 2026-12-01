@@ -1720,6 +1720,23 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 let importer = importer.clone();
                 Arc::new(move |path: std::path::PathBuf| importer.sharex(&path))
             },
+            import_history: {
+                let history = history.clone();
+                Arc::new(move |path: &std::path::Path| {
+                    let history = history.as_deref().ok_or("History is turned off.")?;
+                    laqta_library::import_sharex_history_file(history, path).map_err(|e| e.to_string())
+                })
+            },
+            export_backup: {
+                let (data, history) = (data.clone(), history.clone());
+                Arc::new(move |to: &std::path::Path| {
+                    laqta_library::export_archive(&data, to, history.as_deref()).map_err(|e| e.to_string())
+                })
+            },
+            stage_backup: {
+                let data = data.clone();
+                Arc::new(move |from: &std::path::Path| laqta_library::stage_archive(from, &data).map_err(|e| e.to_string()))
+            },
             remote_storages: {
                 let app = app.clone();
                 let deps = host_deps.clone();
@@ -1765,16 +1782,18 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             },
             sxie_read: {
                 let assets = data.join(crate::imports::EFFECTS_DIR);
-                Arc::new(move |bytes: &[u8]| laqta_import::import_sxie(bytes, &assets).map_err(|e| e.to_string()))
+                Arc::new(move |path: &std::path::Path| {
+                    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                    laqta_import::import_sxie(&bytes, &assets).map_err(|e| e.to_string())
+                })
             },
             sxie_write: Arc::new(|preset: &laqta_domain::effects::Preset| laqta_import::write_sxie(preset).map_err(|e| e.to_string())),
             // A switch the user flips settles the first-run default: a retry must not undo their choice.
             autostart: Arc::new(UserAutostart { inner: platform.autostart.clone(), marker: data.join(AUTOSTART_MARKER) }),
             integration: platform.integration.clone(),
             add_custom_uploader: {
-                let uploaders = uploaders.clone();
-                let dir = data.join("uploaders");
-                Arc::new(move |json: String| crate::uploads::add_custom(&uploaders, &dir, &json))
+                let importer = importer.clone();
+                Arc::new(move |path: &std::path::Path| importer.uploader(path))
             },
             remove_custom_uploader: {
                 let uploaders = uploaders.clone();

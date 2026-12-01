@@ -576,8 +576,7 @@ impl EffectsWindow {
         let read = cx.global::<UiState>().services.sxie_read.clone();
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX effect", &["sxie"]).pick_file().await else { return Ok(None) };
-            let bytes = std::fs::read(file.path()).map_err(|e| e.to_string())?;
-            read(&bytes).map(Some)
+            read(file.path()).map(Some)
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -606,7 +605,7 @@ impl EffectsWindow {
             let Some(file) = rfd::AsyncFileDialog::new().set_file_name(format!("{}.sxie", preset.name)).save_file().await else {
                 return Ok(None);
             };
-            std::fs::write(file.path(), bytes).map_err(|e| e.to_string())?;
+            output::write_file(file.path(), &bytes)?;
             Ok::<_, String>(Some(file.path().display().to_string()))
         });
         cx.spawn(async move |this, cx| {

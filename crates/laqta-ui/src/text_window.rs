@@ -1,7 +1,6 @@
 //! A tool's text result, beside the image it came from: OCR, image analysis, QR codes and the
 //! window inspector. The text is editable, so the user can fix a misread word before copying.
 
-use std::fs;
 use std::sync::Arc;
 
 use gpui::{
@@ -134,7 +133,7 @@ impl TextWindow {
             let path = file.path().to_path_buf();
             // Off the UI thread: the write never blocks a frame.
             let written = text.clone();
-            let saved = cx.background_spawn(async move { fs::write(&path, text) }).await;
+            let saved = cx.background_spawn(async move { crate::presenters::output::write_file(&path, text.as_bytes()) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.saved = saved.is_ok().then_some(written);
                 this.notice = Some(if saved.is_ok() { "Saved" } else { "Couldn't save the file" });

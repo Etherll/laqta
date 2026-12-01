@@ -2827,8 +2827,7 @@ impl SettingsWindow {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Custom uploader", &["sxcu", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            let json = std::fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
-            add(json).map(Some)
+            add(file.path()).map(Some)
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2870,15 +2869,13 @@ impl SettingsWindow {
     }
 
     fn export_archive(&mut self, cx: &mut Context<Self>) {
-        let services = cx.global::<UiState>().services.clone();
+        let export = cx.global::<UiState>().services.export_backup.clone();
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().set_file_name("Laqta-backup.zip").add_filter("Zip", &["zip"]).save_file().await
             else {
                 return Ok(None);
             };
-            laqta_library::export_archive(&services.data_dir, file.path(), services.history.as_deref())
-                .map(|_| Some(file.path().display().to_string()))
-                .map_err(|e| e.to_string())
+            export(file.path()).map(|()| Some(file.path().display().to_string()))
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2892,14 +2889,12 @@ impl SettingsWindow {
     }
 
     fn import_archive(&mut self, cx: &mut Context<Self>) {
-        let services = cx.global::<UiState>().services.clone();
+        let stage = cx.global::<UiState>().services.stage_backup.clone();
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Zip", &["zip"]).pick_file().await else {
                 return Ok(None);
             };
-            // Staged, not written: the running app holds the history database open (and on Windows
-            // cannot replace it), and its next save would overwrite the imported settings.
-            laqta_library::stage_archive(file.path(), &services.data_dir).map(Some).map_err(|e| e.to_string())
+            stage(file.path()).map(Some)
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2919,15 +2914,17 @@ impl SettingsWindow {
     }
 
     fn import_sharex(&mut self, cx: &mut Context<Self>) {
-        let Some(history) = cx.global::<UiState>().services.history.clone() else {
+        let services = &cx.global::<UiState>().services;
+        if services.history.is_none() {
             self.report(Err("History is turned off.".into()), cx);
             return;
-        };
+        }
+        let import = services.import_history.clone();
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["db", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            laqta_library::import_sharex_history_file(&history, file.path()).map(Some).map_err(|e| e.to_string())
+            import(file.path()).map(Some)
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
