@@ -20,6 +20,8 @@ const MANUAL_NOTICE: &str = "Scroll the page yourself; capture stops when it sto
 const AUTO_END_UNCHANGED: u32 = 2;
 /// Unchanged frames in a row that end a manual scroll: the user has stopped.
 const MANUAL_END_UNCHANGED: u32 = 6;
+/// The same before the page has moved at all: the user is still reading the notice and reaching for the page.
+const MANUAL_START_UNCHANGED: u32 = 34;
 
 impl App {
     pub(crate) async fn scrolling_capture(
@@ -51,6 +53,7 @@ impl App {
         let mut taken = 1;
         let mut unchanged = 0;
         let mut manual = false;
+        let mut moved = false;
         while taken < max_frames {
             if !manual {
                 match self.ports.input.scroll(x, y, scrolling.method, scrolling.scroll_amount) {
@@ -59,19 +62,38 @@ impl App {
                         manual = true;
                         self.notify_manual(&ts);
                     }
-                    Err(error) => return Err(AppError::from(error)),
+                    Err(error) if !moved => return Err(AppError::from(error)),
+                    // What is stitched so far is kept.
+                    Err(error) => {
+                        tracing::warn!(frames = taken, %error, "scrolling capture: cannot scroll on, stopping");
+                        break;
+                    }
                 }
             }
             self.pause(scrolling.scroll_delay_ms).await;
-            let frame = self.capture_rect(rect, request).await?;
+            let frame = match self.capture_rect(rect, request).await {
+                Ok(frame) => frame,
+                Err(error) if !moved => return Err(error),
+                Err(error) => {
+                    tracing::warn!(frames = taken, %error, "scrolling capture: no further frame, stopping");
+                    break;
+                }
+            };
             let (next, step) = self.push_frame(stitcher, frame).await?;
             stitcher = next;
             taken += 1;
             match step {
-                StitchStep::Added { .. } => unchanged = 0,
+                StitchStep::Added { .. } => {
+                    unchanged = 0;
+                    moved = true;
+                }
                 StitchStep::NoChange => {
                     unchanged += 1;
-                    let limit = if manual { MANUAL_END_UNCHANGED } else { AUTO_END_UNCHANGED };
+                    let limit = match (manual, moved) {
+                        (false, _) => AUTO_END_UNCHANGED,
+                        (true, true) => MANUAL_END_UNCHANGED,
+                        (true, false) => MANUAL_START_UNCHANGED,
+                    };
                     if unchanged >= limit {
                         break;
                     }
