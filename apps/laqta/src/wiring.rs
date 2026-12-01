@@ -1185,6 +1185,9 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             }
         }
     }));
+    let name_counter = data.join("name-counter");
+    app.set_name_counter(crate::name_counter::load(&name_counter));
+    spawner.spawn(Box::pin(crate::name_counter::keep(app.clone(), name_counter, spawner.clone())));
     if let Some(h) = &history {
         h.release_when_idle(clock.clone(), spawner.clone());
         app.attach_history(h.clone());

@@ -12,6 +12,7 @@ mod local_models;
 mod logging;
 mod media;
 mod models;
+mod name_counter;
 mod notifier;
 mod ocr;
 mod requests;

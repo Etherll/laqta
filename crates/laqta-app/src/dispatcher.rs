@@ -196,6 +196,16 @@ impl App {
         self.task.stop_all();
     }
 
+    /// The `%i` number the next saved file gets.
+    pub fn name_counter(&self) -> u64 {
+        self.task.name_counter()
+    }
+
+    /// Goes on from the number an earlier run ended with.
+    pub fn set_name_counter(&self, next: u64) {
+        self.task.set_name_counter(next);
+    }
+
     /// Every task that is queued or running, lowest id first.
     pub fn unfinished_tasks(&self) -> Vec<TaskId> {
         self.task.unfinished()

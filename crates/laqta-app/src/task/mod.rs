@@ -85,7 +85,7 @@ struct Context {
     reporter: Reporter,
     /// The save slots: choosing a name and writing happen one at a time.
     saves: Arc<Queue>,
-    /// The value of `%i` for the next saved file. Starts at 1 and advances once per file written.
+    /// The value of `%i` for the next saved file. Starts at 1, or where the last run ended, and advances once per file written.
     counter: Arc<AtomicU64>,
     effects: Arc<crate::effects::EffectRunner>,
 }
@@ -120,6 +120,14 @@ impl Task {
             effects,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn name_counter(&self) -> u64 {
+        self.counter.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_name_counter(&self, next: u64) {
+        self.counter.store(next, Ordering::SeqCst);
     }
 
     /// A new task id, for a recording (its events carry the id, but it is not a Task job).
