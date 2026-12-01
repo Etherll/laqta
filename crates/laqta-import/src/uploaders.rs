@@ -187,6 +187,9 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
             }
         } else {
             account.values.insert("tls".to_owned(), tls_mode(object, protocol).to_owned());
+            if json::flag(object, "IsActive") == Some(true) {
+                account.values.insert("active".to_owned(), "true".to_owned());
+            }
         }
         let password =
             json::text(object, "Password").and_then(|stored| reveal(stored, &format!("the password of FTP account `{name}`"), warnings));

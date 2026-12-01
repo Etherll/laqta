@@ -176,7 +176,7 @@ fn ftp_config(account: &HostAccount) -> crate::hosts::ftp::FtpConfig {
         username: account.get("username").into(),
         directory: literal_folder(account.get("directory")).into(),
         url_base: String::new(),
-        passive: true,
+        passive: !account.flag("active"),
         tls,
     }
 }

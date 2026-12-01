@@ -159,6 +159,7 @@ impl HostKind {
                 f!("directory", "Directory", false, "/"),
                 f!("url_base", "URL base", false, ""),
                 f!("tls", "TLS (none/explicit/implicit)", false, "none"),
+                f!("active", "Active mode (true/false)", false, "false"),
             ],
             HostKind::Sftp => &[
                 f!("host", "Host", false, ""),

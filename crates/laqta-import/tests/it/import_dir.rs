@@ -269,7 +269,7 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     std::fs::write(
         dir.path().join("UploadersConfig.json"),
         r#"{"FTPAccountList": [
-            {"Name": "Secure", "Protocol": "FTPS", "Host": "ftps.example.test", "Port": 990, "Username": "carol",
+            {"Name": "Secure", "Protocol": "FTPS", "Host": "ftps.example.test", "Port": 990, "Username": "carol", "IsActive": true,
              "Password": "", "FTPSEncryption": "Implicit", "SubFolderPath": "", "HttpHomePath": "", "Keypath": ""},
             {"Name": "Keys", "Protocol": "SFTP", "Host": "sftp.example.test", "Port": 22, "Username": "dave",
              "Password": "", "Passphrase": "open sesame", "SubFolderPath": "up", "HttpHomePath": "", "Keypath": "/keys/id_ed25519"}
@@ -281,6 +281,7 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     let ftp = result.settings.hosts.iter().find(|host| host.kind == HostKind::Ftp).unwrap();
     assert_eq!(ftp.get("host"), "ftps.example.test");
     assert_eq!(ftp.get("tls"), "implicit");
+    assert!(ftp.flag("active"));
 
     let sftp = result.settings.hosts.iter().find(|host| host.kind == HostKind::Sftp).unwrap();
     assert_eq!(sftp.get("key_path"), "/keys/id_ed25519");

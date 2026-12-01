@@ -215,7 +215,7 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     username: a.get("username").into(),
                     directory: String::new(),
                     url_base: String::new(),
-                    passive: true,
+                    passive: !a.flag("active"),
                     tls,
                 };
                 let secrets = deps.secrets.clone();
