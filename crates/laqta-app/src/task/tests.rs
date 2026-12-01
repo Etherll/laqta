@@ -406,6 +406,37 @@ fn stop_after_save() {
     });
 }
 
+/// A watermark's date is the capture's, as in ShareX.
+#[test]
+fn the_tokens_in_an_effect_s_text_are_expanded() {
+    use laqta_domain::effects::draw::{Draw, Placement};
+    use laqta_domain::effects::{Effect, EffectItem, Preset, TextSpec};
+
+    let effects = crate::effects::EffectRunner::default();
+    let drawn = Arc::new(Mutex::new(String::new()));
+    effects.attach_text(Arc::new({
+        let drawn = drawn.clone();
+        move |spec| {
+            *drawn.lock().unwrap() = spec.text.clone();
+            None
+        }
+    }));
+    let text = Draw::Text {
+        text: TextSpec { text: "Taken %y-%mo-%d, %width px, 100%".into(), ..TextSpec::default() },
+        placement: Placement::TopLeft,
+        offset: (0, 0),
+        background: None,
+        padding: 0,
+        corner_radius: 0,
+    };
+    let preset = Preset { name: "p".into(), effects: vec![EffectItem { effect: Effect::Draw(text), enabled: true }] };
+    let image = two_frames().remove(0).image;
+    in_compute_pool(|| {
+        let _ = block_on(effects.apply(&ports(Arc::new(InlineSpawner::default())), image, preset));
+    });
+    assert_eq!(*drawn.lock().unwrap(), "Taken 2026-11-07, 4 px, 100%");
+}
+
 /// A host that takes the upload and never answers.
 struct Stuck;
 
