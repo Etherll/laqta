@@ -1,7 +1,6 @@
 //! Nextcloud and ownCloud: the file is PUT to the user's WebDAV folder, then a public share link is
 //! made through the OCS API. `direct_link` appends `/download` to the link. Without a share, the
-//! result is the WebDAV URL. The folder must exist already: `laqta_http` has no MKCOL, so the host
-//! does not create it, and a missing folder fails with a message that says so. The app password is
+//! result is the WebDAV URL. A missing folder is created. The app password is
 //! read from `SecretStore` under `laqta/nextcloud/app_password`.
 
 use std::fmt;
@@ -11,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use laqta_http::{Body, Method, Request};
 use laqta_ports::BoxFuture;
-use laqta_ports::upload::{Destination, ProgressCallback, SecretStore, UploadError, UploadRequest, UploadResult};
+use laqta_ports::upload::{Destination, ProgressCallback, SecretStore, UploadData, UploadError, UploadRequest, UploadResult};
 use percent_encoding::utf8_percent_encode;
 use serde::Deserialize;
 
@@ -93,15 +92,28 @@ async fn transfer(
     }
     let webdav_url = format!("{server}{dav_path}");
 
-    let mut put = Request::new(Method::Put, webdav_url.clone());
-    put.headers = vec![auth.clone(), ("OCS-APIRequest".to_owned(), "true".to_owned())];
-    put.body = Body::Bytes { data: data_bytes(request.data)?, content_type: request.mime };
-    let response = laqta_http::send_with_progress(put, progress).await.map_err(http_error)?;
+    let put = |data: UploadData| -> Result<Request, UploadError> {
+        let mut put = Request::new(Method::Put, webdav_url.clone());
+        put.headers = vec![auth.clone(), ("OCS-APIRequest".to_owned(), "true".to_owned())];
+        put.body = Body::Bytes { data: data_bytes(data)?, content_type: request.mime.clone() };
+        Ok(put)
+    };
+    let mut response = laqta_http::send_with_progress(put(request.data.clone())?, Arc::clone(&progress)).await.map_err(http_error)?;
+    // 409: a folder on the way doesn't exist.
     if response.status == 409 {
-        return Err(UploadError::BadResponse(format!(
-            "the folder {} does not exist on the server; create it in Nextcloud first",
-            config.directory
-        )));
+        let mut folder_url = format!("{server}/remote.php/dav/files/{user}");
+        for part in &folder {
+            folder_url.push('/');
+            folder_url.extend(utf8_percent_encode(part, PATH_SEGMENT));
+            let mut mkcol = Request::new(Method::MkCol, folder_url.clone());
+            mkcol.headers = vec![auth.clone()];
+            let made = laqta_http::send(mkcol).await.map_err(http_error)?;
+            // 405: it's there already.
+            if made.status != 405 {
+                check(made, None)?;
+            }
+        }
+        response = laqta_http::send_with_progress(put(request.data)?, progress).await.map_err(http_error)?;
     }
     check(response, None)?;
 

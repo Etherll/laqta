@@ -30,6 +30,8 @@ pub enum Method {
     Put,
     Patch,
     Delete,
+    /// WebDAV: makes a folder.
+    MkCol,
 }
 
 /// One part of a multipart body.

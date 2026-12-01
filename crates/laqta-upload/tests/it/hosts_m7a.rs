@@ -302,12 +302,37 @@ fn nextcloud_without_a_share_returns_the_webdav_url() {
 }
 
 #[test]
-fn nextcloud_a_missing_folder_says_so() {
-    let server = Server::start(vec![Canned::new(409, "")]);
+fn nextcloud_makes_a_missing_folder() {
+    // The outer folder is there already (405).
+    let server = Server::start(vec![Canned::new(409, ""), Canned::new(405, ""), Canned::new(201, ""), Canned::new(201, "")]);
     let config = nextcloud::NextcloudConfig {
         server: server.url(""),
         username: "alice".to_owned(),
-        directory: "/Missing".to_owned(),
+        directory: "/Shots/New one".to_owned(),
+        share: false,
+        direct_link: false,
+    };
+    let destination = nextcloud::Nextcloud::new(config, store(&[(nextcloud::SECRET_KEY, "app-pass")]));
+
+    let result = block_on(destination.upload(file_request("a.png", "image/png", b"x"), progress())).unwrap();
+
+    let recorded = server.finish();
+    let calls: Vec<(&str, &str)> = recorded.iter().map(|call| (call.method.as_str(), call.target.as_str())).collect();
+    let root = "/remote.php/dav/files/alice/Shots";
+    let file = format!("{root}/New%20one/a.png");
+    assert_eq!(calls, [("PUT", file.as_str()), ("MKCOL", root), ("MKCOL", &format!("{root}/New%20one")), ("PUT", &file)]);
+    assert!(recorded.iter().all(|call| call.header("authorization").is_some()));
+    assert_eq!(recorded[3].body, b"x".to_vec());
+    assert!(result.url.is_some());
+}
+
+#[test]
+fn nextcloud_a_folder_it_may_not_make_is_an_error() {
+    let server = Server::start(vec![Canned::new(409, ""), Canned::new(403, "")]);
+    let config = nextcloud::NextcloudConfig {
+        server: server.url(""),
+        username: "alice".to_owned(),
+        directory: "/Locked".to_owned(),
         share: true,
         direct_link: false,
     };
@@ -315,9 +340,8 @@ fn nextcloud_a_missing_folder_says_so() {
 
     let error = block_on(destination.upload(file_request("a.png", "image/png", b"x"), progress())).unwrap_err();
 
-    server.finish();
-    let UploadError::BadResponse(message) = &error else { panic!("{error:?}") };
-    assert!(message.contains("does not exist"), "{message}");
+    assert_eq!(server.finish().len(), 2);
+    assert!(matches!(error, UploadError::Auth(_)), "{error:?}");
 }
 
 #[test]

@@ -175,6 +175,8 @@ fn reqwest_method(method: Method) -> reqwest::Method {
         Method::Put => reqwest::Method::PUT,
         Method::Patch => reqwest::Method::PATCH,
         Method::Delete => reqwest::Method::DELETE,
+        // An extension method of plain letters is always valid.
+        Method::MkCol => reqwest::Method::from_bytes(b"MKCOL").unwrap_or(reqwest::Method::PUT),
     }
 }
 
