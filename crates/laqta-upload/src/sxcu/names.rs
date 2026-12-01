@@ -1,6 +1,6 @@
 //! ShareX expands its file-name tokens (`%y`, `%mo`, `%rn`, …) in a custom uploader's arguments,
-//! parameters and headers before the `{…}` syntax runs. The request URL and `Data` body keep their
-//! `%` as written.
+//! parameters, headers and `Data` body before the `{…}` syntax runs. The request URL keeps its `%` as
+//! written.
 
 use std::sync::OnceLock;
 

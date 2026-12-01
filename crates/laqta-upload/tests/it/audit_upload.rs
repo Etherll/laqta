@@ -138,6 +138,15 @@ fn audit_bug_name_pattern_tokens_not_expanded_in_arguments() {
     assert_ne!(pairs[0].1, "%y", "ShareX expands %y to the year");
 }
 
+/// ShareX expands the name tokens in `Data` too.
+#[test]
+fn name_tokens_in_a_data_body_are_expanded() {
+    let file = json!({ "RequestURL": "https://h/up", "Body": "JSON", "Data": r#"{"year":"%y","text":"{input}"}"# }).to_string();
+    let Body::Bytes { data, .. } = build(&file, Some("at %y")).unwrap().body else { panic!("a JSON body") };
+    let year = jiff::Zoned::now().year();
+    assert_eq!(String::from_utf8(data).unwrap(), format!(r#"{{"year":"{year}","text":"at %y"}}"#), "the input stays as it is");
+}
+
 /// ShareX omits `Name` from a `.sxcu` file when it equals the request URL's host name, and the
 /// host name then serves as the display name. Such files are common; Laqta refuses them.
 #[test]
