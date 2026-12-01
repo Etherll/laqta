@@ -137,6 +137,16 @@ fn s3_object_urls_for_path_style_virtual_host_and_public_base() {
 
     config.public_url_base = Some("https://cdn.example.com/media".to_owned());
     assert_eq!(s3::object_url(&config, "shots/a b.png").unwrap(), "https://cdn.example.com/media/shots/a%20b.png");
+
+    // ShareX stores both without a scheme, and adds it as it uploads.
+    config.public_url_base = Some("cdn.example.com".to_owned());
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://cdn.example.com/a.png");
+    config.public_url_base = None;
+    config.endpoint = "s3.amazonaws.com".to_owned();
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://my-bucket.s3.amazonaws.com/a.png");
+    config.endpoint = "minio.lan:9000".to_owned();
+    config.use_path_style = true;
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://minio.lan:9000/my-bucket/a.png");
 }
 
 #[test]
