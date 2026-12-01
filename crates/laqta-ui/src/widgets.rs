@@ -3,8 +3,9 @@
 //! Space activate them.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 use gpui_component::{ActiveTheme as _, Icon};
 
@@ -56,9 +57,14 @@ thread_local! {
     static SEARCH_ROWS: std::cell::RefCell<Option<CollectedRows>> = const { std::cell::RefCell::new(None) };
     /// The row to highlight, as (section, label); an empty section matches any.
     static HIGHLIGHT: std::cell::RefCell<Option<(String, SharedString)>> = const { std::cell::RefCell::new(None) };
+    /// Told where the highlighted row is drawn, so the page can scroll to it.
+    static REVEAL: std::cell::RefCell<Option<Reveal>> = const { std::cell::RefCell::new(None) };
     /// The section heading built last, so a row knows which section it is in.
     static SECTION: std::cell::RefCell<SharedString> = const { std::cell::RefCell::new(SharedString::new_static("")) };
 }
+
+/// Called with the bounds of the highlighted row while it is laid out.
+pub(crate) type Reveal = std::rc::Rc<dyn Fn(Bounds<Pixels>, &mut Window)>;
 
 /// Clears the search and highlight state when dropped, so a build that panics does not leave it set
 /// for the next render on this thread.
@@ -68,6 +74,7 @@ impl Drop for ClearOnDrop {
     fn drop(&mut self) {
         SEARCH_ROWS.with(|rows| *rows.borrow_mut() = None);
         HIGHLIGHT.with(|h| *h.borrow_mut() = None);
+        REVEAL.with(|r| *r.borrow_mut() = None);
         SECTION.with(|s| *s.borrow_mut() = SharedString::new_static(""));
     }
 }
@@ -82,10 +89,12 @@ pub(crate) fn collect_rows<R>(build: impl FnOnce() -> R) -> Vec<(String, String,
 
 /// Runs `build` with the row `target` (section, label) drawn highlighted: a settings search result
 /// the user just opened. Two rows with one label in different sections light up only the one meant.
-pub(crate) fn with_highlight<R>(target: Option<(String, SharedString)>, build: impl FnOnce() -> R) -> R {
+/// `reveal` learns where that row is.
+pub(crate) fn with_highlight<R>(target: Option<(String, SharedString)>, reveal: Reveal, build: impl FnOnce() -> R) -> R {
     let _clear = ClearOnDrop;
     SECTION.with(|s| *s.borrow_mut() = SharedString::new_static(""));
     HIGHLIGHT.with(|h| *h.borrow_mut() = target);
+    REVEAL.with(|r| *r.borrow_mut() = Some(reveal));
     build()
 }
 
@@ -141,6 +150,7 @@ pub(crate) fn row_full(
             *wanted == label && (section.is_empty() || SECTION.with(|s| s.borrow().as_ref() == section.as_str()))
         })
     });
+    let reveal = if highlighted { REVEAL.with(|r| r.borrow().clone()) } else { None };
     let mut text_col = div()
         .flex_1()
         .min_w_0()
@@ -164,6 +174,10 @@ pub(crate) fn row_full(
         .min_h(px(52.))
         .py(px(8.))
         .when(highlighted, |row| row.bg(t.accent).rounded(crate::theme::radius::CARD).px(space::S3).mx(-space::S3))
+        .when_some(reveal, |row, reveal| {
+            let spot = canvas(move |bounds, window, _| reveal(bounds, window), |_, _, _, _| {});
+            row.relative().child(spot.absolute().inset_0())
+        })
         .child(text_col)
         .children(reset.map(|r| reset_button(r, cx)))
         .child(slot_el.flex_none().flex().justify_end().child(control))

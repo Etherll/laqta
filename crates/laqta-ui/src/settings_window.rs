@@ -188,6 +188,10 @@ struct SettingsWindow {
     index: Option<Vec<crate::presenters::settings_search::Entry>>,
     /// The row a search result opened, drawn highlighted until the page changes.
     highlight: Option<(String, SharedString)>,
+    /// Set until the opened result's row has been scrolled to.
+    reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The scroll position, and the page it belongs to (none for the search results).
+    scrolled: (Option<Page>, gpui::ScrollHandle),
 }
 
 struct RecordingInputs {
@@ -318,6 +322,8 @@ impl SettingsWindow {
             query: String::new(),
             index: None,
             highlight: None,
+            reveal: std::rc::Rc::default(),
+            scrolled: (None, gpui::ScrollHandle::new()),
             rec,
             auto_interval,
             auto_count,
@@ -686,7 +692,22 @@ impl SettingsWindow {
         self.query.clear();
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.highlight = Some((section, label.into()));
+        self.reveal.set(true);
         cx.notify();
+    }
+
+    /// Scrolls the page once to the row a search result opened, when that row is out of sight.
+    fn reveal_row(&self) -> widgets::Reveal {
+        let (pending, scroll) = (self.reveal.clone(), self.scrolled.1.clone());
+        std::rc::Rc::new(move |row, window| {
+            let view = scroll.bounds();
+            if !pending.take() || (row.top() >= view.top() && row.bottom() <= view.bottom()) {
+                return;
+            }
+            let at = scroll.offset();
+            scroll.set_offset(gpui::point(at.x, at.y - (row.top() - view.top() - view.size.height / 3.)));
+            window.on_next_frame(|window, _| window.refresh());
+        })
     }
 
     /// One page's body.
@@ -820,6 +841,7 @@ impl SettingsWindow {
         fresh.search = self.search.clone();
         fresh.query = std::mem::take(&mut self.query);
         fresh.highlight = self.highlight.take();
+        fresh.scrolled = self.scrolled.clone();
         // What the window opened with, and what a reset claimed, outlive the rebuild: Save compares
         // against them.
         fresh.opened = std::mem::take(&mut self.opened);
@@ -3741,12 +3763,18 @@ impl Render for SettingsWindow {
         if self.page == Page::Recording {
             self.check_encoders(cx);
         }
+        // One scroll position per page: a page opens at its top, not where the last one was left.
+        let area = (!searching).then_some(self.page);
+        if self.scrolled.0 != area {
+            self.scrolled = (area, gpui::ScrollHandle::new());
+        }
+        let scroll = self.scrolled.1.clone();
         let (title, description, content) = if searching {
             let (heading, results) = self.search_results(window, cx);
             ("Search".to_owned(), heading, results)
         } else {
             let (title, description) = page_header(self.page);
-            let content = widgets::with_highlight(self.highlight.clone(), || self.page_content(self.page, window, cx));
+            let content = widgets::with_highlight(self.highlight.clone(), self.reveal_row(), || self.page_content(self.page, window, cx));
             (title.to_owned(), description.to_owned(), content)
         };
         let search_box = div()
@@ -3789,27 +3817,33 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .child(
-                // One scroll position per page: a page opens at its top, not where the last one was left.
-                div().id("settings-scroll").flex_1().overflow_y_scrollbar().id(("settings-scroll", self.page as usize)).child(
-                    div()
-                        .max_w(px(780.))
-                        .mx_auto()
-                        .px(space::S8)
-                        .pt(space::S6)
-                        .pb(space::S10)
-                        .flex()
-                        .flex_col()
-                        .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div().id("settings-scroll").size_full().track_scroll(&scroll).overflow_y_scroll().child(
                             div()
+                                .max_w(px(780.))
+                                .mx_auto()
+                                .px(space::S8)
+                                .pt(space::S6)
+                                .pb(space::S10)
                                 .flex()
-                                .items_start()
-                                .gap(space::S4)
-                                .child(widgets::settings_header(title, description, cx).flex_1().min_w_0())
-                                .when(!searching, |d| d.children(self.page_reset(cx))),
-                        )
-                        .when(!searching, |d| d.children(self.override_note(cx)))
-                        .child(content),
-                ),
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(space::S4)
+                                        .child(widgets::settings_header(title, description, cx).flex_1().min_w_0())
+                                        .when(!searching, |d| d.children(self.page_reset(cx))),
+                                )
+                                .when(!searching, |d| d.children(self.override_note(cx)))
+                                .child(content),
+                        ),
+                    )
+                    .vertical_scrollbar(&scroll),
             )
             .child(footer);
         // Ctrl+F (Cmd+F on macOS) jumps to the search field; Escape there empties it.
