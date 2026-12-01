@@ -2720,7 +2720,8 @@ impl SettingsWindow {
         let services = &cx.global::<UiState>().services;
         let (now, host) = (services.clock.now(), services.host.clone());
         let preview = |input: &Entity<InputState>, cx: &App| present::name_preview(&Self::value(input, cx), now, &host);
-        let (p1, p2, p3) = (preview(&self.pattern, cx), preview(&self.window_pattern, cx), preview(&self.subfolder, cx));
+        let (p1, p2) = (preview(&self.pattern, cx), preview(&self.window_pattern, cx));
+        let p3 = present::subfolder_preview(&Self::value(&self.subfolder, cx), now, &host);
         let muted = cx.theme().muted_foreground;
         let token = |group: &'static str, items: &'static str| {
             div()
@@ -2735,7 +2736,7 @@ impl SettingsWindow {
                 widgets::section("Names", cx)
                     .child(self.input_row("pattern-reset", "File name", Some(format!("Preview: {p1}")), Slot::Field, &self.pattern, |d| &d.pattern, cx))
                     .child(self.input_row("window-pattern-reset", "File name for window captures", Some(format!("Preview: {p2}")), Slot::Field, &self.window_pattern, |d| &d.window_pattern, cx))
-                    .child(self.input_row("subfolder-reset", "Subfolder", Some(format!("Preview: {p3}")), Slot::Field, &self.subfolder, |d| &d.subfolder, cx)),
+                    .child(self.input_row("subfolder-reset", "Subfolder", Some(p3), Slot::Field, &self.subfolder, |d| &d.subfolder, cx)),
             )
             .child(
                 widgets::section("Tokens you can use", cx)

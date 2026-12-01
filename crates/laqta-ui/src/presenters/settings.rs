@@ -169,6 +169,17 @@ pub fn clear_hidden_overrides(patch: &mut TaskSettingsPatch) {
 
 /// A preview of a name pattern with fixed sample values.
 pub fn name_preview(pattern: &str, now: jiff::civil::DateTime, host: &HostInfo) -> String {
+    with_sample(now, host, |ctx| naming::file_name(pattern, ctx))
+}
+
+/// A preview of a subfolder pattern, whose slashes make folders.
+pub fn subfolder_preview(pattern: &str, now: jiff::civil::DateTime, host: &HostInfo) -> String {
+    let expanded = with_sample(now, host, |ctx| naming::expand(pattern, ctx));
+    let folders: Vec<&str> = expanded.split(['/', '\\']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    if folders.is_empty() { "No subfolder".into() } else { format!("Preview: {}", folders.join("/")) }
+}
+
+fn with_sample(now: jiff::civil::DateTime, host: &HostInfo, work: impl FnOnce(&mut NameContext<'_>) -> String) -> String {
     let mut n = 7u64;
     let mut rng = || {
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -189,7 +200,7 @@ pub fn name_preview(pattern: &str, now: jiff::civil::DateTime, host: &HostInfo) 
         read_lines: &no_files,
         rng: &mut rng,
     };
-    naming::file_name(pattern, &mut ctx)
+    work(&mut ctx)
 }
 
 /// Text for each hotkey bound more than once, e.g. "Ctrl+PrintScreen is used by 2 workflows".
@@ -222,6 +233,8 @@ mod tests {
     fn preview_uses_pattern() {
         let now = jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0);
         assert_eq!(name_preview("Laqta_%y-%mo-%d", now, &HostInfo::default()), "Laqta_2026-11-07");
+        assert_eq!(subfolder_preview("%y/%mo", now, &HostInfo::default()), "Preview: 2026/11");
+        assert_eq!(subfolder_preview("", now, &HostInfo::default()), "No subfolder");
     }
 
     #[test]
