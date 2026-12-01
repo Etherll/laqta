@@ -2272,7 +2272,7 @@ impl SettingsWindow {
                     ))
                     .child(widgets::action_row(
                         "ShareX history only",
-                        Some("The capture history file (History.json)."),
+                        Some("The capture history file (History.db, or History.json of older versions)."),
                         widgets::pill("sharex-history", "Choose file…", Pill::Default, false, cx.listener(|this, _, _, cx| this.import_sharex(cx)), cx),
                         cx,
                     )),
@@ -2613,7 +2613,7 @@ impl SettingsWindow {
             return;
         };
         let task = cx.background_spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["json"]).pick_file().await else {
+            let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["db", "json"]).pick_file().await else {
                 return Ok(None);
             };
             laqta_library::import_sharex_history_file(&history, file.path()).map(Some).map_err(|e| e.to_string())

@@ -213,6 +213,36 @@ fn a_file_that_is_neither_form_is_an_error_and_stores_nothing() {
     assert!(all(&db).is_empty());
 }
 
+/// Current ShareX keeps its history in SQLite. A second import finds everything there already.
+#[test]
+fn import_reads_a_history_db_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("History.db");
+    let sharex = rusqlite::Connection::open(&path).unwrap();
+    sharex
+        .execute_batch(
+            r#"CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, FileName TEXT, FilePath TEXT, DateTime TEXT, Type TEXT,
+                Host TEXT, URL TEXT, ThumbnailURL TEXT, DeletionURL TEXT, ShortenedURL TEXT, Tags TEXT);
+            INSERT INTO History (FileName, FilePath, DateTime, Type, Host, URL, ThumbnailURL, DeletionURL, ShortenedURL, Tags) VALUES
+                ('a.png', 'C:\Shots\a.png', '2025-05-01T12:34:56.7890000+02:00', 'Image', 'Imgur', 'https://i.example/a', NULL, '',
+                    NULL, '{"WindowTitle":"Notes","ProcessName":"notepad"}'),
+                ('b.txt', NULL, '2025-05-02T08:00:00.0000000+02:00', 'Text', NULL, NULL, NULL, NULL, NULL, NULL),
+                ('bad', NULL, 'yesterday', 'File', NULL, NULL, NULL, NULL, NULL, NULL);"#,
+        )
+        .unwrap();
+    let db = History::open_in_memory().unwrap();
+    let report = import_sharex_history_file(&db, &path).unwrap();
+    assert_eq!(report, ImportReport { imported: 2, skipped: 0, failed: 1 });
+    let items = all(&db);
+    let shot = by_name(&items)["a.png"];
+    assert_eq!(shot.time, date(2025, 5, 1).at(12, 34, 56, 0));
+    assert_eq!((shot.kind, shot.url.as_deref(), shot.deletion_url.as_deref()), (HistoryKind::Image, Some("https://i.example/a"), None));
+    assert_eq!(shot.tags, ["WindowTitle=Notes", "ProcessName=notepad"]);
+
+    let again = import_sharex_history_file(&db, &path).unwrap();
+    assert_eq!(again, ImportReport { imported: 0, skipped: 2, failed: 1 });
+}
+
 #[test]
 fn import_reads_a_history_json_file() {
     let dir = tempfile::tempdir().unwrap();

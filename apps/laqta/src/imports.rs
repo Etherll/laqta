@@ -69,6 +69,15 @@ impl Importer {
         Ok(name)
     }
 
+    /// SQLite reads a file, so the database from the folder or backup lies beside Laqta's own for the import.
+    fn history_db(&self, history: &History, bytes: &[u8]) -> Result<u32, String> {
+        let path = self.uploaders_dir.with_file_name("sharex-history.db");
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        let report = laqta_library::import_sharex_history_file(history, &path).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&path);
+        report.map(|report| report.imported)
+    }
+
     /// A ShareX folder (with `ApplicationConfig.json` and friends) or a `.sxb` backup.
     pub fn sharex(&self, path: &Path) -> Result<String, String> {
         let base = self.app.settings();
@@ -87,13 +96,20 @@ impl Importer {
                 warnings.push(format!("secret {key} not saved: {e}"));
             }
         }
-        let mut history = String::new();
+        let mut items = None;
         if let (Some(json), Some(h)) = (&result.history_json, &self.history) {
             match laqta_library::import_sharex_history(h, json) {
-                Ok(rep) => history = format!(", {} history items", rep.imported),
+                Ok(rep) => items = Some(rep.imported),
                 Err(e) => warnings.push(format!("history not imported: {e}")),
             }
         }
+        if let (Some(bytes), Some(h)) = (&result.history_db, &self.history) {
+            match self.history_db(h, bytes) {
+                Ok(imported) => items = Some(items.unwrap_or(0) + imported),
+                Err(e) => warnings.push(format!("history not imported: {e}")),
+            }
+        }
+        let history = items.map(|items| format!(", {items} history items")).unwrap_or_default();
         let workflows = result.settings.workflows.len();
         (self.save)(result.settings)?;
         for w in &warnings {
