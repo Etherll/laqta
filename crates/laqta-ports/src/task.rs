@@ -239,6 +239,24 @@ pub enum TaskEvent {
 }
 
 impl TaskEvent {
+    /// The event for a log line. Text that was read and links that were made don't belong in a log people
+    /// attach to bug reports: a QR code can hold a password, a deletion link deletes the upload.
+    pub fn describe(&self) -> String {
+        let name = match self {
+            TaskEvent::TextFound { step, text, .. } => {
+                return format!("TextFound {{ id: {:?}, step: {step:?}, characters: {} }}", self.id(), text.chars().count());
+            }
+            TaskEvent::Uploaded { .. } => "Uploaded",
+            TaskEvent::Shortened { .. } => "Shortened",
+            TaskEvent::UrlCopied { .. } => "UrlCopied",
+            TaskEvent::UrlOpened { .. } => "UrlOpened",
+            TaskEvent::Shared { .. } => "Shared",
+            TaskEvent::ShowUrl { .. } => "ShowUrl",
+            other => return format!("{other:?}"),
+        };
+        format!("{name} {{ id: {:?} }}", self.id())
+    }
+
     pub fn id(&self) -> TaskId {
         match self {
             TaskEvent::StatusChanged { id, .. }
@@ -277,5 +295,30 @@ impl TaskEvent {
             | TaskEvent::RecordingStopped { id, .. }
             | TaskEvent::RecordingFailed { id, .. } => *id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_leaves_read_text_and_links_out() {
+        let id = TaskId(1);
+        let secret = || "SECRET".to_owned();
+        let events = [
+            TaskEvent::TextFound { id, step: "qr", text: secret() },
+            TaskEvent::Uploaded { id, url: secret(), thumbnail_url: Some(secret()), deletion_url: Some(secret()), path: None },
+            TaskEvent::Shortened { id, url: secret() },
+            TaskEvent::UrlCopied { id, text: secret() },
+            TaskEvent::UrlOpened { id, url: secret() },
+            TaskEvent::Shared { id, url: secret() },
+            TaskEvent::ShowUrl { id, url: secret(), qr: true },
+        ];
+        for event in events {
+            let line = event.describe();
+            assert!(line.contains("TaskId(1)") && !line.contains("SECRET"), "{line}");
+        }
+        assert_eq!(TaskEvent::Copied { id }.describe(), "Copied { id: TaskId(1) }");
     }
 }

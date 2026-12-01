@@ -1174,7 +1174,11 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     spawner.spawn(Box::pin(async move {
         loop {
             match events.recv().await {
-                Ok(event) => tracing::info!(?event, "task event"),
+                // A tick per second, or per percent of an upload, would bury the rest.
+                Ok(event @ (laqta_ports::TaskEvent::Progress { .. } | laqta_ports::TaskEvent::RecordingTick { .. })) => {
+                    tracing::debug!(event = event.describe(), "task event")
+                }
+                Ok(event) => tracing::info!(event = event.describe(), "task event"),
                 Err(async_broadcast::RecvError::Overflowed(skipped)) => tracing::warn!(skipped, "task events were skipped"),
                 Err(async_broadcast::RecvError::Closed) => break,
             }
