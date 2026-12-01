@@ -604,12 +604,14 @@ fn repair_loaded(s: &mut Settings) {
     }
 }
 
-/// Holds a quit while a stopped recording's file is being made, and for a moment after, so Task can record the
-/// file. A second quit ends the wait.
+/// Stops a running recording, and holds a quit while its file is being made and for a moment after, so Task can
+/// record the file. A second quit ends the wait.
 fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
     const STEP: Duration = Duration::from_millis(100);
     const TASK_LIMIT: Duration = Duration::from_secs(10);
     let asked_again = || !matches!(quit.recv_timeout(STEP), Err(mpsc::RecvTimeoutError::Timeout));
+    // A recording still running is kept, like one that was stopped first.
+    app.recording_stop();
     if !app.is_finishing_recording() {
         return;
     }
