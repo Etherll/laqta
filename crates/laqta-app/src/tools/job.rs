@@ -117,8 +117,6 @@ pub enum ToolJob {
 /// What a [`ToolJob`] produced.
 #[derive(Debug)]
 pub enum ToolOutput {
-    /// The job wrote the output the caller named.
-    Done,
     Path(PathBuf),
     Paths(Vec<PathBuf>),
     Diff(Diff),
@@ -163,19 +161,12 @@ impl App {
             ToolJob::Thumbnails { paths, max_width, max_height, out_dir } => {
                 O::Paths(super::thumbnail_files(ports, &paths, max_width, max_height, &out_dir).await?)
             }
-            ToolJob::ConvertVideo { input, output, spec } => {
-                super::convert_video(ports, &input, &output, spec).await?;
-                O::Done
-            }
+            ToolJob::ConvertVideo { input, output, spec } => O::Path(super::convert_video(ports, &input, &output, spec).await?),
             ToolJob::TrimVideo { input, output, start_secs, duration_secs } => {
-                super::trim_video(ports, &input, &output, start_secs, duration_secs).await?;
-                O::Done
+                O::Path(super::trim_video(ports, &input, &output, start_secs, duration_secs).await?)
             }
             ToolJob::VideoThumbnails { input, out_dir, count } => O::Paths(super::video_thumbnails(ports, &input, &out_dir, count).await?),
-            ToolJob::Gif { input, output, fps, width } => {
-                super::make_gif(ports, &input, &output, fps, width).await?;
-                O::Done
-            }
+            ToolJob::Gif { input, output, fps, width } => O::Path(super::make_gif(ports, &input, &output, fps, width).await?),
             ToolJob::QrDecodeFile(path) => O::Lines(super::qr_decode_file(ports, &path).await?),
             ToolJob::Hash { path, kinds } => O::Hashes(super::hash_file(ports, &path, &kinds).await?),
             ToolJob::Metadata(path) => O::Pairs(super::read_metadata(ports, &path).await?),

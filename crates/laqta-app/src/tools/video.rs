@@ -11,22 +11,32 @@ use super::common::{file_stem, io_error};
 use crate::Ports;
 use crate::files;
 
-/// Converts `input` to `output` with `spec`. The output folder is created when it is missing.
-pub async fn convert_video(ports: &Ports, input: &Path, output: &Path, spec: TranscodeSpec) -> Result<(), AppError> {
-    if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        files::create_dir_all(ports.spawner.as_ref(), dir.to_path_buf()).await.map_err(io_error)?;
+/// Converts `input` to `output` with `spec`, or to the next free name when `output` exists, and returns the path written.
+/// The output folder is created when it is missing. A failed run leaves no file.
+pub async fn convert_video(ports: &Ports, input: &Path, output: &Path, spec: TranscodeSpec) -> Result<PathBuf, AppError> {
+    let spawner = ports.spawner.as_ref();
+    let dir = output.parent().unwrap_or(Path::new(""));
+    if !dir.as_os_str().is_empty() {
+        files::create_dir_all(spawner, dir.to_path_buf()).await.map_err(io_error)?;
     }
-    Ok(ports.media.transcode(input, output, spec).await?)
+    let ext = output.extension().unwrap_or_default().to_string_lossy();
+    let candidates: Vec<PathBuf> = naming::candidates(dir, "", &file_stem(output), &ext).collect();
+    let output = files::first_free(spawner, candidates).await.map_err(io_error)?;
+    if let Err(error) = ports.media.transcode(input, &output, spec).await {
+        let _ = files::remove(spawner, output).await;
+        return Err(error.into());
+    }
+    Ok(output)
 }
 
 /// Keeps `duration_secs` of `input` from `start_secs`, written to `output` with the adapter's default codec.
-pub async fn trim_video(ports: &Ports, input: &Path, output: &Path, start_secs: f64, duration_secs: f64) -> Result<(), AppError> {
+pub async fn trim_video(ports: &Ports, input: &Path, output: &Path, start_secs: f64, duration_secs: f64) -> Result<PathBuf, AppError> {
     let spec = TranscodeSpec { start_secs: Some(start_secs), duration_secs: Some(duration_secs), ..TranscodeSpec::default() };
     convert_video(ports, input, output, spec).await
 }
 
 /// Makes an animated GIF from `input` at `fps` frames per second. A `width` of 0 keeps the source width.
-pub async fn make_gif(ports: &Ports, input: &Path, output: &Path, fps: u32, width: u32) -> Result<(), AppError> {
+pub async fn make_gif(ports: &Ports, input: &Path, output: &Path, fps: u32, width: u32) -> Result<PathBuf, AppError> {
     let spec =
         TranscodeSpec { codec: Some(VideoCodec::Gif), fps: Some(fps), width: (width > 0).then_some(width), ..TranscodeSpec::default() };
     convert_video(ports, input, output, spec).await

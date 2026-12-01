@@ -625,6 +625,24 @@ fn video_wrappers_send_the_specs_they_choose() {
 }
 
 #[test]
+fn a_video_tool_never_writes_over_a_file() {
+    on_pool(|| {
+        block_on(async {
+            let h = harness(Vec::new());
+            let dir = TempDir::new().unwrap();
+            let clip = dir.path().join("clip.gif");
+            std::fs::write(&clip, b"the user's").unwrap();
+
+            let made = make_gif(&h.ports, &dir.path().join("clip.mp4"), &clip, 10, 0).await.unwrap();
+
+            assert_eq!(made, dir.path().join("clip_2.gif"));
+            assert_eq!(h.media.transcodes.lock().unwrap()[0].1, made);
+            assert_eq!(std::fs::read(&clip).unwrap(), b"the user's");
+        })
+    });
+}
+
+#[test]
 fn video_thumbnails_take_evenly_spaced_frames() {
     on_pool(|| {
         block_on(async {

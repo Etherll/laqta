@@ -577,7 +577,6 @@ impl Job {
                 }
             };
         }
-        let done = |out: O| matches!(out, O::Done).then_some(()).ok_or("unexpected tool output");
         match self {
             Job::Colour(s) => {
                 let c = t::parse_color(&s).ok_or("not a color")?;
@@ -634,16 +633,12 @@ impl Job {
             Job::Video(p, ext, codec, width) => {
                 let out = with_suffix(&p, "-converted", Some(&ext));
                 let spec = laqta_ports::TranscodeSpec { codec: Some(codec), width, ..Default::default() };
-                done(app.run_tool(J::ConvertVideo { input: p, output: out.clone(), spec }).await.map_err(|e| e.to_string())?)?;
+                let out = run!(J::ConvertVideo { input: p, output: out, spec }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::Trim(p, start, dur) => {
                 let out = with_suffix(&p, "-trimmed", None);
-                done(
-                    app.run_tool(J::TrimVideo { input: p, output: out.clone(), start_secs: start, duration_secs: dur })
-                        .await
-                        .map_err(|e| e.to_string())?,
-                )?;
+                let out = run!(J::TrimVideo { input: p, output: out, start_secs: start, duration_secs: dur }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::VideoThumbs(p, n) => {
@@ -652,7 +647,7 @@ impl Job {
             }
             Job::Gif(p, fps, w) => {
                 let out = with_suffix(&p, "", Some("gif"));
-                done(app.run_tool(J::Gif { input: p, output: out.clone(), fps, width: w }).await.map_err(|e| e.to_string())?)?;
+                let out = run!(J::Gif { input: p, output: out, fps, width: w }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::QrMake(s) => {
