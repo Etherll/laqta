@@ -41,8 +41,25 @@ const DOWNLOAD_TIMEOUT_SECS: u64 = 60 * 60;
 pub fn file_name_from_url(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let last = path.rsplit('/').next().unwrap_or("");
-    let name = percent_encoding::percent_decode_str(last).decode_utf8_lossy().into_owned();
-    if name.is_empty() || name.contains("://") { "download".into() } else { name }
+    let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
+    // An encoded slash (`images%2Fcat.png`) is a folder too.
+    let name = decoded.rsplit(['/', '\\']).next().unwrap_or("");
+    if matches!(name, "" | "." | "..") || name.contains("://") { "download".into() } else { name.to_owned() }
+}
+
+/// `name` with the extension of the type the server named, for a URL that ends in none (`/photo/1234`).
+fn with_extension_of(name: String, mime: &str) -> String {
+    let extension = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return name,
+    };
+    if name.contains('.') { name } else { format!("{name}.{extension}") }
 }
 
 impl Uploaders for SharedRegistry {
@@ -74,7 +91,8 @@ impl Uploaders for SharedRegistry {
                 return Err(UploadError::Server { status: resp.status, body: resp.text() });
             }
             let mime = resp.header("content-type").unwrap_or("application/octet-stream").split(';').next().unwrap_or("").trim().to_string();
-            Ok((resp.body, file_name_from_url(&resp.url), mime))
+            let name = with_extension_of(file_name_from_url(&resp.url), &mime);
+            Ok((resp.body, name, mime))
         })
     }
 }
@@ -87,5 +105,14 @@ mod tests {
     fn names_from_urls() {
         assert_eq!(file_name_from_url("https://x.y/a/b%20c.png?q=1#f"), "b c.png");
         assert_eq!(file_name_from_url("https://x.y/"), "download");
+        assert_eq!(file_name_from_url("https://x.y/o/images%2Fcat.png?alt=media"), "cat.png");
+        assert_eq!(file_name_from_url("https://x.y/a%2F..%2F.."), "download");
+    }
+
+    #[test]
+    fn a_name_without_an_extension_takes_the_types() {
+        assert_eq!(with_extension_of("1234".into(), "image/jpeg"), "1234.jpg");
+        assert_eq!(with_extension_of("cat.png".into(), "image/jpeg"), "cat.png");
+        assert_eq!(with_extension_of("1234".into(), "text/html"), "1234");
     }
 }
