@@ -1131,9 +1131,17 @@ impl EffectsWindow {
             .flex()
             .items_center()
             .gap(space::S2)
-            .child(div().flex_1().min_w_0().child(
-                Input::new(&self.name).appearance(false).text_size(px(22.)).font_family(text::HEADING_FONT).font_weight(FontWeight::MEDIUM),
-            ))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.name)
+                        .appearance(false)
+                        .h(px(36.))
+                        .line_height(px(30.))
+                        .text_size(px(22.))
+                        .font_family(text::HEADING_FONT)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+            )
             .when(can_delete, |d| {
                 d.child(widgets::icon_button(
                     "preset-delete",
