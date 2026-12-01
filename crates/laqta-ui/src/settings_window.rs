@@ -2437,7 +2437,11 @@ impl SettingsWindow {
         let file_manager = match shell {
             Ok(installed) => widgets::action_row(
                 "“Upload with Laqta” menu item",
-                Some("Adds it to the file manager's right-click menu and to Send To. Applies now."),
+                Some(if cfg!(windows) {
+                    "Adds it to the file manager's right-click menu and to Send To. Applies now."
+                } else {
+                    "Adds it to the file manager's right-click menu. Applies now."
+                }),
                 widgets::pill(
                     "shell-toggle",
                     if installed { "Remove" } else { "Add" },
