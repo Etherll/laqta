@@ -686,7 +686,7 @@ impl PhotoWindow {
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
             // Edits still queued or running count as unsaved too.
-            dirty: |this| this.interaction.view().edits != this.saved_edits || !this.queue.is_empty() || !this.interaction.idle(),
+            dirty: |this, _| this.interaction.view().edits != this.saved_edits || !this.queue.is_empty() || !this.interaction.idle(),
             message: |_| "Save changes to this image?",
             detail: |_| "Your edits are lost if you don't save them.",
             keep: |_| "Save",
@@ -757,7 +757,7 @@ impl PhotoWindow {
                     Err(e) => this.fail(crate::presenters::notice::failure_line("Couldn't save", &e.to_string()), cx),
                 }
                 // An edit made while the file was written is not in it, so it keeps the window open.
-                if close && !(Self::close_guard().dirty)(this) {
+                if close && !(Self::close_guard().dirty)(this, cx) {
                     crate::close_guard::close(handle, cx);
                 }
                 cx.notify();

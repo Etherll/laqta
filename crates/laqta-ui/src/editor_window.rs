@@ -502,7 +502,7 @@ impl EditorWindow {
 
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
-            dirty: |this: &Self| this.chrome.modified || this.save_missed,
+            dirty: |this: &Self, _| this.chrome.modified || this.save_missed,
             message: |this| if this.reply.is_some() { "Use your edits?" } else { "Save changes to this image?" },
             detail: |this| {
                 if this.reply.is_some() {
@@ -574,7 +574,7 @@ impl EditorWindow {
             let _ = this.update(cx, |this, cx| {
                 this.save_missed = !matches!(r, Ok(Some(_)));
                 // An edit made while the file was written is not in it, so it keeps the window open.
-                if std::mem::take(&mut this.close_after_save) && !(Self::close_guard().dirty)(this) {
+                if std::mem::take(&mut this.close_after_save) && !(Self::close_guard().dirty)(this, cx) {
                     crate::close_guard::close(handle, cx);
                 }
                 this.message = Some(match r {

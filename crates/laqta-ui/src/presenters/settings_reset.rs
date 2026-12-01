@@ -323,6 +323,27 @@ pub fn text_changed(current: &str, default: &str) -> bool {
 
 /// Leaf values that differ between two serializable values (1 for a changed scalar, or a list that
 /// changed length).
+/// Whether `draft` holds an edit that is not saved: something other than what the window `opened`
+/// with, and other than what is `live` (the choices that save at once).
+pub fn unsaved(draft: &Settings, opened: &Settings, live: &Settings) -> bool {
+    match [draft, opened, live].map(serde_json::to_value) {
+        [Ok(draft), Ok(opened), Ok(live)] => edited(&draft, &opened, &live),
+        _ => false,
+    }
+}
+
+fn edited(draft: &serde_json::Value, opened: &serde_json::Value, live: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (draft, opened, live) {
+        (Value::Object(d), Value::Object(o), Value::Object(l)) => {
+            let null = Value::Null;
+            let keys: std::collections::BTreeSet<&String> = d.keys().chain(o.keys()).collect();
+            keys.into_iter().any(|k| edited(d.get(k).unwrap_or(&null), o.get(k).unwrap_or(&null), l.get(k).unwrap_or(&null)))
+        }
+        _ => draft != opened && draft != live,
+    }
+}
+
 fn differ<T: Serialize>(a: &T, b: &T) -> usize {
     match (serde_json::to_value(a), serde_json::to_value(b)) {
         (Ok(a), Ok(b)) => leaves(&a, &b),
@@ -349,6 +370,18 @@ mod tests {
     use super::*;
     use laqta_domain::hotkey::KeyChord;
     use laqta_domain::settings::Theme;
+
+    #[test]
+    fn only_what_is_neither_opened_nor_live_is_unsaved() {
+        let opened = defaults();
+        let mut live = opened.clone();
+        live.theme = if opened.theme == Theme::Dark { Theme::Light } else { Theme::Dark };
+        assert!(!unsaved(&opened, &opened, &live), "another window's change is no edit");
+        let mut draft = live.clone();
+        assert!(!unsaved(&draft, &opened, &live), "the theme saves at once");
+        draft.history.enabled = !opened.history.enabled;
+        assert!(unsaved(&draft, &opened, &live));
+    }
 
     fn defaults() -> Settings {
         Settings::default_for("/home/u/Pictures".into())

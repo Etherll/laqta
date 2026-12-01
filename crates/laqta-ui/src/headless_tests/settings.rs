@@ -65,6 +65,29 @@ fn a_changed_switch_offers_its_reset_and_the_page_reset(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn closing_asks_about_unsaved_changes_only(cx: &mut TestAppContext) {
+    let (mut vcx, _dir) = open_with_defaults(cx, |d| d.history.enabled = false);
+    let window = vcx.update(|window, _| window.window_handle());
+    assert!(vcx.simulate_close(), "nothing to lose, so it closes");
+    assert!(!vcx.has_pending_prompt());
+
+    let reset = vcx.debug_bounds("history-reset").expect("the history row's reset button");
+    vcx.simulate_click(reset.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(!vcx.simulate_close(), "the change holds the window open");
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(vcx.windows().contains(&window), "Cancel keeps the settings open");
+
+    assert!(!vcx.simulate_close());
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Save");
+    vcx.run_until_parked();
+    assert!(!vcx.windows().contains(&window), "Save closes it");
+}
+
+#[gpui::test]
 fn settings_at_their_defaults_show_no_reset(cx: &mut TestAppContext) {
     let (mut vcx, _dir) = open_with_defaults(cx, |_| {});
     draw(&mut vcx);

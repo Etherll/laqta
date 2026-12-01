@@ -113,6 +113,8 @@ struct SettingsWindow {
     draft: Settings,
     /// The saved settings the draft started from, so a save keeps what other windows wrote since.
     opened: Settings,
+    /// The typed keys and passwords that are in the secret store.
+    stored: std::collections::HashSet<String>,
     /// What a reset made the window's own since the last save.
     claimed: settings_reset::Claimed,
     /// First-run settings for this OS: what "Reset to default" goes back to.
@@ -223,6 +225,7 @@ impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.global::<UiState>().services.app.settings();
         let mut this = Self::build(draft, window, cx);
+        crate::close_guard::install(Self::close_guard, window, cx);
         // Nor must a window left mid-recording: the keys pressed now are meant for another app.
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && this.recording.take().is_some() {
@@ -320,6 +323,7 @@ impl SettingsWindow {
             },
             default_texts: InputTexts::of(&defaults),
             opened: draft.clone(),
+            stored: Default::default(),
             claimed: settings_reset::Claimed::default(),
             draft,
             defaults,
@@ -331,6 +335,10 @@ impl SettingsWindow {
         this.rebuild_workflow_inputs(window, cx);
         this.rebuild_host_inputs(window, cx);
         this.rebuild_watch_inputs(window, cx);
+        // As the fields show it, so a field's own way of writing a value is no edit.
+        if let Ok(shown) = this.filled(cx) {
+            this.opened = shown;
+        }
         this
     }
 
@@ -456,35 +464,44 @@ impl SettingsWindow {
     /// Reads every input into the draft. With `store_secrets`, typed keys and passwords also go to
     /// the keyring (they are never part of the draft).
     fn collect_with(&mut self, cx: &App, store_secrets: bool) -> Result<(), String> {
-        settings_form::apply(&self.texts(cx), &mut self.draft).map_err(|e| e.to_string())?;
-        {
+        let draft = self.filled(cx)?;
+        if store_secrets {
             let secrets = cx.global::<UiState>().services.secrets.clone();
-            for (input, key) in [(&self.cloud[3], "cloud:analyzer"), (&self.cloud[4], "cloud:remove.bg")] {
-                let v = Self::value(input, cx);
-                if store_secrets && !v.is_empty() {
-                    secrets.set(key, &v).map_err(|e| format!("Couldn't store the key: {e}"))?;
-                }
+            for (name, key, v) in self.typed_secrets(cx) {
+                secrets.set(&key, &v).map_err(|e| format!("Couldn't store the {name}: {e}"))?;
+                self.stored.insert(v);
             }
         }
-        for (folder, (dir, filter)) in self.draft.watch_folders.iter_mut().zip(&self.watch) {
+        self.draft = draft;
+        Ok(())
+    }
+
+    /// The keys and passwords typed: what each is called, where it is kept and its text.
+    fn typed_secrets(&self, cx: &App) -> Vec<(&'static str, String, String)> {
+        let cloud = [(&self.cloud[3], "cloud:analyzer"), (&self.cloud[4], "cloud:remove.bg")];
+        let cloud = cloud.into_iter().map(|(input, key)| ("key", key.to_owned(), Self::value(input, cx)));
+        let hosts = self.draft.hosts.iter().zip(&self.hosts).flat_map(|(account, inputs)| {
+            let secret = inputs.iter().filter(|(_, secret, _)| *secret);
+            secret.map(|(key, _, input)| (*key, account.secret_key(key), Self::value(input, cx)))
+        });
+        cloud.chain(hosts).filter(|(_, _, v)| !v.is_empty()).collect()
+    }
+
+    /// The draft with the text of every field in it.
+    fn filled(&self, cx: &App) -> Result<Settings, String> {
+        let mut draft = self.draft.clone();
+        settings_form::apply(&self.texts(cx), &mut draft).map_err(|e| e.to_string())?;
+        for (folder, (dir, filter)) in draft.watch_folders.iter_mut().zip(&self.watch) {
             folder.folder = Self::value(dir, cx).into();
             let f = Self::value(filter, cx);
             folder.filter = if f.is_empty() { "*".into() } else { f };
         }
-        let secrets = cx.global::<UiState>().services.secrets.clone();
-        for (account, inputs) in self.draft.hosts.iter_mut().zip(&self.hosts) {
-            for (key, secret, input) in inputs {
-                let v = Self::value(input, cx);
-                if *secret {
-                    if store_secrets && !v.is_empty() {
-                        secrets.set(&account.secret_key(key), &v).map_err(|e| format!("Couldn't store the {key}: {e}"))?;
-                    }
-                } else {
-                    account.values.insert(key.to_string(), v);
-                }
+        for (account, inputs) in draft.hosts.iter_mut().zip(&self.hosts) {
+            for (key, _, input) in inputs.iter().filter(|(_, secret, _)| !secret) {
+                account.values.insert(key.to_string(), Self::value(input, cx));
             }
         }
-        for (w, inputs) in self.draft.workflows.iter_mut().zip(&self.workflows) {
+        for (w, inputs) in draft.workflows.iter_mut().zip(&self.workflows) {
             w.name = Self::value(&inputs.name, cx);
             let hk = Self::value(&inputs.hotkey, cx);
             w.hotkey = if hk.is_empty() {
@@ -493,7 +510,27 @@ impl SettingsWindow {
                 Some(hk.parse::<KeyChord>().map_err(|e| format!("Shortcut “{hk}” for {}: {e}", w.name))?)
             };
         }
-        Ok(())
+        Ok(draft)
+    }
+
+    fn unsaved(&self, cx: &App) -> bool {
+        let Ok(draft) = self.filled(cx) else { return true };
+        let live = cx.global::<UiState>().services.app.settings();
+        settings_reset::unsaved(&draft, &self.opened, &live) || self.typed_secrets(cx).iter().any(|(_, _, v)| !self.stored.contains(v))
+    }
+
+    fn close_guard() -> crate::close_guard::Guard<Self> {
+        crate::close_guard::Guard {
+            dirty: Self::unsaved,
+            message: |_| "Save changes to the settings?",
+            detail: |_| "Your changes are lost if you don't save them.",
+            keep: |_| "Save",
+            on_keep: |this, window, cx| {
+                if this.save(cx) {
+                    crate::close_guard::close(window.window_handle(), cx);
+                }
+            },
+        }
     }
 
     /// Saves the draft. False when it was not saved; the footer says why.
@@ -765,6 +802,7 @@ impl SettingsWindow {
         // What the window opened with, and what a reset claimed, outlive the rebuild: Save compares
         // against them.
         fresh.opened = std::mem::take(&mut self.opened);
+        fresh.stored = std::mem::take(&mut self.stored);
         fresh.claimed = self.claimed;
         *self = fresh;
         // A reset mid-recording ends the recording: let the global hotkeys run again.
@@ -2309,6 +2347,7 @@ impl SettingsWindow {
                     this.claimed = settings_reset::Claimed::default();
                     // The inputs hold the old text until rebuilt, and the next Save would write it back.
                     this.reload_inputs(window, cx);
+                    this.opened = this.filled(cx).unwrap_or_else(|_| this.draft.clone());
                     this.report(Ok(summary), cx);
                 }
                 Ok(None) => {}

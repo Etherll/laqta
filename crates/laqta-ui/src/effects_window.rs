@@ -488,7 +488,7 @@ impl EffectsWindow {
 
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
-            dirty: |this| this.dirty(),
+            dirty: |this, _| this.dirty(),
             message: |_| "Save changes to the presets?",
             detail: |_| "Your changes are lost if you don't save them.",
             keep: |_| "Save",
