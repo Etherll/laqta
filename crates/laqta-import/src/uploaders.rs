@@ -159,6 +159,11 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
         set(&mut account, "url_base", json::text(object, "HttpHomePath"));
         if kind == HostKind::Sftp {
             set(&mut account, "key_path", json::text(object, "Keypath").or_else(|| json::text(object, "KeyPath")));
+            let passphrase = json::text(object, "Passphrase")
+                .and_then(|stored| reveal(stored, &format!("the key passphrase of SFTP account `{name}`"), warnings));
+            if let Some(plain) = passphrase {
+                out.secrets.push((account.secret_key("key_passphrase"), plain));
+            }
         } else {
             account.values.insert("tls".to_owned(), tls_mode(object, protocol).to_owned());
         }

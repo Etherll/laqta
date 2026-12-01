@@ -253,7 +253,7 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
             {"Name": "Secure", "Protocol": "FTPS", "Host": "ftps.example.test", "Port": 990, "Username": "carol",
              "Password": "", "FTPSEncryption": "Implicit", "SubFolderPath": "", "HttpHomePath": "", "Keypath": ""},
             {"Name": "Keys", "Protocol": "SFTP", "Host": "sftp.example.test", "Port": 22, "Username": "dave",
-             "Password": "", "SubFolderPath": "up", "HttpHomePath": "", "Keypath": "/keys/id_ed25519"}
+             "Password": "", "Passphrase": "open sesame", "SubFolderPath": "up", "HttpHomePath": "", "Keypath": "/keys/id_ed25519"}
         ]}"#,
     )
     .unwrap();
@@ -267,7 +267,8 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     assert_eq!(sftp.get("key_path"), "/keys/id_ed25519");
     assert_eq!(sftp.get("directory"), "up");
 
-    assert!(result.secrets.is_empty(), "empty passwords are not secrets: {:?}", result.secrets);
+    // Empty passwords are not secrets.
+    assert_eq!(result.secrets, [("laqta/sftp/key_passphrase".to_owned(), "open sesame".to_owned())]);
 }
 
 #[test]

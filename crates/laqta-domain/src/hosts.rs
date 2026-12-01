@@ -166,6 +166,7 @@ impl HostKind {
                 f!("username", "User name", false, ""),
                 f!("password", "Password (Linux only)", true, ""),
                 f!("key_path", "Private key file", false, ""),
+                f!("key_passphrase", "Key passphrase (Linux only)", true, ""),
                 f!("directory", "Directory", false, ""),
                 f!("url_base", "URL base", false, ""),
             ],
