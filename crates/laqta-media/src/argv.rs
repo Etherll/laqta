@@ -284,12 +284,14 @@ pub fn transcode_codec(spec: &TranscodeSpec, output: &Path) -> VideoCodec {
     spec.codec.unwrap_or_else(|| codec_for_extension(output))
 }
 
-/// The codec for a transcode that names none: a `.gif` or `.webm` output must stay in its container's
+/// The codec for a transcode that names none: a `.gif`, `.webm`, `.webp` or `.apng` output must stay in its container's
 /// codec, or FFmpeg's muxer refuses it. Any other file gets H.264.
 fn codec_for_extension(output: &Path) -> VideoCodec {
     match output.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("gif") => VideoCodec::Gif,
         Some(ext) if ext.eq_ignore_ascii_case("webm") => VideoCodec::Vp9,
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => VideoCodec::WebP,
+        Some(ext) if ext.eq_ignore_ascii_case("apng") => VideoCodec::Apng,
         _ => VideoCodec::X264,
     }
 }
@@ -2090,6 +2092,16 @@ mod tests {
         assert!(seq(&args, &["-movflags", "+faststart", "-tag:v", "hvc1"]), "{args:?}");
         let mkv = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mkv"));
         assert!(!mkv.iter().any(|arg| arg == "hvc1"));
+    }
+
+    #[test]
+    fn a_trim_keeps_an_animation_in_its_format() {
+        for (output, expected) in
+            [("/o.webp", "libwebp_anim"), ("/o.apng", "apng"), ("/o.GIF", "-filter_complex"), ("/o.webm", "libvpx-vp9")]
+        {
+            let args = transcode_args(&TranscodeSpec::default(), Path::new("/in"), Path::new(output));
+            assert!(args.iter().any(|arg| arg == expected), "{output}: {args:?}");
+        }
     }
 
     #[test]
