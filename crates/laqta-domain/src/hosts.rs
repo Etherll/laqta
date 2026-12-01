@@ -201,7 +201,7 @@ impl HostKind {
                 f!("api_key", "API key", true, ""),
                 f!("email", "E-mail", false, ""),
                 f!("password", "Password", true, ""),
-                f!("folder", "Folder key (empty = root)", false, ""),
+                f!("folder", "Folder (empty = root)", false, ""),
             ],
             HostKind::Smtp => &[
                 f!("host", "SMTP server", false, ""),
