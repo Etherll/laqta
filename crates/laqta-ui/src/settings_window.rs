@@ -14,7 +14,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use laqta_domain::capture::RegionMouseAction;
 use laqta_domain::hotkey::KeyChord;
 use laqta_domain::settings::Theme;
-use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastPlacement, Workflow};
+use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastClickAction, ToastPlacement, Workflow};
 use laqta_domain::{Action, ImageFormat, Settings, WorkflowId};
 
 use crate::assets::IconName;
@@ -1131,6 +1131,7 @@ impl SettingsWindow {
                 self.opt(label, on, move |this| this.draft.defaults.general.toast.placement = p, cx)
             })
             .collect();
+        let toast = self.draft.defaults.general.toast.clone();
         let update_note = self.update.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| "Laqta checks GitHub for a newer version.".into());
         page()
             .child(
@@ -1193,6 +1194,27 @@ impl SettingsWindow {
                         Slot::Hug,
                         placement_reset,
                         widgets::choice("toast-pos", placement, cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Click",
+                        Some("What a click on the notification does."),
+                        Slot::Field,
+                        widgets::dropdown("toast-lc", self.toast_actions(toast.left_click, |t, a| t.left_click = a, cx), cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Right-click",
+                        None::<&str>,
+                        Slot::Field,
+                        widgets::dropdown("toast-rc", self.toast_actions(toast.right_click, |t, a| t.right_click = a, cx), cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Middle-click",
+                        None::<&str>,
+                        Slot::Field,
+                        widgets::dropdown("toast-mc", self.toast_actions(toast.middle_click, |t, a| t.middle_click = a, cx), cx),
                         cx,
                     )),
             )
@@ -2943,6 +2965,24 @@ impl SettingsWindow {
                         cx,
                     )),
             )
+    }
+    fn toast_actions(
+        &self,
+        current: ToastClickAction,
+        set: fn(&mut laqta_domain::workflow::ToastOptions, ToastClickAction),
+        cx: &mut Context<Self>,
+    ) -> Vec<widgets::Choice> {
+        [
+            (ToastClickAction::None, "Do nothing"),
+            (ToastClickAction::OpenFile, "Open the file"),
+            (ToastClickAction::OpenFolder, "Show it in the folder"),
+            (ToastClickAction::OpenUrl, "Open the link"),
+            (ToastClickAction::CopyUrl, "Copy the link"),
+            (ToastClickAction::Close, "Close"),
+        ]
+        .into_iter()
+        .map(|(a, l)| self.opt(l, current == a, move |this| set(&mut this.draft.defaults.general.toast, a), cx))
+        .collect()
     }
     fn mouse_actions(
         &self,
