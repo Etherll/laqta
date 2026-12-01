@@ -166,6 +166,84 @@ pub fn validate(settings: &Settings) -> Vec<SettingsIssue> {
     issues
 }
 
+/// A number or region `Settings::bring_into_range` changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    /// A bounded number, moved from `was` to the nearest bound `now`.
+    Number { setting: &'static str, was: u32, now: u32 },
+    /// A custom capture region with no size, which was dropped.
+    EmptyRegion,
+}
+
+impl Settings {
+    /// Brings each bounded number of the defaults back inside its [`limits`] range, so a hand-edited or
+    /// imported file cannot hand a reader a value the window would refuse. Zero means no limit where the
+    /// setting says so. Returns what changed, in the order it was checked; a second call returns nothing.
+    pub fn bring_into_range(&mut self) -> Vec<Adjustment> {
+        use crate::record::Quality;
+        let mut moved = Vec::new();
+        let d = &mut self.defaults;
+        moved.extend(clamp_number("fps", &mut d.recording.fps, limits::FPS));
+        moved.extend(clamp_number("gif_fps", &mut d.recording.gif_fps, limits::GIF_FPS));
+        if d.recording.gif_max_width != 0 {
+            moved.extend(clamp_number("gif_max_width", &mut d.recording.gif_max_width, limits::GIF_MAX_WIDTH));
+        }
+        moved.extend(clamp_number("countdown_secs", &mut d.recording.countdown_secs, limits::COUNTDOWN_SECS));
+        moved.extend(clamp_number("fixed_duration_secs", &mut d.recording.fixed_duration_secs, limits::FIXED_DURATION_SECS));
+        moved.extend(clamp_number("toast.duration_ms", &mut d.general.toast.duration_ms, limits::TOAST_DURATION_MS));
+        moved.extend(clamp_number("delay_ms", &mut d.capture.delay_ms, limits::DELAY_MS));
+        moved.extend(clamp_number("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX));
+        moved.extend(clamp_number("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX));
+        moved.extend(clamp_number("retries", &mut d.upload.retries, limits::RETRIES));
+        // The window refuses an empty region, and an untouched one would block every later Save.
+        if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
+            d.capture.custom_region = None;
+            moved.push(Adjustment::EmptyRegion);
+        }
+        let o = &mut d.capture.scrolling;
+        moved.extend(clamp_number("scrolling.start_delay_ms", &mut o.start_delay_ms, limits::DELAY_MS));
+        moved.extend(clamp_number("scrolling.scroll_delay_ms", &mut o.scroll_delay_ms, limits::SCROLL_DELAY_MS));
+        moved.extend(clamp_number("scrolling.max_frames", &mut o.max_frames, limits::SCROLL_FRAMES));
+        moved.extend(clamp_number("scrolling.scroll_amount", &mut o.scroll_amount, limits::SCROLL_AMOUNT));
+        moved.extend(clamp_number("scrolling.ignore_top", &mut o.ignore_top, limits::IGNORE_ROWS));
+        moved.extend(clamp_number("scrolling.ignore_bottom", &mut o.ignore_bottom, limits::IGNORE_ROWS));
+        match &mut d.recording.quality {
+            Quality::Bitrate(kbps) => moved.extend(clamp_number("quality.bitrate", kbps, limits::BITRATE_KBPS)),
+            Quality::Crf(crf) => {
+                let mut value = u32::from(*crf);
+                moved.extend(clamp_number("quality.crf", &mut value, limits::CRF));
+                *crf = u8::try_from(value).unwrap_or(u8::MAX);
+            }
+            _ => {}
+        }
+        let e = &mut d.recording.encode;
+        // Zero means no limit for these two, so only a set number is brought back into range.
+        if e.max_height != 0 {
+            moved.extend(clamp_number("encode.max_height", &mut e.max_height, limits::MAX_HEIGHT));
+        }
+        if e.target_size_mb != 0 {
+            moved.extend(clamp_number("encode.target_size_mb", &mut e.target_size_mb, limits::TARGET_SIZE_MB));
+        }
+        moved.extend(clamp_number("encode.keyframe_secs", &mut e.keyframe_secs, limits::KEYFRAME_SECS));
+        moved.extend(clamp_number("encode.audio_kbps", &mut e.audio_kbps, limits::AUDIO_KBPS));
+        // The clamp works on u32; the two fields below are narrower, and their bounds fit them.
+        let mut colors = u32::from(e.gif_colors);
+        moved.extend(clamp_number("encode.gif_colors", &mut colors, limits::GIF_COLORS));
+        e.gif_colors = u16::try_from(colors).unwrap_or(u16::MAX);
+        let mut webp = u32::from(e.webp_quality);
+        moved.extend(clamp_number("encode.webp_quality", &mut webp, limits::WEBP_QUALITY));
+        e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
+        moved
+    }
+}
+
+/// Clamps `value` into `bounds`, and says what it was when that changed it.
+fn clamp_number(setting: &'static str, value: &mut u32, (min, max): (u32, u32)) -> Option<Adjustment> {
+    let was = *value;
+    *value = was.clamp(min, max);
+    (*value != was).then_some(Adjustment::Number { setting, was, now: *value })
+}
+
 /// Which background remover runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackgroundProvider {
@@ -575,6 +653,144 @@ mod tests {
         let empty = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(std::iter::empty::<(&str, &str)>());
         let loaded = Settings::deserialize(empty).expect("an empty object is valid settings");
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn default_settings_need_no_adjustment() {
+        assert!(Settings::default().bring_into_range().is_empty());
+    }
+
+    #[test]
+    fn every_bounded_number_is_brought_to_its_upper_limit() {
+        use crate::record::{EncodeOptions, Quality};
+        let mut s = Settings::default();
+        let d = &mut s.defaults;
+        d.recording.fps = u32::MAX;
+        d.recording.gif_fps = u32::MAX;
+        d.recording.gif_max_width = u32::MAX;
+        d.recording.countdown_secs = u32::MAX;
+        d.recording.fixed_duration_secs = u32::MAX;
+        d.general.toast.duration_ms = u32::MAX;
+        d.capture.delay_ms = u32::MAX;
+        d.image.thumbnail_width = u32::MAX;
+        d.image.thumbnail_height = u32::MAX;
+        d.upload.retries = u32::MAX;
+        d.capture.scrolling.start_delay_ms = u32::MAX;
+        d.capture.scrolling.scroll_delay_ms = u32::MAX;
+        d.capture.scrolling.max_frames = u32::MAX;
+        d.capture.scrolling.scroll_amount = u32::MAX;
+        d.capture.scrolling.ignore_top = u32::MAX;
+        d.capture.scrolling.ignore_bottom = u32::MAX;
+        d.recording.quality = Quality::Bitrate(u32::MAX);
+        d.recording.encode = EncodeOptions {
+            max_height: u32::MAX,
+            target_size_mb: u32::MAX,
+            keyframe_secs: u32::MAX,
+            audio_kbps: u32::MAX,
+            gif_colors: u16::MAX,
+            webp_quality: u8::MAX,
+            ..EncodeOptions::default()
+        };
+        assert_eq!(s.bring_into_range().len(), 23);
+        let d = &s.defaults;
+        let e = &d.recording.encode;
+        assert_eq!(
+            [
+                d.recording.fps,
+                d.recording.gif_fps,
+                d.recording.gif_max_width,
+                d.recording.countdown_secs,
+                d.recording.fixed_duration_secs,
+                d.general.toast.duration_ms,
+                d.capture.delay_ms,
+                d.image.thumbnail_width,
+                d.image.thumbnail_height,
+                d.upload.retries,
+                d.capture.scrolling.start_delay_ms,
+                d.capture.scrolling.scroll_delay_ms,
+                d.capture.scrolling.max_frames,
+                d.capture.scrolling.scroll_amount,
+                d.capture.scrolling.ignore_top,
+                d.capture.scrolling.ignore_bottom,
+                e.max_height,
+                e.target_size_mb,
+                e.keyframe_secs,
+                e.audio_kbps,
+                u32::from(e.gif_colors),
+                u32::from(e.webp_quality),
+            ],
+            [
+                limits::FPS.1,
+                limits::GIF_FPS.1,
+                limits::GIF_MAX_WIDTH.1,
+                limits::COUNTDOWN_SECS.1,
+                limits::FIXED_DURATION_SECS.1,
+                limits::TOAST_DURATION_MS.1,
+                limits::DELAY_MS.1,
+                limits::THUMBNAIL_PX.1,
+                limits::THUMBNAIL_PX.1,
+                limits::RETRIES.1,
+                limits::DELAY_MS.1,
+                limits::SCROLL_DELAY_MS.1,
+                limits::SCROLL_FRAMES.1,
+                limits::SCROLL_AMOUNT.1,
+                limits::IGNORE_ROWS.1,
+                limits::IGNORE_ROWS.1,
+                limits::MAX_HEIGHT.1,
+                limits::TARGET_SIZE_MB.1,
+                limits::KEYFRAME_SECS.1,
+                limits::AUDIO_KBPS.1,
+                limits::GIF_COLORS.1,
+                limits::WEBP_QUALITY.1,
+            ]
+        );
+        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(limits::BITRATE_KBPS.1));
+        assert!(s.bring_into_range().is_empty());
+    }
+
+    #[test]
+    fn a_custom_region_with_no_size_is_dropped_and_reported() {
+        use crate::geometry::PhysRect;
+        for (width, height) in [(0, 10), (10, 0)] {
+            let mut s = Settings::default();
+            s.defaults.capture.custom_region = Some(PhysRect { x: 5, y: 5, width, height });
+            assert_eq!(s.bring_into_range(), vec![Adjustment::EmptyRegion]);
+            assert!(s.defaults.capture.custom_region.is_none());
+        }
+        let mut s = Settings::default();
+        s.defaults.capture.custom_region = Some(PhysRect { x: 5, y: 5, width: 10, height: 10 });
+        assert!(s.bring_into_range().is_empty());
+        assert!(s.defaults.capture.custom_region.is_some());
+    }
+
+    #[test]
+    fn encoding_numbers_out_of_range_are_brought_back() {
+        use crate::record::{EncodeOptions, Quality};
+        let mut s = Settings::default();
+        s.defaults.recording.quality = Quality::Bitrate(9_000_000);
+        s.defaults.recording.encode = EncodeOptions {
+            max_height: 10,
+            keyframe_secs: 600,
+            audio_kbps: 9_999,
+            target_size_mb: 900_000,
+            gif_colors: 1,
+            webp_quality: 0,
+            ..EncodeOptions::default()
+        };
+        s.bring_into_range();
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(200_000));
+        assert_eq!((e.max_height, e.keyframe_secs, e.audio_kbps), (144, 60, 320));
+        assert_eq!((e.target_size_mb, e.gif_colors, e.webp_quality), (100_000, 4, 1));
+
+        // Zero is no limit for the height and the target size, so it stays; a Crf above its range is brought back.
+        s.defaults.recording.quality = Quality::Crf(200);
+        s.defaults.recording.encode = EncodeOptions { max_height: 0, target_size_mb: 0, ..EncodeOptions::default() };
+        s.bring_into_range();
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Crf(63));
+        assert_eq!((e.max_height, e.target_size_mb), (0, 0));
+        assert_eq!((e.gif_colors, e.webp_quality), (256, 75));
     }
 }
 

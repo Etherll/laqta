@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use laqta_app::{App, Dispatched, Ports, UploadSource};
 use laqta_domain::action::ActionCategory;
-use laqta_domain::settings::{AutoCaptureOptions, SETTINGS_VERSION};
+use laqta_domain::settings::{Adjustment, AutoCaptureOptions, SETTINGS_VERSION};
 use laqta_domain::{Action, KeyChord, Settings, WorkflowId};
 use laqta_library::{History, SettingsStore};
 use laqta_ports::{
@@ -676,69 +676,17 @@ fn encoder_works(
     })
 }
 
-/// Brings each bounded number of the defaults back inside its `limits` range, so a hand-edited or
-/// imported file cannot hand a reader a value the window would refuse.
+/// Brings the bounded numbers of the defaults back inside their `limits` range (see
+/// `Settings::bring_into_range`), and logs each one that was moved.
 fn clamp_limits(s: &mut Settings) {
-    use laqta_domain::record::Quality;
-    use laqta_domain::settings::limits;
-    fn clamp(name: &str, value: &mut u32, (min, max): (u32, u32)) {
-        let bounded = (*value).clamp(min, max);
-        if bounded != *value {
-            tracing::warn!(setting = name, was = *value, now = bounded, "a setting was out of bounds; adjusted");
-            *value = bounded;
+    for adjustment in s.bring_into_range() {
+        match adjustment {
+            Adjustment::Number { setting, was, now } => {
+                tracing::warn!(setting, was, now, "a setting was out of bounds; adjusted");
+            }
+            Adjustment::EmptyRegion => tracing::warn!("the custom region had no size; dropped"),
         }
     }
-    let d = &mut s.defaults;
-    clamp("fps", &mut d.recording.fps, limits::FPS);
-    clamp("gif_fps", &mut d.recording.gif_fps, limits::GIF_FPS);
-    if d.recording.gif_max_width != 0 {
-        clamp("gif_max_width", &mut d.recording.gif_max_width, limits::GIF_MAX_WIDTH);
-    }
-    clamp("countdown_secs", &mut d.recording.countdown_secs, limits::COUNTDOWN_SECS);
-    clamp("fixed_duration_secs", &mut d.recording.fixed_duration_secs, limits::FIXED_DURATION_SECS);
-    clamp("toast.duration_ms", &mut d.general.toast.duration_ms, limits::TOAST_DURATION_MS);
-    clamp("delay_ms", &mut d.capture.delay_ms, limits::DELAY_MS);
-    clamp("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX);
-    clamp("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX);
-    clamp("retries", &mut d.upload.retries, limits::RETRIES);
-    // The window refuses an empty region, and an untouched one would block every later Save.
-    if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
-        tracing::warn!("the custom region had no size; dropped");
-        d.capture.custom_region = None;
-    }
-    let o = &mut d.capture.scrolling;
-    clamp("scrolling.start_delay_ms", &mut o.start_delay_ms, limits::DELAY_MS);
-    clamp("scrolling.scroll_delay_ms", &mut o.scroll_delay_ms, limits::SCROLL_DELAY_MS);
-    clamp("scrolling.max_frames", &mut o.max_frames, limits::SCROLL_FRAMES);
-    clamp("scrolling.scroll_amount", &mut o.scroll_amount, limits::SCROLL_AMOUNT);
-    clamp("scrolling.ignore_top", &mut o.ignore_top, limits::IGNORE_ROWS);
-    clamp("scrolling.ignore_bottom", &mut o.ignore_bottom, limits::IGNORE_ROWS);
-    match &mut d.recording.quality {
-        Quality::Bitrate(kbps) => clamp("quality.bitrate", kbps, limits::BITRATE_KBPS),
-        Quality::Crf(crf) => {
-            let mut value = u32::from(*crf);
-            clamp("quality.crf", &mut value, limits::CRF);
-            *crf = u8::try_from(value).unwrap_or(u8::MAX);
-        }
-        _ => {}
-    }
-    let e = &mut d.recording.encode;
-    // Zero means no limit for these two, so only a set number is brought back into range.
-    if e.max_height != 0 {
-        clamp("encode.max_height", &mut e.max_height, limits::MAX_HEIGHT);
-    }
-    if e.target_size_mb != 0 {
-        clamp("encode.target_size_mb", &mut e.target_size_mb, limits::TARGET_SIZE_MB);
-    }
-    clamp("encode.keyframe_secs", &mut e.keyframe_secs, limits::KEYFRAME_SECS);
-    clamp("encode.audio_kbps", &mut e.audio_kbps, limits::AUDIO_KBPS);
-    // The clamp works on u32; the two fields below are narrower, and their bounds fit them.
-    let mut colors = u32::from(e.gif_colors);
-    clamp("encode.gif_colors", &mut colors, limits::GIF_COLORS);
-    e.gif_colors = u16::try_from(colors).unwrap_or(u16::MAX);
-    let mut webp = u32::from(e.webp_quality);
-    clamp("encode.webp_quality", &mut webp, limits::WEBP_QUALITY);
-    e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
 }
 
 /// The toast of an action that could not start.
@@ -2219,35 +2167,5 @@ mod tests {
         assert!(!stored_key_allowed("https://api.example.com.evil.net/v1", saved));
         assert!(!stored_key_allowed("https://api.example.com/v1", ""));
         assert!(!stored_key_allowed("", ""));
-    }
-
-    #[test]
-    fn encoding_numbers_out_of_range_are_brought_back() {
-        use laqta_domain::record::{EncodeOptions, Quality};
-        let mut s = Settings::default();
-        s.defaults.recording.quality = Quality::Bitrate(9_000_000);
-        s.defaults.recording.encode = EncodeOptions {
-            max_height: 10,
-            keyframe_secs: 600,
-            audio_kbps: 9_999,
-            target_size_mb: 900_000,
-            gif_colors: 1,
-            webp_quality: 0,
-            ..EncodeOptions::default()
-        };
-        clamp_limits(&mut s);
-        let e = s.defaults.recording.encode;
-        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(200_000));
-        assert_eq!((e.max_height, e.keyframe_secs, e.audio_kbps), (144, 60, 320));
-        assert_eq!((e.target_size_mb, e.gif_colors, e.webp_quality), (100_000, 4, 1));
-
-        // Zero is no limit for the height and the target size, so it stays; a Crf above its range is brought back.
-        s.defaults.recording.quality = Quality::Crf(200);
-        s.defaults.recording.encode = EncodeOptions { max_height: 0, target_size_mb: 0, ..EncodeOptions::default() };
-        clamp_limits(&mut s);
-        let e = s.defaults.recording.encode;
-        assert_eq!(s.defaults.recording.quality, Quality::Crf(63));
-        assert_eq!((e.max_height, e.target_size_mb), (0, 0));
-        assert_eq!((e.gif_colors, e.webp_quality), (256, 75));
     }
 }
