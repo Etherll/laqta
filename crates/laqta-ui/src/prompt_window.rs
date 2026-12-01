@@ -253,18 +253,6 @@ impl Render for PromptWindow {
                             })),
                     );
                 }
-                let upload_bit = laqta_domain::workflow::AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST.bits();
-                flags = flags.child(
-                    gpui_component::checkbox::Checkbox::new("acw-upload")
-                        .label("Upload image to host")
-                        .checked(ac & upload_bit != 0)
-                        .on_click(cx.listener(move |this, v: &bool, _, cx| {
-                            if let PromptKind::AfterCapture { after_capture, .. } = &mut this.kind {
-                                if *v { *after_capture |= upload_bit } else { *after_capture &= !upload_bit }
-                            }
-                            cx.notify();
-                        })),
-                );
                 body = body.child(flags);
                 footer = footer
                     .child(widgets::pill(
