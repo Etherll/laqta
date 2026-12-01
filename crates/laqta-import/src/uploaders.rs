@@ -200,7 +200,9 @@ fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
     set(&mut account, "endpoint", json::text(object, "Endpoint"));
     set(&mut account, "region", json::text(object, "Region"));
     set(&mut account, "bucket", bucket);
-    set(&mut account, "path_prefix", json::text(object, "ObjectPrefix"));
+    // ShareX's prefix is a folder. Laqta's goes before the name as written.
+    let folder = json::text(object, "ObjectPrefix").map(|prefix| prefix.trim_matches('/').to_owned());
+    set(&mut account, "path_prefix", folder.filter(|folder| !folder.is_empty()).map(|folder| format!("{folder}/")).as_deref());
     set(&mut account, "access_key_id", access_key);
     // ShareX uses the custom domain only while `UseCustomCNAME` is on. A file without the switch keeps the domain.
     if json::flag(object, "UseCustomCNAME") == Some(false) {

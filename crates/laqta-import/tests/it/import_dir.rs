@@ -170,7 +170,7 @@ fn custom_uploaders_hosts_and_secrets_are_mapped() {
     assert_eq!(s3.get("bucket"), "shots");
     assert_eq!(s3.get("region"), "eu-west-1");
     assert_eq!(s3.get("endpoint"), "s3.example.test");
-    assert_eq!(s3.get("path_prefix"), "laqta/");
+    assert_eq!(s3.get("path_prefix"), "laqta/%y/");
     assert_eq!(s3.get("access_key_id"), "AKIAEXAMPLE");
     assert_eq!(s3.get("public_url_base"), "https://cdn.example.test");
     assert!(!s3.flag("use_path_style"));
