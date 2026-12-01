@@ -33,7 +33,7 @@ const SCRIPT_NAME: &str = "Upload with Laqta";
 pub struct LinuxShellIntegration {
     /// `$XDG_DATA_HOME`: holds `applications`, `kio/servicemenus` and `nautilus/scripts`.
     data_home: PathBuf,
-    /// The Chrome and Chromium `NativeMessagingHosts` directories.
+    /// The `NativeMessagingHosts` directories of Chrome, Chromium and the browsers made from it.
     chromium_hosts: Vec<PathBuf>,
     /// Firefox's `native-messaging-hosts` directory.
     firefox_hosts: PathBuf,
@@ -44,13 +44,16 @@ impl Default for LinuxShellIntegration {
         let home = std::env::home_dir().unwrap_or_default();
         Self {
             data_home: xdg_dir("XDG_DATA_HOME", ".local/share"),
-            chromium_hosts: vec![
-                home.join(".config/google-chrome/NativeMessagingHosts"),
-                home.join(".config/chromium/NativeMessagingHosts"),
-            ],
+            chromium_hosts: chromium_hosts(&home.join(".config")),
             firefox_hosts: home.join(".mozilla/native-messaging-hosts"),
         }
     }
+}
+
+/// The host directories below `config`: Chrome's and Chromium's always, the others' where that browser has run.
+fn chromium_hosts(config: &Path) -> Vec<PathBuf> {
+    let others = ["BraveSoftware/Brave-Browser", "microsoft-edge", "vivaldi"].into_iter().filter(|folder| config.join(folder).is_dir());
+    ["google-chrome", "chromium"].into_iter().chain(others).map(|folder| config.join(folder).join("NativeMessagingHosts")).collect()
 }
 
 impl LinuxShellIntegration {
@@ -398,6 +401,16 @@ mod tests {
         integration.uninstall().expect("uninstall");
         assert!(!integration.is_installed().expect("check"));
         integration.uninstall().expect("uninstall again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_other_chromium_browsers_get_a_host_where_they_have_run() {
+        let dir = scratch("integration-browsers");
+        fs::create_dir_all(dir.join("BraveSoftware/Brave-Browser")).expect("a Brave profile");
+        let hosts =
+            ["google-chrome", "chromium", "BraveSoftware/Brave-Browser"].map(|folder| dir.join(folder).join("NativeMessagingHosts"));
+        assert_eq!(super::chromium_hosts(&dir), hosts);
         let _ = fs::remove_dir_all(&dir);
     }
 
