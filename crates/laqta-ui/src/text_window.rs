@@ -283,9 +283,14 @@ impl Render for TextWindow {
             (None, Some(_)) => "Edited since copying".into(),
             (None, None) => "Edit the text here before copying it".into(),
         };
-        let mut actions =
-            vec![widgets::FooterAction::new("text-save", "Save as .txt…", Pill::Ghost, cx.listener(|this, _, _, cx| this.save(cx)))];
+        let mut actions = Vec::new();
         if !empty {
+            actions.push(widgets::FooterAction::new(
+                "text-save",
+                "Save as .txt…",
+                Pill::Ghost,
+                cx.listener(|this, _, _, cx| this.save(cx)),
+            ));
             let label = if in_sync { "Copy again" } else { "Copy text" };
             actions.push(widgets::FooterAction::new("text-copy", label, Pill::Primary, cx.listener(|this, _, _, cx| this.copy(cx))));
         }
