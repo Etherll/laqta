@@ -19,6 +19,7 @@ use laqta_domain::effects::{Adjust, Draw, Effect, EffectItem, Filter, Manip, Pre
 
 use crate::assets::IconName;
 use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
+use crate::presenters::output;
 use crate::presenters::render_gate::RenderGate;
 use crate::runtime::UiState;
 use crate::theme::{self, radius, space, text};
@@ -127,6 +128,8 @@ struct EffectsWindow {
     name: Entity<InputState>,
     sample: Bitmap,
     sample_name: String,
+    /// The user's image that is previewed; None on the built-in sample.
+    file: Option<PathBuf>,
     original: Option<Arc<RenderImage>>,
     preview: Option<Arc<RenderImage>>,
     gate: RenderGate,
@@ -257,6 +260,7 @@ impl EffectsWindow {
             name,
             sample,
             sample_name,
+            file: path,
             original,
             preview: None,
             gate: RenderGate::default(),
@@ -463,17 +467,18 @@ impl EffectsWindow {
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
-            let name = f.file_name();
+            let path = f.path().to_path_buf();
             let decoded = crate::presenters::output::read_file(f.path()).map_err(|e| e.to_string());
-            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())).map(|image| (image, name)))
+            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())).map(|image| (image, path)))
         });
         cx.spawn(async move |this, cx| {
             let Some(opened) = task.await else { return };
             let _ = this.update(cx, |this, cx| match opened {
-                Ok((bmp, name)) => {
+                Ok((bmp, path)) => {
                     this.original = crate::toast::render_image(&bmp);
                     this.sample = bmp;
-                    this.sample_name = name;
+                    this.sample_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    this.file = Some(path);
                     this.render_preview(cx);
                     cx.notify();
                 }
@@ -482,6 +487,57 @@ impl EffectsWindow {
                     crate::flash::Flash::notice(this, failure, cx);
                 }
             });
+        })
+        .detach();
+    }
+
+    /// The user's image with the preset's effects, as a capture would get them.
+    fn result(&mut self, cx: &mut Context<Self>) -> laqta_ports::BoxFuture<'static, Result<Bitmap, String>> {
+        let (sample, preset) = (self.sample.clone(), self.preset().clone());
+        let app = cx.global::<UiState>().services.app.clone();
+        Box::pin(async move { app.apply_preset(sample, preset).await.map_err(|e| e.to_string()) })
+    }
+
+    fn copy_result(&mut self, cx: &mut Context<Self>) {
+        let result = self.result(cx);
+        let app = cx.global::<UiState>().services.app.clone();
+        cx.spawn(async move |this, cx| {
+            let copied = match result.await {
+                Ok(image) => app.copy_image(image).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            let said = match copied {
+                Ok(()) => ("Copied to the clipboard.".to_owned(), true),
+                Err(e) => (crate::presenters::notice::failure_line("Couldn't copy the image", &e), false),
+            };
+            let _ = this.update(cx, |this, cx| this.say(said, cx));
+        })
+        .detach();
+    }
+
+    fn save_result(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        let result = self.result(cx);
+        let services = cx.global::<UiState>().services.clone();
+        let image_settings = services.app.settings().defaults.image.clone();
+        let pool = crate::editor_window::compute_fn(services.spawner.clone());
+        let task = cx.background_spawn(async move {
+            let dialog = rfd::AsyncFileDialog::new().set_file_name(params::result_name(&file, image_settings.format));
+            let dialog = file.parent().map(|dir| dialog.clone().set_directory(dir)).unwrap_or(dialog);
+            let Some(to) = dialog.save_file().await.map(|f| f.path().to_path_buf()) else { return Ok(None) };
+            let image = result.await?;
+            let opts = output::options_for(&to, &image_settings);
+            let bytes = output::encode(pool, services.codecs.clone(), Box::pin(async move { Some(image) }), opts).await?;
+            output::write_file(&to, &bytes).map(|()| Some(to))
+        });
+        cx.spawn(async move |this, cx| {
+            let saved: Result<Option<PathBuf>, String> = task.await;
+            let said = match saved {
+                Ok(Some(to)) => (format!("Saved to {}.", to.display()), true),
+                Ok(None) => return,
+                Err(e) => (crate::presenters::notice::failure_line("Couldn't save the image", &e), false),
+            };
+            let _ = this.update(cx, |this, cx| this.say(said, cx));
         })
         .detach();
     }
@@ -1197,6 +1253,24 @@ impl EffectsWindow {
                     .gap(space::S3)
                     .child(widgets::segmented(segs, cx))
                     .child(div().flex_1())
+                    .when(self.file.is_some(), |d| {
+                        d.child(widgets::pill(
+                            "copy-result",
+                            "Copy",
+                            Pill::Default,
+                            true,
+                            cx.listener(|this, _, _, cx| this.copy_result(cx)),
+                            cx,
+                        ))
+                        .child(widgets::pill(
+                            "save-result",
+                            "Save as…",
+                            Pill::Default,
+                            true,
+                            cx.listener(|this, _, _, cx| this.save_result(cx)),
+                            cx,
+                        ))
+                    })
                     .child(widgets::pill(
                         "open-sample",
                         "Preview on an image…",

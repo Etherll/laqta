@@ -311,6 +311,13 @@ pub fn summary(effect: &Effect) -> String {
     }
 }
 
+/// The name offered for `file` with effects: its own, marked, with an extension Laqta writes.
+pub fn result_name(file: &std::path::Path, format: laqta_domain::ImageFormat) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let own = file.extension().map(|ext| ext.to_string_lossy()).filter(|ext| laqta_domain::ImageFormat::from_extension(ext).is_some());
+    format!("{stem}_effects.{}", own.as_deref().unwrap_or(format.extension()))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -420,5 +427,13 @@ mod tests {
         assert_eq!(display_name(&Effect::Manip(Manip::defaults().into_iter().find(|m| m.name() == "AutoCrop").unwrap())), "Auto crop");
         assert_eq!(display_name(&Effect::Adjust(Adjust::BlackWhite)), "Black & White");
         let _ = Manip::defaults();
+    }
+
+    #[test]
+    fn a_result_is_named_after_its_file() {
+        let name = |file: &str| result_name(std::path::Path::new(file), laqta_domain::ImageFormat::Png);
+        assert_eq!(name("/a/photo.JPG"), "photo_effects.JPG");
+        assert_eq!(name("/a/phone.heic"), "phone_effects.png");
+        assert_eq!(name("plain"), "plain_effects.png");
     }
 }
