@@ -4,6 +4,8 @@
 
 use crate::support;
 
+use laqta_domain::color::Rgba;
+use laqta_domain::{Bitmap, PixelFormat};
 use laqta_editor::{AnnotationKind, Command, Editor, EditorInput, EditorKey, Mods, PointerButton, RectF, Style, Tool};
 use support::*;
 
@@ -236,4 +238,100 @@ fn cut_out_removes_a_strip() {
     });
     assert_eq!(e.canvas_size(), (48, 48));
     snapshot("tool_cut_out", &in_pool(|| e.export()));
+}
+
+fn px(b: &Bitmap, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * b.width() + x) * 4) as usize;
+    b.pixels()[i..i + 4].try_into().unwrap()
+}
+
+/// Whether `p` is `want` to within `tol` in every channel.
+fn near(p: [u8; 4], want: [u8; 4], tol: u8) -> bool {
+    p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= tol)
+}
+
+fn solid(w: u32, h: u32, color: [u8; 4]) -> Bitmap {
+    let px: Vec<u8> = std::iter::repeat_n(color, (w * h) as usize).flatten().collect();
+    Bitmap::new(w, h, PixelFormat::Rgba8, px.into()).unwrap()
+}
+
+#[test]
+fn blur_over_an_image_reads_the_image() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::InsertImage { bitmap: solid(40, 40, [20, 200, 60, 255]), x: 10.0, y: 4.0 });
+        e.execute(Command::Deselect);
+        e.execute(Command::SetTool(Tool::Blur));
+        e.execute(Command::SetStyle(Style { blur_radius: 2, ..Style::default() }));
+        drag(&mut e, (16.0, 10.0), (40.0, 30.0), Mods::default());
+        let out = e.export();
+        assert!(near(px(&out, 28, 20), [20, 200, 60, 255], 2), "{:?}", px(&out, 28, 20));
+    });
+}
+
+#[test]
+fn pixelate_over_a_rectangle_reads_its_fill() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Rectangle));
+        e.execute(Command::SetStyle(Style { fill_color: Rgba::rgb(200, 30, 30), border_size: 0.0, shadow: false, ..Style::default() }));
+        drag(&mut e, (6.0, 6.0), (50.0, 40.0), Mods::default());
+        e.execute(Command::Deselect);
+        e.execute(Command::SetTool(Tool::Pixelate));
+        drag(&mut e, (14.0, 12.0), (40.0, 34.0), Mods::default());
+        let out = e.export();
+        assert!(near(px(&out, 27, 23), [200, 30, 30, 255], 2), "{:?}", px(&out, 27, 23));
+    });
+}
+
+/// A red rectangle R, a strong blur B1 over its right edge, and a light blur B2 that meets B1
+/// but not R, so B2 reads R only through B1.
+fn stacked(fill: Rgba) -> Editor {
+    let mut e = editor();
+    e.execute(Command::SetTool(Tool::Rectangle));
+    e.execute(Command::SetStyle(Style { fill_color: fill, border_size: 0.0, shadow: false, ..Style::default() }));
+    drag(&mut e, (4.0, 4.0), (24.0, 44.0), Mods::default());
+    e.execute(Command::Deselect);
+    e.execute(Command::SetTool(Tool::Blur));
+    e.execute(Command::SetStyle(Style { blur_radius: 8, ..Style::default() }));
+    drag(&mut e, (20.0, 10.0), (40.0, 38.0), Mods::default());
+    e.execute(Command::Deselect);
+    e.execute(Command::SetStyle(Style { blur_radius: 1, ..Style::default() }));
+    drag(&mut e, (28.0, 14.0), (56.0, 34.0), Mods::default());
+    e
+}
+
+#[test]
+fn recolouring_a_mark_recomputes_the_effects_that_read_it() {
+    in_pool(|| {
+        let (red, blue) = (Rgba::rgb(200, 30, 30), Rgba::rgb(30, 30, 200));
+        let mut e = stacked(red);
+        let before = e.export();
+        e.execute(Command::Deselect);
+        e.execute(Command::SetTool(Tool::Select));
+        click(&mut e, (14.0, 24.0));
+        e.execute(Command::SetStyle(Style { fill_color: blue, border_size: 0.0, shadow: false, ..Style::default() }));
+        let after = e.export();
+        assert!(after.pixels() != before.pixels(), "recolouring the rectangle changes the render");
+        assert!(px(&after, 29, 24) != px(&before, 29, 24), "the blur over the blur moves with the rectangle under the first one");
+        let fresh = stacked(blue).export();
+        assert!(after.pixels() == fresh.pixels(), "the cached effects match a fresh render");
+    });
+}
+
+#[test]
+fn an_effect_with_nothing_under_it_keeps_its_cache() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Rectangle));
+        drag(&mut e, (2.0, 2.0), (12.0, 12.0), Mods::default());
+        e.execute(Command::Deselect);
+        e.execute(Command::SetTool(Tool::Pixelate));
+        drag(&mut e, (30.0, 20.0), (50.0, 40.0), Mods::default());
+        e.export();
+        let misses = e.effect_cache_misses();
+        assert_eq!(misses, 1);
+        e.export();
+        assert_eq!(e.effect_cache_misses(), misses);
+    });
 }
