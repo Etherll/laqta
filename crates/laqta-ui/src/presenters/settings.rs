@@ -2,23 +2,29 @@
 
 use laqta_domain::hotkey::{KeyChord, find_conflicts};
 use laqta_domain::naming::{self, NameContext};
-use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, ExternalAction, TaskSettingsPatch};
+use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, ExternalAction, FileExistsAction, TaskSettingsPatch};
 use laqta_domain::{ImageFormat, Settings};
 use laqta_ports::HostInfo;
 
 /// One after-capture option for the settings page. `available` is false for steps whose feature
 /// is not built yet; the UI shows them disabled. `group` is the heading it is listed under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskOption {
     pub flag: AfterCaptureTasks,
-    pub label: &'static str,
+    pub label: String,
     pub available: bool,
     pub group: &'static str,
 }
 
 /// The after-capture steps in the order the settings page lists them, grouped by what they do.
 pub fn after_capture_options() -> Vec<TaskOption> {
-    let o = |group, flag, label| TaskOption { flag, label, available: true, group };
+    let o = |group, flag: AfterCaptureTasks, label: &str| {
+        // ShareX's text names Windows' file manager.
+        let own = flag == AfterCaptureTasks::SHOW_IN_EXPLORER && !cfg!(windows);
+        let label =
+            if own { label.to_owned() } else { flag_label("AfterCaptureTasks", flag.iter_names().next().map(|(name, _)| name), label) };
+        TaskOption { flag, label, available: true, group }
+    };
     vec![
         o("Save", AfterCaptureTasks::SAVE_IMAGE_TO_FILE, "Save to the screenshots folder"),
         o("Save", AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG, "Ask where to save"),
@@ -47,15 +53,38 @@ pub fn after_capture_options() -> Vec<TaskOption> {
     ]
 }
 
-pub fn after_upload_options() -> Vec<(AfterUploadTasks, &'static str)> {
-    vec![
+pub fn after_upload_options() -> Vec<(AfterUploadTasks, String)> {
+    let options = [
         (AfterUploadTasks::COPY_URL_TO_CLIPBOARD, "Copy the link"),
         (AfterUploadTasks::USE_URL_SHORTENER, "Shorten the link"),
         (AfterUploadTasks::SHARE_URL, "Share the link"),
         (AfterUploadTasks::OPEN_URL, "Open the link"),
         (AfterUploadTasks::SHOW_QR_CODE, "Show a QR code"),
         (AfterUploadTasks::SHOW_AFTER_UPLOAD_WINDOW, "Show the after-upload window"),
-    ]
+    ];
+    let label = |flag: AfterUploadTasks, english| flag_label("AfterUploadTasks", flag.iter_names().next().map(|(name, _)| name), english);
+    options.map(|(flag, english)| (flag, label(flag, english))).into()
+}
+
+/// What the switch of the custom actions says.
+pub fn run_actions_label() -> String {
+    after_capture_options().into_iter().find(|o| o.flag == AfterCaptureTasks::PERFORM_ACTIONS).map(|o| o.label).unwrap_or_default()
+}
+
+/// The translation of a task flag: ShareX names it `<kind>_SaveImageToFile` for `SAVE_IMAGE_TO_FILE`.
+fn flag_label(kind: &str, flag: Option<&str>, english: &str) -> String {
+    crate::i18n::t(&format!("{kind}_{}", flag.unwrap_or_default().replace('_', "")), english)
+}
+
+/// What a save does when the file is there already.
+pub fn file_exists_label(action: FileExistsAction, english: &str) -> String {
+    let name = match action {
+        FileExistsAction::AppendNumber => "UniqueName",
+        FileExistsAction::Overwrite => "Overwrite",
+        FileExistsAction::Skip => "Cancel",
+        FileExistsAction::Ask => "Ask",
+    };
+    crate::i18n::t(&format!("FileExistAction_{name}"), english)
 }
 
 /// Copied-text templates (upload-info tokens) offered as presets.
@@ -260,6 +289,24 @@ mod tests {
         assert_eq!(downloading(0, Some(0)), "Downloading the update…");
         assert_eq!(downloading(50, Some(200)), "Downloading the update… 25%");
         assert_eq!(downloading(300, Some(200)), "Downloading the update… 100%");
+    }
+
+    #[test]
+    fn the_tasks_are_named_in_the_ui_language() {
+        let labels = || {
+            let capture = after_capture_options().into_iter().map(|o| (o.flag.bits(), o.label));
+            capture.chain(after_upload_options().into_iter().map(|(flag, label)| (flag.bits(), label))).collect::<Vec<_>>()
+        };
+        let english = labels();
+        crate::i18n::set_language(Some("de"));
+        let german = labels();
+        let skip = file_exists_label(FileExistsAction::Skip, "Skip");
+        crate::i18n::set_language(Some("en"));
+        let same: Vec<&String> = english.iter().zip(&german).filter(|(e, g)| e == g).map(|(e, _)| &e.1).collect();
+        // ShareX has no text for the first one.
+        assert_eq!(same, ["Remove the background", "Show the file in the file manager"]);
+        assert_eq!(skip, "Nicht speichern");
+        assert_eq!(english, labels(), "English keeps Laqta's own words");
     }
 
     #[test]

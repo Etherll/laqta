@@ -1504,7 +1504,10 @@ impl SettingsWindow {
         )
         .debug_selector(|| "ca-add".into());
         widgets::section("Custom actions", cx)
-            .child(widgets::muted("Programs that “Run custom actions” runs on a saved capture, in this order.", cx).pb(space::S2))
+            .child(
+                widgets::muted(format!("Programs that “{}” runs on a saved capture, in this order.", present::run_actions_label()), cx)
+                    .pb(space::S2),
+            )
             .child(list)
             .child(div().pt(space::S3).child(add))
     }
@@ -2098,7 +2101,12 @@ impl SettingsWindow {
             .into_iter()
             .map(|(m, l)| {
                 let on = self.draft.defaults.capture.scrolling.method == m;
-                self.opt(l, on, move |this| this.draft.defaults.capture.scrolling.method = m, cx)
+                self.opt(
+                    crate::i18n::t(&format!("ScrollMethod_{m:?}"), l),
+                    on,
+                    move |this| this.draft.defaults.capture.scrolling.method = m,
+                    cx,
+                )
             })
             .collect();
         let toggle = widgets::pill(
@@ -2306,7 +2314,7 @@ impl SettingsWindow {
     fn sw_dyn(
         &self,
         id: String,
-        label: &'static str,
+        label: impl Into<SharedString>,
         on: bool,
         set: impl Fn(&mut Self, bool) + 'static,
         cx: &mut Context<Self>,
@@ -2899,7 +2907,12 @@ impl SettingsWindow {
         let exists = exists_opts
             .into_iter()
             .map(|(a, l)| {
-                self.opt(l, self.draft.defaults.image.file_exists == a, move |this| this.draft.defaults.image.file_exists = a, cx)
+                self.opt(
+                    present::file_exists_label(a, l),
+                    self.draft.defaults.image.file_exists == a,
+                    move |this| this.draft.defaults.image.file_exists = a,
+                    cx,
+                )
             })
             .collect();
         page()
