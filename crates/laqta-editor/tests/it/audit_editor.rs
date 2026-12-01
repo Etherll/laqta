@@ -134,6 +134,32 @@ fn a_style_chosen_before_typing_does_not_keep_the_empty_box() {
 }
 
 #[test]
+fn a_style_chosen_while_typing_undoes_on_its_own() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("hi".into()));
+        let old = e.chrome().style;
+        let mut style = old.clone();
+        style.border_size += 3.0;
+        e.execute(Command::SetStyle(style.clone()));
+        e.handle(EditorInput::Text("!".into()));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        let state = |e: &laqta_editor::Editor| {
+            let a = &e.annotations()[0];
+            let AnnotationKind::Text { text, .. } = &a.kind else { panic!("a text box") };
+            (text.clone(), a.style.border_size)
+        };
+        assert_eq!(state(&e), ("hi!".into(), style.border_size));
+        for step in [("hi", style.border_size), ("hi", old.border_size), ("", old.border_size)] {
+            e.execute(Command::Undo);
+            assert_eq!(state(&e), (step.0.to_owned(), step.1));
+        }
+    });
+}
+
+#[test]
 fn text_deleted_later_can_be_brought_back() {
     in_pool(|| {
         let mut e = editor();

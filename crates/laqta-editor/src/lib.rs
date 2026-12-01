@@ -583,7 +583,9 @@ impl Editor {
                 // With `Select` it is the selected annotation's alone; else new annotations get it too.
                 if let Some(id) = self.selected {
                     let s2 = s.clone();
+                    self.record_typing();
                     self.modify(id, move |a| a.style = s2);
+                    self.restart_typing();
                 }
                 if self.selected.is_none() || self.tool != Tool::Select {
                     self.style = s;
@@ -1291,6 +1293,26 @@ impl Editor {
             if let Some(t) = self.annotations[i].kind.text_mut() {
                 t.extend(line.chars().filter(|c| !c.is_control()));
             }
+        }
+    }
+
+    /// Records what was typed so far, so that a step in the middle of typing undoes on its own.
+    fn record_typing(&mut self) {
+        let Some((id, before)) = self.editing.take() else { return };
+        if let Some(a) = self.find(id).filter(|a| **a != *before).cloned() {
+            self.history.push(Entry::Modify { before: *before.clone(), after: a });
+            self.modified = true;
+        }
+        self.editing = Some((id, before));
+        self.restart_typing();
+    }
+
+    /// Counts the typing from here on.
+    fn restart_typing(&mut self) {
+        if let Some((id, _)) = self.editing
+            && let Some(a) = self.find(id).cloned()
+        {
+            self.editing = Some((id, Box::new(a)));
         }
     }
 
