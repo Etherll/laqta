@@ -326,18 +326,22 @@ impl App {
     async fn confirm_upload_many(self: &Arc<Self>, files: Vec<PathBuf>, workflow: Option<WorkflowId>) -> Result<Vec<TaskId>, AppError> {
         if files.len() > MULTI_UPLOAD_CONFIRM_ABOVE {
             let text = format!("Upload {} files?", files.len());
-            let confirmed = match self.ports.prompt.confirm("Upload files", &text).await {
-                Ok(confirmed) => confirmed,
-                Err(PortError::Cancelled) => false,
-                // No way to ask: upload, as ShareX does with its warning turned off.
-                Err(PortError::Unsupported(_)) => true,
-                Err(error) => return Err(AppError::from(error)),
-            };
-            if !confirmed {
+            if !self.confirmed("Upload files", &text).await? {
                 return Ok(Vec::new());
             }
         }
         Ok(self.upload_files(files, workflow))
+    }
+
+    /// Whether the user says yes to an upload.
+    async fn confirmed(&self, title: &str, text: &str) -> Result<bool, AppError> {
+        match self.ports.prompt.confirm(title, text).await {
+            Ok(confirmed) => Ok(confirmed),
+            Err(PortError::Cancelled) => Ok(false),
+            // No way to ask: upload, as ShareX does with its warning turned off.
+            Err(PortError::Unsupported(_)) => Ok(true),
+            Err(error) => Err(AppError::from(error)),
+        }
     }
 
     /// Submits one Upload job with the workflow's settings: text, a file, a URL to re-upload or a URL to
@@ -420,8 +424,21 @@ impl App {
 
     /// "Upload from clipboard": an image becomes a capture with the upload flag, each file is one upload, a URL
     /// is downloaded and uploaded, and other text is uploaded as text. An empty clipboard is an error.
-    async fn clipboard_upload(self: &Arc<Self>, mut ts: TaskSettings, workflow: Option<WorkflowId>) -> Result<Dispatched, AppError> {
-        match self.clipboard_get().await.map_err(AppError::from)? {
+    /// With `show` the user sees what it is first, and may keep it from being uploaded.
+    async fn clipboard_upload(
+        self: &Arc<Self>,
+        mut ts: TaskSettings,
+        workflow: Option<WorkflowId>,
+        show: bool,
+    ) -> Result<Dispatched, AppError> {
+        let content = self.clipboard_get().await.map_err(AppError::from)?;
+        if show
+            && let Some((title, text)) = content.as_ref().and_then(shown)
+            && !self.confirmed(title, &text).await?
+        {
+            return Ok(Dispatched::Done);
+        }
+        match content {
             Some(ClipboardContent::Image(image)) => {
                 ts.after_capture.insert(AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST);
                 Ok(self.submit(CaptureImage::Image(image), ts, None))
@@ -549,7 +566,8 @@ impl App {
                 }
                 Ok(self.upload(UploadSource::Text(text), ts))
             }
-            Action::ClipboardUpload | Action::ClipboardUploadWithContentViewer => self.clipboard_upload(ts, workflow).await,
+            Action::ClipboardUpload => self.clipboard_upload(ts, workflow, false).await,
+            Action::ClipboardUploadWithContentViewer => self.clipboard_upload(ts, workflow, true).await,
             Action::UploadUrl => {
                 let answer = match input {
                     ActionInput::Url(url) => url,
@@ -677,6 +695,28 @@ fn as_url(text: &str) -> Option<&str> {
     let lower = url.to_ascii_lowercase();
     let is_web = lower.starts_with("http://") || lower.starts_with("https://");
     (is_web && !url.contains(char::is_whitespace)).then_some(url)
+}
+
+/// What the user sees of the clipboard before it is uploaded: what is asked, and the content. `None` when it is empty.
+fn shown(content: &ClipboardContent) -> Option<(&'static str, String)> {
+    /// Longer text is cut: what it is shows long before this.
+    const LONGEST: usize = 4000;
+    match content {
+        ClipboardContent::Image(image) => Some(("Upload this image?", format!("{} × {} px", image.width(), image.height()))),
+        ClipboardContent::Files(paths) if !paths.is_empty() => {
+            let paths: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
+            Some(("Upload these files?", paths.join("\n")))
+        }
+        ClipboardContent::Text(text) if !text.is_empty() => {
+            let title = if as_url(text).is_some() { "Upload what this link points to?" } else { "Upload this text?" };
+            let mut cut: String = text.chars().take(LONGEST).collect();
+            if cut.len() < text.len() {
+                cut.push('…');
+            }
+            Some((title, cut))
+        }
+        _ => None,
+    }
 }
 
 fn not_a_url() -> AppError {

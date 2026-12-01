@@ -171,6 +171,20 @@ fn clipboard_upload_of_text_is_a_text_upload() {
 }
 
 #[test]
+fn the_content_viewer_uploads_only_what_is_agreed_to() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    *h.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text("secret notes".to_owned()));
+    let paste = destination(&h, "sxcu:paste-ee", vec![Ok(uploaded("https://paste.example/3"))]);
+
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(run(&h, Action::ClipboardUploadWithContentViewer).unwrap(), Dispatched::Done);
+    assert!(paste.requests.lock().unwrap().is_empty());
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(run(&h, Action::ClipboardUpload).unwrap(), Dispatched::Task(TaskId(1)), "a plain upload doesn't ask");
+}
+
+#[test]
 fn clipboard_upload_of_a_url_downloads_and_uploads_it() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());
