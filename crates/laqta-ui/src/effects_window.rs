@@ -568,8 +568,17 @@ impl EffectsWindow {
         .detach();
     }
 
-    fn defaults(&self) -> Vec<Effect> {
-        match self.category {
+    /// The effects the library offers: the open category's, or every one a search finds.
+    fn offered(&self, query: &str) -> Vec<Effect> {
+        if query.is_empty() {
+            return Self::defaults(self.category);
+        }
+        let found = |e: &Effect| params::display_name(e).to_lowercase().contains(query) || e.name().to_lowercase().contains(query);
+        Category::ALL.into_iter().flat_map(Self::defaults).filter(found).collect()
+    }
+
+    fn defaults(category: Category) -> Vec<Effect> {
+        match category {
             Category::Adjust => Adjust::defaults().into_iter().map(Effect::Adjust).collect(),
             Category::Draw => Draw::defaults().into_iter().map(Effect::Draw).collect(),
             Category::Filter => Filter::defaults().into_iter().map(Effect::Filter).collect(),
@@ -851,11 +860,8 @@ impl EffectsWindow {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut grid = div().flex().flex_wrap().gap(px(6.));
         let mut shown = 0;
-        for (i, e) in self.defaults().into_iter().enumerate() {
+        for (i, e) in self.offered(&query).into_iter().enumerate() {
             let name = params::display_name(&e);
-            if !query.is_empty() && !name.to_lowercase().contains(&query) && !e.name().to_lowercase().contains(&query) {
-                continue;
-            }
             shown += 1;
             let tile = div()
                 .id(("add", i))
@@ -907,11 +913,7 @@ impl EffectsWindow {
             .child(
                 Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted_foreground)).cleanable(true),
             );
-        body = if shown == 0 {
-            body.child(widgets::muted("No effects match your search in this category.", cx).py(space::S4))
-        } else {
-            body.child(grid)
-        };
+        body = if shown == 0 { body.child(widgets::muted("No effects match your search.", cx).py(space::S4)) } else { body.child(grid) };
         body
     }
 
@@ -1284,6 +1286,19 @@ mod tests {
         });
         let vcx = VisualTestContext::from_window(window.into(), cx);
         (spawner, view.unwrap(), vcx, dir)
+    }
+
+    #[gpui::test]
+    fn a_search_looks_in_every_category(cx: &mut TestAppContext) {
+        let (_spawner, view, vcx, _dir) = open(cx);
+        view.read_with(&vcx, |this, _| {
+            let offered = |query: &str| this.offered(query).iter().map(|e| e.name().to_owned()).collect::<Vec<_>>();
+            for category in Category::ALL {
+                let name = EffectsWindow::defaults(category)[0].name().to_owned();
+                assert!(offered(&name.to_lowercase()).contains(&name), "{name}");
+            }
+            assert_eq!(offered("").len(), EffectsWindow::defaults(this.category).len());
+        });
     }
 
     #[gpui::test]
