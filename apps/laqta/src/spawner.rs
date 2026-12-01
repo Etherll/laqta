@@ -17,6 +17,9 @@ impl Clock for SystemClock {
     fn now(&self) -> jiff::civil::DateTime {
         jiff::Zoned::now().datetime()
     }
+    fn unix_seconds(&self) -> i64 {
+        jiff::Timestamp::now().as_second()
+    }
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             async_io::Timer::after(duration).await;

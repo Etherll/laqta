@@ -5,6 +5,10 @@ use crate::BoxFuture;
 pub trait Clock: Send + Sync {
     /// Local time.
     fn now(&self) -> jiff::civil::DateTime;
+    /// Seconds since the Unix epoch. The default reads `now` as UTC, for a clock that has no time zone.
+    fn unix_seconds(&self) -> i64 {
+        self.now().to_zoned(jiff::tz::TimeZone::UTC).map_or(0, |zoned| zoned.timestamp().as_second())
+    }
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
 }
 

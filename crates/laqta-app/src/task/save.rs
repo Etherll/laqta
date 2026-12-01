@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use jiff::tz::TimeZone;
 use laqta_domain::naming::{self, NameContext};
 use laqta_domain::workflow::{FileExistsAction, TaskSettings};
 use laqta_ports::AppError;
@@ -139,13 +138,12 @@ fn pattern<'a>(settings: &'a TaskSettings, info: &CaptureInfo) -> &'a str {
 fn with_name_context<T>(cx: &Context, info: &CaptureInfo, size: Option<(u32, u32)>, work: impl FnOnce(&mut NameContext<'_>) -> T) -> T {
     let ports = cx.ports.as_ref();
     let now = ports.clock.now();
-    let unix_seconds = now.to_zoned(TimeZone::UTC).map_or(0, |zoned| zoned.timestamp().as_second());
     let mut rng = || ports.rng.next_u64();
     // The `%rf{path}` files were read when the job started (`files.rs`, ADR 024).
     let read_lines = |path: &str| -> Vec<String> { info.random_lines.get(path).cloned().unwrap_or_default() };
     let mut ctx = NameContext {
         now,
-        unix_seconds,
+        unix_seconds: ports.clock.unix_seconds(),
         window_title: &info.window_title,
         process_name: &info.process_name,
         width: size.map(|size| size.0),
