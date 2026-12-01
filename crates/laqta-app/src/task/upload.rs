@@ -375,6 +375,20 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("webp") => "image/webp",
         Some("tif" | "tiff") => "image/tiff",
+        Some("svg") => "image/svg+xml",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("apng") => "image/apng",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("flac") => "audio/flac",
         Some("txt" | "text" | "log") => "text/plain",
         Some("md") => "text/markdown",
         Some("csv") => "text/csv",
@@ -426,6 +440,8 @@ mod tests {
     #[test]
     fn mime_comes_from_the_extension() {
         assert_eq!(mime_for_name("a.jpeg"), "image/jpeg");
+        assert_eq!(mime_for_name("a.MP4"), "video/mp4");
+        assert_eq!(mime_for_name("a.webm"), "video/webm");
         assert_eq!(mime_for_name("a.unknown"), "application/octet-stream");
         assert_eq!(mime_for_name("a"), "application/octet-stream");
     }
