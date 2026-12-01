@@ -77,6 +77,37 @@ pub async fn split_file(ports: &Ports, path: &Path, rows: u32, cols: u32, out_di
     Ok(outputs)
 }
 
+/// What a run over several files saved, and the ones it couldn't: a bad file doesn't stop the rest.
+#[derive(Default)]
+struct Batch {
+    saved: Vec<PathBuf>,
+    failed: Vec<(String, AppError)>,
+}
+
+impl Batch {
+    /// Takes the result for `path`. A cancelled run stops.
+    fn add(&mut self, path: &Path, result: Result<PathBuf, AppError>) -> Result<(), AppError> {
+        match result {
+            Ok(saved) => self.saved.push(saved),
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(error) => self.failed.push((path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), error)),
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<PathBuf>, AppError> {
+        if self.failed.is_empty() {
+            return Ok(self.saved);
+        }
+        if self.saved.is_empty() && self.failed.len() == 1 {
+            return Err(self.failed.remove(0).1);
+        }
+        let reasons: Vec<String> = self.failed.iter().map(|(name, error)| format!("{name}: {error}")).collect();
+        let total = self.saved.len() + self.failed.len();
+        Err(AppError::Io(format!("saved {} of {total}. {}", self.saved.len(), reasons.join("; "))))
+    }
+}
+
 /// Resizes each image to `width` by `height`, or with `keep_aspect` to the largest size that fits inside that box (a 0
 /// side is unbounded). Without `keep_aspect` a 0 side keeps the source size on that axis. Saved as `<stem>_resized`.
 pub async fn resize_files(
@@ -87,18 +118,21 @@ pub async fn resize_files(
     keep_aspect: bool,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, AppError> {
-    let mut outputs = Vec::with_capacity(paths.len());
+    let mut batch = Batch::default();
     for path in paths {
-        let source = read_file(ports, path).await?;
-        let format = output_format(ports, &source);
-        let codecs = ports.codecs.clone();
-        let bytes = compute(ports.spawner.as_ref(), move || {
-            resize_bytes(&source, &codecs, width, height, keep_aspect, options(format, JPEG_QUALITY)).map_err(codec_error)
-        })
-        .await?;
-        outputs.push(save_named(ports, out_dir, &file_stem(path), "_resized", format.extension(), bytes).await?);
+        let saved = async {
+            let source = read_file(ports, path).await?;
+            let format = output_format(ports, &source);
+            let codecs = ports.codecs.clone();
+            let bytes = compute(ports.spawner.as_ref(), move || {
+                resize_bytes(&source, &codecs, width, height, keep_aspect, options(format, JPEG_QUALITY)).map_err(codec_error)
+            })
+            .await?;
+            save_named(ports, out_dir, &file_stem(path), "_resized", format.extension(), bytes).await
+        };
+        batch.add(path, saved.await)?;
     }
-    Ok(outputs)
+    batch.finish()
 }
 
 /// Re-encodes each image as `format` at `quality` (1..=100, JPEG only). Saved as `<stem>.<new extension>`, or with a
@@ -110,15 +144,18 @@ pub async fn convert_files(
     quality: u8,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, AppError> {
-    let mut outputs = Vec::with_capacity(paths.len());
+    let mut batch = Batch::default();
     for path in paths {
-        let source = read_file(ports, path).await?;
-        let codecs = ports.codecs.clone();
-        let bytes =
-            compute(ports.spawner.as_ref(), move || convert(&source, &codecs, options(format, quality)).map_err(codec_error)).await?;
-        outputs.push(save_named(ports, out_dir, &file_stem(path), "", format.extension(), bytes).await?);
+        let saved = async {
+            let source = read_file(ports, path).await?;
+            let codecs = ports.codecs.clone();
+            let bytes =
+                compute(ports.spawner.as_ref(), move || convert(&source, &codecs, options(format, quality)).map_err(codec_error)).await?;
+            save_named(ports, out_dir, &file_stem(path), "", format.extension(), bytes).await
+        };
+        batch.add(path, saved.await)?;
     }
-    Ok(outputs)
+    batch.finish()
 }
 
 /// Scales each image down to fit `max_width` by `max_height` (a 0 bound is unbounded). An image that already fits keeps its
@@ -130,20 +167,23 @@ pub async fn thumbnail_files(
     max_height: u32,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, AppError> {
-    let mut outputs = Vec::with_capacity(paths.len());
+    let mut batch = Batch::default();
     for path in paths {
-        let source = read_file(ports, path).await?;
-        let format = output_format(ports, &source);
-        let codecs = ports.codecs.clone();
-        let bytes = compute(ports.spawner.as_ref(), move || {
-            let image = codecs.decode(&source).map_err(codec_error)?;
-            let small = thumbnail(&image, max_width, max_height);
-            encode(&codecs, &small, format, JPEG_QUALITY)
-        })
-        .await?;
-        outputs.push(save_named(ports, out_dir, &file_stem(path), "_thumb", format.extension(), bytes).await?);
+        let saved = async {
+            let source = read_file(ports, path).await?;
+            let format = output_format(ports, &source);
+            let codecs = ports.codecs.clone();
+            let bytes = compute(ports.spawner.as_ref(), move || {
+                let image = codecs.decode(&source).map_err(codec_error)?;
+                let small = thumbnail(&image, max_width, max_height);
+                encode(&codecs, &small, format, JPEG_QUALITY)
+            })
+            .await?;
+            save_named(ports, out_dir, &file_stem(path), "_thumb", format.extension(), bytes).await
+        };
+        batch.add(path, saved.await)?;
     }
-    Ok(outputs)
+    batch.finish()
 }
 
 /// Draws the image at `mark_path` over each image, anchored at `placement`, with `opacity` (0..=1) on the mark. Saved as
@@ -157,22 +197,25 @@ pub async fn watermark_files(
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, AppError> {
     let mark_bytes = read_file(ports, mark_path).await?;
-    let mut outputs = Vec::with_capacity(paths.len());
+    let mut batch = Batch::default();
     for path in paths {
-        let source = read_file(ports, path).await?;
-        let format = output_format(ports, &source);
-        let codecs = ports.codecs.clone();
-        let mark = mark_bytes.clone();
-        let bytes = compute(ports.spawner.as_ref(), move || {
-            let base = codecs.decode(&source).map_err(codec_error)?;
-            let mark = codecs.decode(&mark).map_err(codec_error)?;
-            let marked = watermark_image(&base, &mark, placement, (0, 0), opacity, 100.0);
-            encode(&codecs, &marked, format, JPEG_QUALITY)
-        })
-        .await?;
-        outputs.push(save_named(ports, out_dir, &file_stem(path), "_watermark", format.extension(), bytes).await?);
+        let saved = async {
+            let source = read_file(ports, path).await?;
+            let format = output_format(ports, &source);
+            let codecs = ports.codecs.clone();
+            let mark = mark_bytes.clone();
+            let bytes = compute(ports.spawner.as_ref(), move || {
+                let base = codecs.decode(&source).map_err(codec_error)?;
+                let mark = codecs.decode(&mark).map_err(codec_error)?;
+                let marked = watermark_image(&base, &mark, placement, (0, 0), opacity, 100.0);
+                encode(&codecs, &marked, format, JPEG_QUALITY)
+            })
+            .await?;
+            save_named(ports, out_dir, &file_stem(path), "_watermark", format.extension(), bytes).await
+        };
+        batch.add(path, saved.await)?;
     }
-    Ok(outputs)
+    batch.finish()
 }
 
 /// Compares two images pixel by pixel. A pixel counts as changed when a channel differs by more than `tolerance`.
@@ -205,14 +248,17 @@ pub async fn make_icon(ports: &Ports, path: &Path, sizes: &[u32], out_path: &Pat
 
 /// Copies each JPEG, PNG or WebP file without its metadata, saved as `<stem>_stripped` in the same format.
 pub async fn strip_metadata_files(ports: &Ports, paths: &[PathBuf], out_dir: &Path) -> Result<Vec<PathBuf>, AppError> {
-    let mut outputs = Vec::with_capacity(paths.len());
+    let mut batch = Batch::default();
     for path in paths {
-        let source = read_file(ports, path).await?;
-        let format = output_format(ports, &source);
-        let bytes = compute(ports.spawner.as_ref(), move || strip_metadata(&source).map_err(codec_error)).await?;
-        outputs.push(save_named(ports, out_dir, &file_stem(path), "_stripped", format.extension(), bytes).await?);
+        let saved = async {
+            let source = read_file(ports, path).await?;
+            let format = output_format(ports, &source);
+            let bytes = compute(ports.spawner.as_ref(), move || strip_metadata(&source).map_err(codec_error)).await?;
+            save_named(ports, out_dir, &file_stem(path), "_stripped", format.extension(), bytes).await
+        };
+        batch.add(path, saved.await)?;
     }
-    Ok(outputs)
+    batch.finish()
 }
 
 /// The metadata of a file as `(name, value)` rows. An image gives its EXIF fields, which is empty when it has none. Any

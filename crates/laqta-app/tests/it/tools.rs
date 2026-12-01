@@ -457,6 +457,24 @@ fn resize_and_thumbnail_scale_into_named_outputs() {
     });
 }
 
+/// A file that isn't an image doesn't stop the files after it.
+#[test]
+fn a_bad_file_does_not_stop_the_batch() {
+    on_pool(|| {
+        block_on(async {
+            let h = harness(Vec::new());
+            let dir = TempDir::new().unwrap();
+            let one = write(dir.path().join("one.png"), &png(3, 3, [200, 100, 50, 255]));
+            let bad = write(dir.path().join("bad.png"), b"not an image");
+            let two = write(dir.path().join("two.png"), &png(3, 3, [200, 100, 50, 255]));
+
+            let error = convert_files(&h.ports, &[one, bad, two], ImageFormat::Jpeg, 80, dir.path()).await.unwrap_err().to_string();
+            assert!(error.contains("saved 2 of 3. bad.png: "), "{error}");
+            assert!(dir.path().join("one.jpg").exists() && dir.path().join("two.jpg").exists());
+        })
+    });
+}
+
 #[test]
 fn convert_writes_new_files_and_never_overwrites_the_input() {
     on_pool(|| {
