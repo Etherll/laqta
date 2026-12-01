@@ -583,7 +583,7 @@ pub(crate) fn close_window(window: gpui::AnyWindowHandle, cx: &mut App) {
     let _ = window.update(cx, |_, window, cx| crate::close_guard::request_close(window, cx));
 }
 
-/// The small windows Escape closes. The overlay, editors, dialogs and pins handle Escape
+/// The small windows Escape closes. The overlay, editors and pins handle Escape
 /// themselves, and the main windows don't close on it.
 #[derive(Default)]
 struct Dismissable(std::collections::HashSet<gpui::AnyWindowHandle>);

@@ -9,7 +9,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Window, WindowKind, WindowOptions, div, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, Root};
 use laqta_ports::PortError;
@@ -64,6 +64,7 @@ pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) 
     };
     let mut reply = Some(reply);
     let result = cx.open_window(options, |window, cx| {
+        crate::runtime::dismiss_on_escape(window, cx);
         let view = cx.new(|cx| PromptWindow::new(title, kind, reply.take(), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
@@ -87,7 +88,15 @@ impl PromptWindow {
         let input = match &kind {
             PromptKind::Text { default } => {
                 let d = default.clone();
-                Some(cx.new(|cx| InputState::new(window, cx).default_value(d)))
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(d));
+                cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.answer_text(window, cx);
+                    }
+                })
+                .detach();
+                input.update(cx, |input, cx| input.focus(window, cx));
+                Some(input)
             }
             _ => None,
         };
@@ -105,6 +114,11 @@ impl PromptWindow {
         }
         // Closing the window without answering drops this view, which cancels (see Drop).
         PromptWindow { title, kind, input, reply }
+    }
+
+    fn answer_text(&mut self, window: &mut Window, cx: &App) {
+        let text = self.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.answer(Ok(Answer::Text(text)), window);
     }
 
     fn answer(&mut self, a: Result<Answer, PortError>, window: &mut Window) {
@@ -170,15 +184,7 @@ impl Render for PromptWindow {
                         cx.listener(|this, _, w, _| this.answer(Err(PortError::Cancelled), w)),
                         cx,
                     ))
-                    .child(widgets::pill_click(
-                        "ok",
-                        "OK",
-                        Pill::Primary,
-                        cx.listener(|this, _, w, cx| {
-                            let v = this.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-                            this.answer(Ok(Answer::Text(v)), w);
-                        }),
-                    ));
+                    .child(widgets::pill_click("ok", "OK", Pill::Primary, cx.listener(|this, _, w, cx| this.answer_text(w, cx))));
             }
             PromptKind::Choose { options } => {
                 let mut list = div().flex().flex_col().gap(px(4.));
