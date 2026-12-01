@@ -1,6 +1,6 @@
 //! `ApplicationConfig.json`: the default task settings, the screenshots folder, history and effect presets.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use laqta_domain::effects::Preset;
 use laqta_domain::settings::WatchFolder;
@@ -48,6 +48,11 @@ pub(crate) fn folder_of(folder: &str, what: &str, warnings: &mut Vec<String>) ->
         ));
         return None;
     }
+    // A Windows folder in a backup opened on another system.
+    if !Path::new(folder).is_absolute() {
+        warnings.push(format!("{what}: the screenshots folder `{folder}` is not a folder on this system; set the folder in Laqta"));
+        return None;
+    }
     Some(PathBuf::from(folder))
 }
 
@@ -68,6 +73,10 @@ fn watch_folders(defaults: Option<&Object>, warnings: &mut Vec<String>) -> Vec<W
             warnings.push("a watch folder has no FolderPath; skipped".to_owned());
             continue;
         };
+        if !Path::new(folder).is_absolute() {
+            warnings.push(format!("the watch folder `{folder}` is not a folder on this system; skipped"));
+            continue;
+        }
         folders.push(WatchFolder {
             enabled,
             folder: PathBuf::from(folder),
@@ -105,24 +114,38 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// A folder of this system, and one of the other kind.
+    const HERE: &str = if cfg!(windows) { "D:/Shots" } else { "/d/Shots" };
+    const ELSEWHERE: &str = if cfg!(windows) { "/d/Shots" } else { "D:/Shots" };
+
+    fn object(key: &str, folder: &str, custom: bool) -> Object {
+        serde_json::from_str(&format!(r#"{{"UseCustomScreenshotsPath": {custom}, "{key}": "{folder}"}}"#)).unwrap()
+    }
+
     #[test]
     fn custom_screenshots_folder_needs_the_switch() {
         let mut warnings = Vec::new();
-        let on: Object = serde_json::from_str(r#"{"UseCustomScreenshotsPath": true, "CustomScreenshotsPath": "D:\\Shots"}"#).unwrap();
-        assert_eq!(screenshots_dir(&on, &mut warnings), Some(PathBuf::from("D:\\Shots")));
-        let off: Object = serde_json::from_str(r#"{"UseCustomScreenshotsPath": false, "CustomScreenshotsPath": "D:\\Shots"}"#).unwrap();
-        assert_eq!(screenshots_dir(&off, &mut warnings), None);
+        assert_eq!(screenshots_dir(&object("CustomScreenshotsPath", HERE, true), &mut warnings), Some(PathBuf::from(HERE)));
+        assert_eq!(screenshots_dir(&object("CustomScreenshotsPath", HERE, false), &mut warnings), None);
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn sharex_folder_is_the_fallback_and_variables_are_refused() {
         let mut warnings = Vec::new();
-        let fallback: Object = serde_json::from_str(r#"{"UseCustomScreenshotsPath": false, "ScreenshotsFolder": "E:\\Captures"}"#).unwrap();
-        assert_eq!(screenshots_dir(&fallback, &mut warnings), Some(PathBuf::from("E:\\Captures")));
-        let variable: Object = serde_json::from_str(r#"{"ScreenshotsFolder": "%USERPROFILE%\\Shots"}"#).unwrap();
-        assert_eq!(screenshots_dir(&variable, &mut warnings), None);
+        assert_eq!(screenshots_dir(&object("ScreenshotsFolder", HERE, false), &mut warnings), Some(PathBuf::from(HERE)));
+        assert_eq!(screenshots_dir(&object("ScreenshotsFolder", "%USERPROFILE%/Shots", false), &mut warnings), None);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("%USERPROFILE%"));
+    }
+
+    #[test]
+    fn a_folder_of_another_system_is_refused() {
+        let mut warnings = Vec::new();
+        assert_eq!(screenshots_dir(&object("ScreenshotsFolder", ELSEWHERE, false), &mut warnings), None);
+        let watched = format!(r#"{{"WatchFolderList": [{{"FolderPath": "{ELSEWHERE}"}}, {{"FolderPath": "{HERE}"}}]}}"#);
+        let watched = watch_folders(Some(&serde_json::from_str(&watched).unwrap()), &mut warnings);
+        assert_eq!(watched.iter().map(|w| w.folder.clone()).collect::<Vec<_>>(), [PathBuf::from(HERE)]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 }

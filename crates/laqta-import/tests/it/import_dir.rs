@@ -130,7 +130,12 @@ fn default_task_settings_are_mapped() {
 #[test]
 fn application_settings_are_mapped() {
     let result = imported();
-    assert_eq!(result.settings.screenshots_dir, PathBuf::from("D:\\Screenshots"));
+    if cfg!(windows) {
+        assert_eq!(result.settings.screenshots_dir, PathBuf::from("D:\\Screenshots"));
+    } else {
+        assert!(result.settings.screenshots_dir.is_absolute(), "a Windows folder would keep the settings from being saved");
+        assert!(result.warnings.iter().any(|w| w.contains("D:\\Screenshots")), "{:?}", result.warnings);
+    }
     assert!(!result.settings.history.enabled);
 }
 
