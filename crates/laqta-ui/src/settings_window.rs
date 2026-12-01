@@ -143,6 +143,10 @@ struct SettingsWindow {
     thumb_h: Entity<InputState>,
     delay: Entity<InputState>,
     toast_ms: Entity<InputState>,
+    toast_fade: Entity<InputState>,
+    thumb_suffix: Entity<InputState>,
+    magnifier_pixels: Entity<InputState>,
+    min_size: Entity<InputState>,
     custom_region: Entity<InputState>,
     window_title: Entity<InputState>,
     sound_capture: Entity<InputState>,
@@ -270,6 +274,8 @@ impl SettingsWindow {
             (input(&x.jpeg_quality), input(&x.auto_jpeg), input(&x.thumb_w), input(&x.thumb_h));
         let (delay, toast_ms, custom_region, window_title) =
             (input(&x.delay), input(&x.toast_ms), input(&x.custom_region), input(&x.window_title));
+        let (toast_fade, thumb_suffix, magnifier_pixels, min_size) =
+            (input(&x.toast_fade), input(&x.thumb_suffix), input(&x.magnifier_pixels), input(&x.min_size));
         let (sound_capture, sound_task, sound_error) = (input(&x.sound_capture), input(&x.sound_task), input(&x.sound_error));
         let (clipboard_format, retries, large_file) = (input(&x.clipboard_format), input(&x.retries), input(&x.large_file));
         let rec = RecordingInputs {
@@ -305,6 +311,10 @@ impl SettingsWindow {
             thumb_h,
             delay,
             toast_ms,
+            toast_fade,
+            thumb_suffix,
+            magnifier_pixels,
+            min_size,
             custom_region,
             window_title,
             sound_capture,
@@ -456,6 +466,10 @@ impl SettingsWindow {
             thumb_h: v(&self.thumb_h),
             delay: v(&self.delay),
             toast_ms: v(&self.toast_ms),
+            toast_fade: v(&self.toast_fade),
+            thumb_suffix: v(&self.thumb_suffix),
+            magnifier_pixels: v(&self.magnifier_pixels),
+            min_size: v(&self.min_size),
             custom_region: v(&self.custom_region),
             window_title: v(&self.window_title),
             sound_capture: v(&self.sound_capture),
@@ -1236,6 +1250,15 @@ impl SettingsWindow {
                         Slot::Number,
                         &self.toast_ms,
                         |d| &d.toast_ms,
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "toast-fade-reset",
+                        "Fade out over",
+                        Some("Milliseconds. 0 closes it at once."),
+                        Slot::Number,
+                        &self.toast_fade,
+                        |d| &d.toast_fade,
                         cx,
                     ))
                     .child(widgets::row_full(
@@ -3010,6 +3033,15 @@ impl SettingsWindow {
                         &self.thumb_h,
                         |d| &d.thumb_h,
                         cx,
+                    ))
+                    .child(self.input_row(
+                        "thumb-suffix-reset",
+                        "Name ending",
+                        Some("Added to the image's name."),
+                        Slot::Field,
+                        &self.thumb_suffix,
+                        |d| &d.thumb_suffix,
+                        cx,
                     )),
             )
             .child(
@@ -3196,6 +3228,24 @@ impl SettingsWindow {
                         None,
                         |s| s.defaults.capture.region.show_magnifier,
                         |this, v| this.draft.defaults.capture.region.show_magnifier = v,
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "magnifier-pixels-reset",
+                        "Magnifier size",
+                        Some("Pixels of the screen it shows, 5 to 51."),
+                        Slot::Number,
+                        &self.magnifier_pixels,
+                        |d| &d.magnifier_pixels,
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "min-size-reset",
+                        "Smallest selection",
+                        Some("Pixels. A shorter drag counts as a click."),
+                        Slot::Number,
+                        &self.min_size,
+                        |d| &d.min_size,
                         cx,
                     ))
                     .child(self.sw(

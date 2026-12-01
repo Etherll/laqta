@@ -63,6 +63,14 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     d.general.custom_task_sound = path(&texts.sound_task);
     d.general.custom_error_sound = path(&texts.sound_error);
     d.general.toast.duration_ms = bounded(&texts.toast_ms, "Notification time", limits::TOAST_DURATION_MS, 3000)?;
+    d.general.toast.fade_ms = bounded(&texts.toast_fade, "Fade time", limits::TOAST_FADE_MS, 0)?;
+    if texts.thumb_suffix.contains(['/', '\\']) {
+        return Err(FieldError { field: "Thumbnail name ending", message: "It can't contain / or \\".into() });
+    }
+    d.image.thumbnail_suffix = texts.thumb_suffix.clone();
+    let region = &mut d.capture.region;
+    region.magnifier_pixels = bounded(&texts.magnifier_pixels, "Magnifier size", limits::MAGNIFIER_PIXELS, 15)?;
+    region.min_size = bounded(&texts.min_size, "Smallest selection", limits::MIN_SELECTION, 5)?;
     let r = &mut d.recording;
     r.fps = bounded(&texts.rec_fps, "Frame rate", limits::FPS, 30)?;
     r.gif_fps = bounded(&texts.rec_gif_fps, "GIF frame rate", limits::GIF_FPS, 15)?;
@@ -205,6 +213,10 @@ mod tests {
         d.general.custom_task_sound = Some("/s/task.wav".into());
         d.general.custom_error_sound = Some("/s/error.wav".into());
         d.general.toast.duration_ms = 5000;
+        d.general.toast.fade_ms = 250;
+        d.image.thumbnail_suffix = "_small".into();
+        d.capture.region.magnifier_pixels = 21;
+        d.capture.region.min_size = 9;
         d.upload.clipboard_format = "png".into();
         d.upload.retries = 3;
         d.upload.large_file_warning_bytes = 20 * 1024 * 1024;
@@ -242,7 +254,7 @@ mod tests {
     type Slot = fn(&mut InputTexts) -> &mut String;
 
     /// Each bounded field: its name in the message, the text it takes, and its bounds.
-    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 17] {
+    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 20] {
         [
             ("JPEG quality", |t| &mut t.jpeg_quality, limits::JPEG_QUALITY),
             ("Notification time", |t| &mut t.toast_ms, limits::TOAST_DURATION_MS),
@@ -261,6 +273,9 @@ mod tests {
             ),
             ("Retries", |t| &mut t.retries, limits::RETRIES),
             ("Ask before uploading more than", |t| &mut t.large_file, limits::LARGE_FILE_MB),
+            ("Fade time", |t| &mut t.toast_fade, limits::TOAST_FADE_MS),
+            ("Magnifier size", |t| &mut t.magnifier_pixels, limits::MAGNIFIER_PIXELS),
+            ("Smallest selection", |t| &mut t.min_size, limits::MIN_SELECTION),
             ("Padding", |t| &mut t.beautify[0], limits::BEAUTIFY_PADDING),
             ("Corner radius", |t| &mut t.beautify[3], limits::BEAUTIFY_CORNERS),
             ("Shadow size", |t| &mut t.beautify[4], limits::BEAUTIFY_SHADOW),
@@ -322,6 +337,14 @@ mod tests {
         assert_eq!(typed("rgb(1, 2, 3)", "").unwrap(), (Rgba::rgb(1, 2, 3), None));
         assert_eq!(typed("#000", "white").unwrap(), (Rgba::BLACK, Some(Rgba::WHITE)));
         assert_eq!(typed("#000", "soon").unwrap_err().to_string(), "Second color: Type a color such as #6a5acd");
+    }
+
+    #[test]
+    fn a_thumbnail_ending_stays_in_the_folder() {
+        for (ending, ok) in [("_small", true), ("", true), ("/up", false), ("..\\up", false)] {
+            let texts = InputTexts { thumb_suffix: ending.into(), ..InputTexts::of(&Settings::default()) };
+            assert_eq!(apply(&texts, &mut Settings::default()).is_ok(), ok, "{ending}");
+        }
     }
 
     #[test]

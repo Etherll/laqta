@@ -103,6 +103,11 @@ pub mod limits {
     pub const BEAUTIFY_SHADOW_PERCENT: (u32, u32) = (0, 100);
     /// Size of a file that is asked about before it is uploaded, in megabytes (0: never).
     pub const LARGE_FILE_MB: (u32, u32) = (0, 1_000_000);
+    /// How long a notification takes to fade, in milliseconds.
+    pub const TOAST_FADE_MS: (u32, u32) = (0, 5_000);
+    /// Selection screen: the pixels the magnifier shows, and the smallest drag that selects.
+    pub const MAGNIFIER_PIXELS: (u32, u32) = (5, 51);
+    pub const MIN_SELECTION: (u32, u32) = (1, 100);
     /// Scrolling capture: fixed rows at the top or bottom, in pixels.
     pub const IGNORE_ROWS: (u32, u32) = (0, 10_000);
 }
@@ -199,6 +204,9 @@ impl Settings {
         moved.extend(clamp_number("countdown_secs", &mut d.recording.countdown_secs, limits::COUNTDOWN_SECS));
         moved.extend(clamp_number("fixed_duration_secs", &mut d.recording.fixed_duration_secs, limits::FIXED_DURATION_SECS));
         moved.extend(clamp_number("toast.duration_ms", &mut d.general.toast.duration_ms, limits::TOAST_DURATION_MS));
+        moved.extend(clamp_number("toast.fade_ms", &mut d.general.toast.fade_ms, limits::TOAST_FADE_MS));
+        moved.extend(clamp_number("region.magnifier_pixels", &mut d.capture.region.magnifier_pixels, limits::MAGNIFIER_PIXELS));
+        moved.extend(clamp_number("region.min_size", &mut d.capture.region.min_size, limits::MIN_SELECTION));
         moved.extend(clamp_number("delay_ms", &mut d.capture.delay_ms, limits::DELAY_MS));
         moved.extend(clamp_number("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX));
         moved.extend(clamp_number("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX));
@@ -682,6 +690,9 @@ mod tests {
         d.recording.countdown_secs = u32::MAX;
         d.recording.fixed_duration_secs = u32::MAX;
         d.general.toast.duration_ms = u32::MAX;
+        d.general.toast.fade_ms = u32::MAX;
+        d.capture.region.magnifier_pixels = u32::MAX;
+        d.capture.region.min_size = u32::MAX;
         d.capture.delay_ms = u32::MAX;
         d.image.thumbnail_width = u32::MAX;
         d.image.thumbnail_height = u32::MAX;
@@ -705,7 +716,7 @@ mod tests {
             webp_quality: u8::MAX,
             ..EncodeOptions::default()
         };
-        assert_eq!(s.bring_into_range().len(), 26);
+        assert_eq!(s.bring_into_range().len(), 29);
         let d = &s.defaults;
         let e = &d.recording.encode;
         assert_eq!(
@@ -716,6 +727,9 @@ mod tests {
                 d.recording.countdown_secs,
                 d.recording.fixed_duration_secs,
                 d.general.toast.duration_ms,
+                d.general.toast.fade_ms,
+                d.capture.region.magnifier_pixels,
+                d.capture.region.min_size,
                 d.capture.delay_ms,
                 d.image.thumbnail_width,
                 d.image.thumbnail_height,
@@ -743,6 +757,9 @@ mod tests {
                 limits::COUNTDOWN_SECS.1,
                 limits::FIXED_DURATION_SECS.1,
                 limits::TOAST_DURATION_MS.1,
+                limits::TOAST_FADE_MS.1,
+                limits::MAGNIFIER_PIXELS.1,
+                limits::MIN_SELECTION.1,
                 limits::DELAY_MS.1,
                 limits::THUMBNAIL_PX.1,
                 limits::THUMBNAIL_PX.1,
