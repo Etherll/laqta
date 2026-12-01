@@ -135,8 +135,6 @@ impl MainWindow {
             history.query(&q).map(|items| {
                 items
                     .iter()
-                    .filter(|i| library::keep(tab, i))
-                    .take(LIBRARY_LIMIT as usize)
                     .map(|i| {
                         let mut card = library::card(i, now);
                         card.missing = card.path.as_ref().is_some_and(|p| !p.exists());

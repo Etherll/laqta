@@ -70,6 +70,9 @@ pub struct HistoryQuery {
     pub text: Option<String>,
     pub kind: Option<HistoryKind>,
     pub tag: Option<String>,
+    /// Only entries with a link.
+    #[serde(default)]
+    pub uploaded: bool,
     #[serde(with = "optional_civil_datetime", default)]
     pub from: Option<jiff::civil::DateTime>,
     #[serde(with = "optional_civil_datetime", default)]

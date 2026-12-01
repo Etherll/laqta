@@ -252,6 +252,9 @@ impl History {
             sql.push_str(" AND EXISTS (SELECT 1 FROM history_tags AS t WHERE t.item_id = h.id AND t.tag = ?)");
             params.push(Value::Text(tag.clone()));
         }
+        if q.uploaded {
+            sql.push_str(" AND h.url IS NOT NULL");
+        }
         if let Some(from) = q.from {
             sql.push_str(" AND h.time >= ?");
             params.push(Value::Text(stored_time(from).to_string()));

@@ -188,6 +188,17 @@ fn filters_by_kind_tag_and_date_range() {
 }
 
 #[test]
+fn uploaded_finds_links_behind_any_number_of_captures() {
+    let (db, ids) = seeded();
+    for minute in 0..60 {
+        db.add(&new_item(date(2026, 11, 8).at(9, minute, 0, 0), HistoryKind::Image, "capture.png")).unwrap();
+    }
+    let query = HistoryQuery { uploaded: true, limit: 12, ..Default::default() };
+    let found: Vec<i64> = db.query(&query).unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(found, [ids[3], ids[1]]);
+}
+
+#[test]
 fn query_is_newest_first_and_pages() {
     let (db, ids) = seeded();
 
