@@ -122,14 +122,18 @@ pub(crate) fn open(image: Option<Bitmap>, path: Option<PathBuf>, cx: &mut App) {
     if image.is_none()
         && let Some(p) = path.clone()
     {
-        // Read and decode the file off the GPUI thread; a file that doesn't decode opens a blank canvas.
+        // Read and decode the file off the GPUI thread. One that doesn't decode opens nothing: Save would write a
+        // blank canvas over it.
         let app = cx.global::<UiState>().services.app.clone();
         cx.spawn(async move |cx| {
             let decoded = app.decode_file(p.clone()).await;
-            if let Err(e) = &decoded {
-                tracing::warn!(path = %p.display(), "photo editor: cannot open the image: {e}");
-            }
-            cx.update(|cx| open(Some(decoded.unwrap_or_else(|_| blank(1280, 800))), Some(p), cx));
+            cx.update(|cx| match decoded {
+                Ok(image) => open(Some(image), Some(p), cx),
+                Err(e) => {
+                    tracing::warn!(path = %p.display(), "photo editor: cannot open the image: {e}");
+                    crate::toast::cannot_open(&p, &e, cx);
+                }
+            });
         })
         .detach();
         return;

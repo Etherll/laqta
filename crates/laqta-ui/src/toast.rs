@@ -97,6 +97,14 @@ fn wraps(body: &str, width: f32) -> bool {
 /// How long the offer to restart as administrator stays when nobody answers it.
 const OFFER_SECONDS: u64 = 20;
 
+/// Says that `path` couldn't be opened as an image.
+pub(crate) fn cannot_open(path: &std::path::Path, error: &laqta_ports::AppError, cx: &mut App) {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    let options = cx.global::<UiState>().services.app.settings().defaults.general.toast;
+    let reason = crate::presenters::notice::Notice::failure("", error).reason.unwrap_or_default();
+    show(Toast { title: format!("Couldn't open {name}"), body: reason, image: None, path: None, url: None, options }, cx);
+}
+
 /// A toast-sized window at the bottom right with two buttons: restart Laqta as administrator, or
 /// not now. `app` is the program running as administrator that has the focus.
 pub(crate) fn offer_admin_restart(app: String, restart: Arc<dyn Fn() + Send + Sync>, cx: &mut App) {

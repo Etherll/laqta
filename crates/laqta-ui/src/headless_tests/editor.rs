@@ -201,3 +201,35 @@ fn an_edit_made_while_saving_to_close_keeps_the_editor_open(cx: &mut TestAppCont
     assert!(path.is_file(), "the save went through");
     assert!(vcx.windows().contains(&window), "the newer edit keeps the editor open");
 }
+
+/// A file that isn't an image opens no window but the toast that says so: a photo editor on a blank canvas under
+/// the file's name would save that canvas over it.
+#[gpui::test]
+fn a_file_that_cannot_be_read_opens_no_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.png");
+    std::fs::write(&path, b"not an image").unwrap();
+    let spawner = QueuedSpawner::default();
+    install(cx, services(spawner.clone(), dir.path()));
+
+    let opens: [fn(std::path::PathBuf, &mut gpui::App); 3] = [
+        |path, cx| crate::editor_window::open(None, None, Some(path), cx),
+        |path, cx| crate::photo_window::open(None, Some(path), cx),
+        |path, cx| crate::effects_window::open(Some(path), cx),
+    ];
+    for (i, open) in opens.into_iter().enumerate() {
+        cx.update(|cx| open(path.clone(), cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            spawner.run_all();
+        }
+        cx.run_until_parked();
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1, "window {i}: only the toast");
+        let mut vcx = VisualTestContext::from_window(windows[0], cx);
+        let width = vcx.update(|window, _| window.bounds().size.width);
+        assert!(width <= px(600.), "window {i} is the toast, not an editor: {width:?}");
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}

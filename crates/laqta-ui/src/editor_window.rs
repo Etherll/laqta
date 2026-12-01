@@ -67,6 +67,7 @@ pub(crate) fn open(image: Option<Bitmap>, reply: Option<EditReply>, path: Option
                 Ok(image) => open(Some(image), reply, Some(p), cx),
                 Err(e) => {
                     tracing::warn!(path = %p.display(), "editor: cannot open the image: {e}");
+                    crate::toast::cannot_open(&p, &e, cx);
                     if let Some(r) = reply {
                         let _ = r.send(Err(PortError::Failed("no image to edit".into())));
                     }

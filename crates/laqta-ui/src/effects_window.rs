@@ -34,7 +34,7 @@ const HEADER_H: f32 = 56.0;
 
 pub(crate) fn open(path: Option<PathBuf>, cx: &mut App) {
     let Some(p) = path else { return open_on(None, None, cx) };
-    // Read, decode and convert the file off the GPUI thread; a file that doesn't decode opens on the sample.
+    // Read, decode and convert the file off the GPUI thread; a file that doesn't decode opens nothing.
     let app = cx.global::<UiState>().services.app.clone();
     let file = p.clone();
     let task = cx.background_spawn(async move {
@@ -46,10 +46,13 @@ pub(crate) fn open(path: Option<PathBuf>, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let decoded = task.await;
-        if let Err(e) = &decoded {
-            tracing::warn!(path = %p.display(), "effects: cannot open the image: {e}");
-        }
-        cx.update(|cx| open_on(Some(p), decoded.ok(), cx));
+        cx.update(|cx| match decoded {
+            Ok(opened) => open_on(Some(p), Some(opened), cx),
+            Err(e) => {
+                tracing::warn!(path = %p.display(), "effects: cannot open the image: {e}");
+                crate::toast::cannot_open(&p, &e, cx);
+            }
+        });
     })
     .detach();
 }
