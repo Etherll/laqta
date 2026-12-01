@@ -233,6 +233,29 @@ impl HistoryWindow {
         Flash::show(self, text, cx);
     }
 
+    /// Opens the file, or shows it in its folder. A file that is gone says so.
+    fn open_item(&mut self, path: PathBuf, reveal: bool, cx: &mut Context<Self>) {
+        let shell = cx.global::<UiState>().services.shell.clone();
+        let file = path.clone();
+        let there = cx.background_spawn(async move { file.exists() });
+        cx.spawn(async move |this, cx| {
+            let there = there.await;
+            let _ = this.update(cx, |this, cx| {
+                let opened = match (there, reveal) {
+                    (false, false) => Err("File not found".to_owned()),
+                    (_, true) => shell.reveal(&path).map_err(|e| e.to_string()),
+                    (true, false) => shell.open_path(&path).map_err(|e| e.to_string()),
+                };
+                if let Err(reason) = opened {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                    let title = format!("Couldn't open {name}");
+                    Flash::notice(this, crate::presenters::notice::Notice::failure_text(&title, &reason), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Copies the image itself to the clipboard; other files copy their path. The file is read off
     /// the UI thread.
     fn copy_item(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -510,14 +533,7 @@ impl Render for HistoryWindow {
                             ),
                     );
                 if let Some(path) = r.path.clone() {
-                    let s1 = shell.clone();
-                    tile = widgets::clickable(
-                        tile,
-                        move |_, _, _| {
-                            let _ = s1.open_path(&path);
-                        },
-                        cx,
-                    );
+                    tile = widgets::clickable(tile, cx.listener(move |this, _, _, cx| this.open_item(path.clone(), false, cx)), cx);
                 }
                 // The full file name lives in a tooltip; the time is the readable title.
                 grid = grid.child(tile.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)));
@@ -570,7 +586,6 @@ impl Render for HistoryWindow {
                             }),
                     );
                 if let Some(path) = r.path.clone() {
-                    let (s1, s2) = (shell.clone(), shell.clone());
                     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path);
                     hover_actions = hover_actions
                         .child(icon_button(
@@ -578,9 +593,7 @@ impl Render for HistoryWindow {
                             IconName::FolderOpen,
                             "Show in folder",
                             false,
-                            move |_, _, _| {
-                                let _ = s2.reveal(&p2);
-                            },
+                            cx.listener(move |this, _, _, cx| this.open_item(p2.clone(), true, cx)),
                             cx,
                         ))
                         .child(icon_button(
@@ -620,9 +633,7 @@ impl Render for HistoryWindow {
                         "Open",
                         Pill::Default,
                         true,
-                        move |_, _, _| {
-                            let _ = s1.open_path(&p1);
-                        },
+                        cx.listener(move |this, _, _, cx| this.open_item(p1.clone(), false, cx)),
                         cx,
                     ));
                 } else if let Some(url) = r.url.clone() {
@@ -735,5 +746,37 @@ impl Render for HistoryWindow {
             .child(header)
             .child(div().id("history-scroll").flex_1().overflow_y_scrollbar().child(div().px(space::S8).pb(space::S6).child(body)))
             .children(pager)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    /// Opening a capture whose file was deleted says so and starts nothing.
+    #[gpui::test]
+    fn opening_a_file_that_is_gone_says_so(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        install(cx, services(QueuedSpawner::default(), dir.path()));
+        let mut view = None;
+        cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let history = cx.new(|cx| HistoryWindow::new(false, window, cx));
+                view = Some(history.clone());
+                cx.new(|cx| Root::new(history, window, cx))
+            })
+            .unwrap()
+        });
+        let view = view.unwrap();
+        view.update(cx, |this, cx| this.open_item(dir.path().join("gone.png"), false, cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |this, _| this.flash.current().cloned()).unwrap();
+        assert_eq!((shown.title.as_str(), shown.reason.as_deref()), ("Couldn't open gone.png", Some("File not found")));
+        assert!(shown.error);
     }
 }
