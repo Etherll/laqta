@@ -2421,34 +2421,40 @@ impl SettingsWindow {
                     .items_center()
                     .pb(space::S1)
                     .child(div().flex_1().text_size(text::BODY).font_weight(FontWeight::MEDIUM).child(account.kind.label()))
-                    .child(widgets::pill(
-                        SharedString::from(format!("host-rm-{i}")),
-                        "Remove",
-                        Pill::Ghost,
-                        true,
-                        cx.listener(move |this, _, window, cx| {
-                            if i < this.draft.hosts.len() {
-                                this.draft.hosts.remove(i);
-                                this.rebuild_host_inputs(window, cx);
-                            }
-                            cx.notify();
-                        }),
-                        cx,
-                    )),
+                    .child(
+                        widgets::pill(
+                            SharedString::from(format!("host-rm-{i}")),
+                            "Remove",
+                            Pill::Ghost,
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                if i < this.draft.hosts.len() && this.collect_before_rebuild(cx) {
+                                    this.draft.hosts.remove(i);
+                                    this.rebuild_host_inputs(window, cx);
+                                }
+                                cx.notify();
+                            }),
+                            cx,
+                        )
+                        .debug_selector(move || format!("host-rm-{i}")),
+                    ),
             );
-            for ((_key, _secret, input), field) in inputs.iter().zip(account.kind.fields()) {
-                card = card.child(widgets::row_with(field.label, None::<&str>, Slot::Field, Input::new(input), cx));
+            for ((key, _secret, input), field) in inputs.iter().zip(account.kind.fields()) {
+                let field_selector = format!("host-{}-{key}", account.kind.id());
+                card = card.child(
+                    widgets::row_with(field.label, None::<&str>, Slot::Field, Input::new(input), cx).debug_selector(move || field_selector),
+                );
             }
             accounts = accounts.child(card);
         }
-        let add_opts = laqta_domain::hosts::HostKind::ALL
+        let add_opts = present::addable_accounts(&self.draft.hosts)
             .into_iter()
             .map(|kind| {
                 widgets::Choice::new(
                     kind.label(),
                     false,
                     cx.listener(move |this, _, window, cx| {
-                        if this.collect(cx).is_ok() {
+                        if this.collect_before_rebuild(cx) {
                             this.draft.hosts.push(laqta_domain::hosts::HostAccount::new(kind));
                             this.rebuild_host_inputs(window, cx);
                         }
@@ -3333,7 +3339,7 @@ impl SettingsWindow {
                                 "Remove shortcut",
                                 false,
                                 cx.listener(move |this, _, window, cx| {
-                                    if this.collect(cx).is_ok() && i < this.draft.workflows.len() {
+                                    if i < this.draft.workflows.len() && this.collect_before_rebuild(cx) {
                                         this.draft.workflows.remove(i);
                                         this.recording = None;
                                         this.sync_key_hook(window, cx);
@@ -3393,7 +3399,7 @@ impl SettingsWindow {
                 crate::i18n::action_label(action),
                 false,
                 cx.listener(move |this, _, window, cx| {
-                    if this.collect(cx).is_ok() {
+                    if this.collect_before_rebuild(cx) {
                         let id = this.draft.workflows.iter().map(|w| w.id.0).max().unwrap_or(0) + 1;
                         this.draft.workflows.push(Workflow {
                             id: WorkflowId(id),
@@ -3476,7 +3482,10 @@ impl Render for SettingsWindow {
             .rounded_br(crate::chrome::corners(window).bottom_right);
         let line = self.flash.render(cx.listener(|this, _, _, cx| crate::flash::Flash::dismiss(this, cx)), cx);
         footer = footer.child(div().flex_1().min_w_0().children(line));
-        footer = footer.child(widgets::pill("save", "Save", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx));
+        footer = footer.child(
+            widgets::pill("save", "Save", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx)
+                .debug_selector(|| "save".into()),
+        );
         let settings_label =
             div().font_family(text::HEADING_FONT).font_weight(FontWeight::SEMIBOLD).text_size(text::SECTION).child("Settings");
         let body = div()

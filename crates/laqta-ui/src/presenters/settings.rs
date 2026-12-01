@@ -92,6 +92,12 @@ pub fn shortener_choices(custom: &[(String, String)], hosts: &[laqta_domain::hos
     out
 }
 
+/// The kinds that can still be added: an account's keys are stored under its kind, so a second one of a kind would
+/// share them.
+pub fn addable_accounts(hosts: &[laqta_domain::hosts::HostAccount]) -> Vec<laqta_domain::hosts::HostKind> {
+    laqta_domain::hosts::HostKind::ALL.into_iter().filter(|kind| hosts.iter().all(|host| host.kind != *kind)).collect()
+}
+
 /// The bundled sharing services, then the user's own `.sxcu` ones.
 pub fn sharer_choices(custom: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = SHARERS.iter().map(|(id, n)| (id.to_string(), n.to_string())).collect();
@@ -201,6 +207,15 @@ mod tests {
     fn options_cover_all_flags() {
         let all = after_capture_options().iter().fold(AfterCaptureTasks::empty(), |a, o| a | o.flag);
         assert_eq!(all, AfterCaptureTasks::all());
+    }
+
+    #[test]
+    fn a_kind_with_an_account_is_not_offered_again() {
+        use laqta_domain::hosts::{HostAccount, HostKind};
+        assert_eq!(addable_accounts(&[]), HostKind::ALL);
+        let left = addable_accounts(&[HostAccount::new(HostKind::Ftp)]);
+        assert_eq!(left.len(), HostKind::ALL.len() - 1);
+        assert!(!left.contains(&HostKind::Ftp));
     }
 
     #[test]

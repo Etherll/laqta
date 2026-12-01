@@ -204,3 +204,48 @@ fn the_recording_page_draws_for_every_format_and_quality(cx: &mut TestAppContext
         }
     }
 }
+
+/// Removing an account keeps what was typed in the others: their fields are made again from the draft.
+#[gpui::test]
+fn removing_an_account_keeps_the_text_typed_in_another(cx: &mut TestAppContext) {
+    use laqta_domain::hosts::{HostAccount, HostKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    ui.save_settings = {
+        let saved = saved.clone();
+        Arc::new(move |settings| {
+            *saved.lock().unwrap() = settings.hosts;
+            Ok(())
+        })
+    };
+    let mut settings = ui.app.settings();
+    settings.hosts = vec![HostAccount::new(HostKind::Imgur), HostAccount::new(HostKind::SharedFolder)];
+    ui.app.set_settings(settings);
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    // Tall enough to show the accounts, below everything else on the page.
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(3000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Uploads").expect("the Uploads page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    let row = vcx.debug_bounds("host-shared-folder-directory").expect("the folder field");
+    vcx.simulate_click(gpui::point(row.right() - gpui::px(60.), row.center().y), Modifiers::default());
+    vcx.simulate_input("/mnt/shots");
+    draw(&mut vcx);
+
+    let remove = vcx.debug_bounds("host-rm-0").expect("Imgur's Remove button");
+    vcx.simulate_click(remove.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(vcx.debug_bounds("host-rm-1").is_none(), "one account is left");
+    let save = vcx.debug_bounds("save").expect("the Save button");
+    vcx.simulate_click(save.center(), Modifiers::default());
+    draw(&mut vcx);
+
+    let hosts = saved.lock().unwrap().clone();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].get("directory"), "/mnt/shots");
+}
