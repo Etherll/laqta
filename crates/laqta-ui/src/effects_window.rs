@@ -19,6 +19,7 @@ use laqta_domain::effects::{Adjust, Draw, Effect, EffectItem, Filter, Manip, Pre
 
 use crate::assets::IconName;
 use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
+use crate::presenters::render_gate::RenderGate;
 use crate::runtime::UiState;
 use crate::theme::{self, radius, space, text};
 use crate::widgets::{self, Choice, Pill, Segment};
@@ -127,6 +128,7 @@ struct EffectsWindow {
     sample_name: String,
     original: Option<Arc<RenderImage>>,
     preview: Option<Arc<RenderImage>>,
+    gate: RenderGate,
     show_original: bool,
     /// A message and whether it is good news.
     flash: crate::flash::Flash,
@@ -248,6 +250,7 @@ impl EffectsWindow {
             sample_name,
             original,
             preview: None,
+            gate: RenderGate::default(),
             show_original: false,
             flash: Default::default(),
         };
@@ -414,7 +417,14 @@ impl EffectsWindow {
         cx.notify();
     }
 
+    /// Draws the preview. A change made while one is drawn is drawn after it, so the newest always ends on screen.
     fn render_preview(&mut self, cx: &mut Context<Self>) {
+        if self.gate.request() {
+            self.start_preview(cx);
+        }
+    }
+
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
         let preset = self.preset().clone();
         let sample = self.sample.clone();
         // Through the app, so the preview gets the text and image files a capture would.
@@ -422,6 +432,9 @@ impl EffectsWindow {
         cx.spawn(async move |this, cx| {
             let result = app.apply_preset(sample, preset).await;
             let _ = this.update(cx, |this, cx| {
+                if this.gate.finished() {
+                    return this.start_preview(cx);
+                }
                 match result {
                     Ok(img) => this.preview = crate::toast::render_image(&img),
                     Err(laqta_ports::AppError::Cancelled) => {}
@@ -1268,5 +1281,20 @@ mod tests {
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |this, _| !this.dirty()));
         assert!(vcx.windows().is_empty(), "saved, so it closes");
+    }
+
+    #[gpui::test]
+    fn the_newest_preview_is_drawn_last_and_never_beside_another(cx: &mut TestAppContext) {
+        let (spawner, view, mut vcx, _dir) = open(cx);
+        vcx.run_until_parked();
+        let first = spawner.calls();
+        for _ in 0..20 {
+            view.update(&mut vcx, |this, cx| this.render_preview(cx));
+            vcx.run_until_parked();
+        }
+        assert_eq!(spawner.calls(), first, "one is drawn; the rest wait for it");
+        spawner.run_all();
+        vcx.run_until_parked();
+        assert_eq!(spawner.calls(), first + 1, "then one more, with the newest settings");
     }
 }
