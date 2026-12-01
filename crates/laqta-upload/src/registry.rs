@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use laqta_domain::hosts::HostKind;
 use laqta_ports::{Destination, Prompt, Rng, Sharer, Shortener};
 
 use crate::catalog::catalog;
@@ -53,6 +54,14 @@ impl Registry {
             Some(index) => self.shorteners[index] = shortener,
             None => self.shorteners.push(shortener),
         }
+    }
+
+    /// Takes out every host of the user's accounts, so `add_destination` and `add_shortener` can put back the ones
+    /// still set up. The bundled and custom `.sxcu` hosts stay.
+    pub fn remove_accounts(&mut self) {
+        let is_account = |id: &str| HostKind::ALL.iter().any(|kind| kind.id() == id);
+        self.destinations.retain(|entry| !is_account(entry.id()));
+        self.shorteners.retain(|entry| !is_account(entry.id()));
     }
 
     pub fn add_sharer(&mut self, sharer: Arc<dyn Sharer>) {

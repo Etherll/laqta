@@ -36,6 +36,7 @@ pub fn host_deps(secrets: Arc<dyn SecretStore>, shell: Arc<dyn Shell>) -> HostDe
 pub fn apply_accounts(registry: &SharedRegistry, accounts: &[HostAccount], deps: &HostDeps) {
     let hosts = native_hosts(accounts, deps);
     registry.update(|r| {
+        r.remove_accounts();
         for d in hosts.destinations {
             r.add_destination(d);
         }
@@ -72,4 +73,30 @@ pub fn add_custom(registry: &SharedRegistry, dir: &Path, json: &str) -> Result<S
         id.trim_start_matches("custom:").chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     std::fs::write(dir.join(format!("{file}.sxcu")), json).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use laqta_domain::hosts::HostKind;
+    use laqta_ports::fakes::{CountingRng, FakePrompt, FakeSecretStore, FakeShell};
+
+    use super::*;
+
+    #[test]
+    fn a_removed_account_is_no_longer_a_destination() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry(data.path(), Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+        let deps = host_deps(Arc::new(FakeSecretStore::default()), Arc::new(FakeShell::default()));
+        let ids = || registry.update(|r| r.destination_ids());
+        apply_accounts(&registry, &[], &deps);
+        let none = ids();
+
+        apply_accounts(&registry, &[HostAccount::new(HostKind::S3), HostAccount::new(HostKind::Bitly)], &deps);
+        assert!(registry.update(|r| r.destination("s3").is_some() && r.shortener("bitly").is_some()));
+
+        apply_accounts(&registry, &[], &deps);
+        assert!(registry.update(|r| r.shortener("bitly").is_none()));
+        assert_eq!(ids(), none, "the bundled hosts and Imgur stay");
+    }
 }
