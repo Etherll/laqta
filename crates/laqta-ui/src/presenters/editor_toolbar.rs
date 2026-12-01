@@ -1,7 +1,7 @@
 //! The annotation editor's toolbar as data: which tools sit in which group, their names and
 //! hints, and which style controls apply to the active tool.
 
-use laqta_editor::Tool;
+use laqta_editor::{Style, Tool};
 
 /// A group of tools on the tool rail, separated from the next by a divider.
 #[derive(Debug)]
@@ -114,6 +114,47 @@ pub fn style_controls(tool: Tool) -> StyleControls {
     }
 }
 
+/// The amount a tool's marks are drawn with, its neighbours one step down and up, and what it is called.
+#[derive(Debug)]
+pub struct Amount {
+    pub label: &'static str,
+    pub tooltip: &'static str,
+    pub value: String,
+    pub less: Style,
+    pub more: Style,
+}
+
+/// The amount the properties bar steps for `tool`, when its style has one. Only tools with room for it in the bar.
+pub fn amount(tool: Tool, style: &Style) -> Option<Amount> {
+    let stepped = |label, tooltip, value: String, set: &dyn Fn(&mut Style, f32)| {
+        let with = |by: f32| {
+            let mut s = style.clone();
+            set(&mut s, by);
+            s
+        };
+        Some(Amount { label, tooltip, value, less: with(-1.0), more: with(1.0) })
+    };
+    let count = |now: u32, by: f32, step: i32, (least, most): (i32, i32)| (now as i32 + by as i32 * step).clamp(least, most) as u32;
+    match tool {
+        Tool::Blur => stepped("Strength", "Blur strength", style.blur_radius.to_string(), &|s, by| {
+            s.blur_radius = count(s.blur_radius, by, 3, (3, 60));
+        }),
+        Tool::Pixelate => stepped("Blocks", "Block size", format!("{} px", style.pixel_size), &|s, by| {
+            s.pixel_size = count(s.pixel_size, by, 2, (4, 60));
+        }),
+        Tool::Magnify => stepped("Zoom", "How many times larger", format!("{}×", style.magnify_zoom), &|s, by| {
+            s.magnify_zoom = (s.magnify_zoom + by * 0.5).clamp(1.5, 8.0);
+        }),
+        Tool::Spotlight => {
+            let percent = |dim: u8| (f32::from(dim) / 25.5).round() * 10.0;
+            stepped("Dim", "How dark the rest is", format!("{}%", percent(style.spotlight_dim)), &|s, by| {
+                s.spotlight_dim = ((percent(s.spotlight_dim) + by * 10.0).clamp(10.0, 100.0) * 2.55).round() as u8;
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Whether Undo can run; the reason it can't, for its disabled button.
 pub fn undo_reason(can: bool) -> Result<(), &'static str> {
     if can { Ok(()) } else { Err("Nothing to undo") }
@@ -138,6 +179,25 @@ mod tests {
         for t in Tool::ALL {
             assert_eq!(on_rail.iter().filter(|x| **x == t).count(), 1, "{t:?}");
         }
+    }
+
+    #[test]
+    fn an_amount_steps_within_its_range() {
+        for tool in Tool::ALL {
+            let mut style = Style::default();
+            let Some(start) = amount(tool, &style) else { continue };
+            assert_ne!(start.more, style, "{tool:?}");
+            for _ in 0..100 {
+                style = amount(tool, &style).expect("an amount").more;
+            }
+            assert_eq!(amount(tool, &style).expect("an amount").more, style, "{tool:?} stops at the most");
+            for _ in 0..100 {
+                style = amount(tool, &style).expect("an amount").less;
+            }
+            assert_eq!(amount(tool, &style).expect("an amount").less, style, "{tool:?} stops at the least");
+        }
+        let spot = amount(Tool::Spotlight, &Style::default()).expect("an amount");
+        assert_eq!((spot.value.as_str(), amount(Tool::Spotlight, &spot.more).expect("an amount").value.as_str()), ("50%", "60%"));
     }
 
     #[test]

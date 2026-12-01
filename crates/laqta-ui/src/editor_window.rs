@@ -1243,6 +1243,49 @@ impl EditorWindow {
                 cx,
             ));
         }
+        if let Some(amount) = editor_toolbar::amount(chrome.style_tool, &chrome.style) {
+            let (less, more) = (amount.less, amount.more);
+            props = props.child(widgets::stepper(
+                "amount",
+                amount.label,
+                amount.tooltip,
+                amount.value,
+                cx.listener(move |this, _, w, cx| this.set_style(|s| *s = less.clone(), w, cx)),
+                cx.listener(move |this, _, w, cx| this.set_style(|s| *s = more.clone(), w, cx)),
+                cx,
+            ));
+        }
+        let (bold, heads, oval) = (chrome.style.font.bold, chrome.style.arrow_double, chrome.style.spotlight_ellipse);
+        if chrome.style_tool == Tool::Text {
+            props = props.child(widgets::toggle_chip(
+                "bold",
+                IconName::Bold,
+                "Bold",
+                bold,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.font.bold = !s.font.bold, w, cx)),
+                cx,
+            ));
+        }
+        if chrome.style_tool == Tool::Arrow {
+            props = props.child(widgets::toggle_chip(
+                "both-ends",
+                IconName::MoveHorizontal,
+                "Both ends",
+                heads,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.arrow_double = !s.arrow_double, w, cx)),
+                cx,
+            ));
+        }
+        if chrome.style_tool == Tool::Spotlight {
+            props = props.child(widgets::toggle_chip(
+                "oval",
+                IconName::Circle,
+                "Ellipse",
+                oval,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.spotlight_ellipse = !s.spotlight_ellipse, w, cx)),
+                cx,
+            ));
+        }
         if controls.fill || controls.shadow {
             props = props.child(widgets::divider_v(cx));
         }
