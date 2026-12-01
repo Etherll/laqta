@@ -284,6 +284,23 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     assert_eq!(result.secrets, [("laqta/sftp/key_passphrase".to_owned(), "open sesame".to_owned())]);
 }
 
+/// ShareX leaves out a name that equals the host.
+#[test]
+fn a_custom_uploader_without_a_name_takes_its_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("UploadersConfig.json"),
+        r#"{"CustomUploadersList": [{"RequestURL": "https://www.Files.example.test:8443/up?x=1"}], "CustomImageUploaderSelected": 0}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("ApplicationConfig.json"), r#"{"DefaultTaskSettings": {"ImageDestination": "CustomImageUploader"}}"#)
+        .unwrap();
+    let result = import_dir(dir.path(), base()).unwrap();
+    assert_eq!(result.custom_uploaders.len(), 1);
+    assert_eq!(result.settings.defaults.upload.image_destination, "custom:files.example.test");
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
 #[test]
 fn a_custom_destination_with_an_out_of_range_selection_keeps_the_default() {
     let dir = tempfile::tempdir().unwrap();

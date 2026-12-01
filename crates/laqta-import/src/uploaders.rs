@@ -42,14 +42,14 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
     // Indexes into the list stay aligned with ShareX's selection indexes, so skipped entries keep a slot.
     let mut names = Vec::new();
     for (index, item) in json::list(root, "CustomUploadersList").iter().enumerate() {
-        match (item.as_object(), item.as_object().and_then(|object| json::text(object, "Name"))) {
-            (Some(_), Some(name)) => {
+        match item.as_object().and_then(uploader_name) {
+            Some(name) => {
                 out.custom.push(item.to_string());
-                names.push(name.to_owned());
+                names.push(name);
             }
-            _ => {
+            None => {
                 names.push(String::new());
-                warnings.push(format!("UploadersConfig.json custom uploader {} has no Name or is not an object; skipped", index + 1));
+                warnings.push(format!("UploadersConfig.json custom uploader {} has no name or address; skipped", index + 1));
             }
         }
     }
@@ -91,6 +91,19 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         warnings.push("LocalhostAccountList is not imported; set the shared folder in Laqta".to_owned());
     }
     out
+}
+
+/// A custom uploader's name. ShareX leaves `Name` out when it equals the host of `RequestURL`; the upload registry
+/// names the file by that host too.
+fn uploader_name(object: &Object) -> Option<String> {
+    if let Some(name) = json::text(object, "Name").map(str::trim).filter(|name| !name.is_empty()) {
+        return Some(name.to_owned());
+    }
+    let (_, rest) = json::text(object, "RequestURL")?.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 /// The name of the custom uploader a slot selected. The name is stored as text when ShareX wrote it that
