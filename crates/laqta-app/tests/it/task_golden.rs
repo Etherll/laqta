@@ -1098,6 +1098,22 @@ fn save_with_dialog() {
     });
 }
 
+#[test]
+fn save_with_dialog_makes_a_thumbnail() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG | AfterCaptureTasks::SAVE_THUMBNAIL_IMAGE_TO_FILE;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        rig.prompt.save_paths.lock().unwrap().push_back(Ok(tmp.path().join("pick.png")));
+        let mut events = rig.app.events();
+
+        let trace = dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        assert!(trace.contains("thumbnail pick-thumbnail.png"), "{trace}");
+    });
+}
+
 /// The name typed in the dialog decides the format, as in ShareX.
 #[test]
 fn save_with_dialog_writes_the_format_the_name_asks_for() {

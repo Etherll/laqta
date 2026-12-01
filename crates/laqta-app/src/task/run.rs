@@ -108,7 +108,7 @@ impl Job {
         let flags = self.settings.after_capture;
         let plan = Plan {
             encode: needs_file(flags),
-            thumbnail: flags.contains(AfterCaptureTasks::SAVE_IMAGE_TO_FILE)
+            thumbnail: flags.intersects(AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG)
                 && flags.contains(AfterCaptureTasks::SAVE_THUMBNAIL_IMAGE_TO_FILE),
             preview: self.settings.general.show_toast,
         };
