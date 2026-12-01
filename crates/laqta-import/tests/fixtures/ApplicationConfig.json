@@ -6,7 +6,7 @@
     "TextDestination": "Pastebin",
     "FileDestination": "Dropbox",
     "URLShortenerDestination": "BITLY",
-    "URLSharingServiceDestination": "Reddit",
+    "URLSharingServiceDestination": "Tumblr",
     "GeneralSettings": {
       "PlaySoundAfterCapture": true,
       "PlaySoundAfterUpload": false

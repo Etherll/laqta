@@ -109,6 +109,7 @@ fn default_task_settings_are_mapped() {
     assert_eq!(defaults.upload.text_destination, "sxcu:pastebin");
     assert_eq!(defaults.upload.file_destination, "dropbox");
     assert_eq!(defaults.upload.url_shortener, "bitly");
+    assert_eq!(defaults.upload.url_sharer, "tumblr");
 
     assert_eq!(defaults.image.format, ImageFormat::Png);
     assert_eq!(defaults.image.jpeg_quality, 90);

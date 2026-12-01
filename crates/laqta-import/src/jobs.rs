@@ -67,6 +67,7 @@ pub(crate) enum CustomKind {
     Text,
     File,
     UrlShortener,
+    UrlSharer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,21 @@ pub(crate) enum Destination {
     /// ShareX's `FileUploader`: whatever the file destination is.
     SameAsFile,
 }
+
+/// ShareX's sharing services. Two of them are also the names of upload destinations.
+const SHARERS: &[(&str, Destination)] = &[
+    ("Email", Destination::Id("email")),
+    ("Facebook", Destination::Id("facebook")),
+    ("Reddit", Destination::Id("reddit")),
+    ("Pinterest", Destination::Id("pinterest")),
+    ("Tumblr", Destination::Id("tumblr")),
+    ("LinkedIn", Destination::Id("linkedin")),
+    ("VK", Destination::Id("vk")),
+    ("Pushbullet", Destination::Id("pushbullet")),
+    ("GoogleImageSearch", Destination::Id("google-lens")),
+    ("BingVisualSearch", Destination::Id("bing-visual-search")),
+    ("CustomURLSharingService", Destination::Custom(CustomKind::UrlSharer)),
+];
 
 const DESTINATIONS: &[(&str, Destination)] = &[
     ("Imgur", Destination::Id("imgur")),
@@ -144,8 +160,10 @@ pub(crate) fn after_upload(text: &str, what: &str, warnings: &mut Vec<String>) -
     flags(text, AFTER_UPLOAD, AfterUploadTasks::empty(), what, "after-upload task", warnings)
 }
 
-pub(crate) fn destination(name: &str) -> Option<Destination> {
-    DESTINATIONS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, destination)| *destination)
+/// The destination ShareX calls `name` under the settings key `key`.
+pub(crate) fn destination(key: &str, name: &str) -> Option<Destination> {
+    let known = if key == "URLSharingServiceDestination" { SHARERS } else { DESTINATIONS };
+    known.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, destination)| *destination)
 }
 
 /// A comma-separated list of ShareX flag names. Unknown names are reported and skipped.
@@ -187,11 +205,13 @@ mod tests {
 
     #[test]
     fn destinations_map_to_registry_ids() {
-        assert_eq!(destination("Imgur"), Some(Destination::Id("imgur")));
-        assert_eq!(destination("Paste_ee"), Some(Destination::Id("sxcu:paste-ee")));
-        assert_eq!(destination("Vgyme"), Some(Destination::Id("sxcu:vgy-me")));
-        assert_eq!(destination("TwoGP"), Some(Destination::Id("sxcu:2-gp")));
-        assert_eq!(destination("CustomImageUploader"), Some(Destination::Custom(CustomKind::Image)));
-        assert_eq!(destination("nothing"), None);
+        assert_eq!(destination("FileDestination", "Imgur"), Some(Destination::Id("imgur")));
+        assert_eq!(destination("FileDestination", "Paste_ee"), Some(Destination::Id("sxcu:paste-ee")));
+        assert_eq!(destination("FileDestination", "Vgyme"), Some(Destination::Id("sxcu:vgy-me")));
+        assert_eq!(destination("FileDestination", "TwoGP"), Some(Destination::Id("sxcu:2-gp")));
+        assert_eq!(destination("FileDestination", "CustomImageUploader"), Some(Destination::Custom(CustomKind::Image)));
+        assert_eq!(destination("FileDestination", "nothing"), None);
+        assert_eq!(destination("URLSharingServiceDestination", "Pushbullet"), Some(Destination::Id("pushbullet")));
+        assert_eq!(destination("URLSharingServiceDestination", "StumbleUpon"), None);
     }
 }

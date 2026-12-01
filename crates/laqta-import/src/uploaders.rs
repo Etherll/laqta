@@ -14,6 +14,7 @@ pub(crate) struct Selections {
     text: Option<String>,
     file: Option<String>,
     url_shortener: Option<String>,
+    url_sharer: Option<String>,
 }
 
 impl Selections {
@@ -23,6 +24,7 @@ impl Selections {
             CustomKind::Text => self.text.as_deref(),
             CustomKind::File => self.file.as_deref(),
             CustomKind::UrlShortener => self.url_shortener.as_deref(),
+            CustomKind::UrlSharer => self.url_sharer.as_deref(),
         }
     }
 }
@@ -58,6 +60,7 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         text: selected(root, "Text", &names),
         file: selected(root, "File", &names),
         url_shortener: selected(root, "URLShortener", &names),
+        url_sharer: selected(root, "URLSharingService", &names),
     };
 
     if json::text(root, "ImgurAccountType").is_some_and(|kind| kind.eq_ignore_ascii_case("User")) {
