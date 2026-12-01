@@ -1,7 +1,8 @@
 //! The annotation editor's toolbar as data: which tools sit in which group, their names and
 //! hints, and which style controls apply to the active tool.
 
-use laqta_editor::{Style, Tool};
+use laqta_domain::color::Rgba;
+use laqta_editor::{Command, Style, Tool};
 
 /// A group of tools on the tool rail, separated from the next by a divider.
 #[derive(Debug)]
@@ -155,6 +156,39 @@ pub fn amount(tool: Tool, style: &Style) -> Option<Amount> {
     }
 }
 
+/// The size typed for a picture of `now`: `800 × 600`, `800` (the height follows), `× 600` or `50%`.
+pub fn typed_size(text: &str, now: (u32, u32)) -> Option<(u32, u32)> {
+    const MOST: f64 = 16_384.0;
+    let (w, h) = (f64::from(now.0), f64::from(now.1));
+    let number = |text: &str| text.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+    let text = text.trim().to_lowercase().replace(['×', '*', ','], "x");
+    let size = if let Some(percent) = text.strip_suffix('%') {
+        let share = number(percent)? / 100.0;
+        (w * share, h * share)
+    } else {
+        match text.split_once('x') {
+            None => {
+                let width = number(&text)?;
+                (width, h * width / w)
+            }
+            Some((width, height)) if width.trim().is_empty() => {
+                let height = number(height)?;
+                (w * height / h, height)
+            }
+            Some((width, height)) => (number(width)?, number(height)?),
+        }
+    };
+    let (w, h) = (size.0.round().max(1.0), size.1.round().max(1.0));
+    (w <= MOST && h <= MOST).then_some((w as u32, h as u32))
+}
+
+/// Gives the canvas the size `to` with the picture in its middle and nothing around it.
+pub fn canvas_resize(now: (u32, u32), to: (u32, u32)) -> Command {
+    let (dx, dy) = (to.0 as i32 - now.0 as i32, to.1 as i32 - now.1 as i32);
+    let (left, top) = (dx.div_euclid(2), dy.div_euclid(2));
+    Command::ResizeCanvas { left, top, right: dx - left, bottom: dy - top, color: Rgba::TRANSPARENT }
+}
+
 /// Whether Undo can run; the reason it can't, for its disabled button.
 pub fn undo_reason(can: bool) -> Result<(), &'static str> {
     if can { Ok(()) } else { Err("Nothing to undo") }
@@ -198,6 +232,24 @@ mod tests {
         }
         let spot = amount(Tool::Spotlight, &Style::default()).expect("an amount");
         assert_eq!((spot.value.as_str(), amount(Tool::Spotlight, &spot.more).expect("an amount").value.as_str()), ("50%", "60%"));
+    }
+
+    #[test]
+    fn a_size_is_read_as_it_is_typed() {
+        let now = (400, 300);
+        for (text, size) in [
+            ("800 × 600", (800, 600)),
+            ("800x100", (800, 100)),
+            ("200", (200, 150)),
+            ("x 600", (800, 600)),
+            (" 50% ", (200, 150)),
+            ("0.01%", (1, 1)),
+        ] {
+            assert_eq!(typed_size(text, now), Some(size), "{text}");
+        }
+        for text in ["", "x", "0", "-5", "big", "800 x", "99999", "1e9%"] {
+            assert_eq!(typed_size(text, now), None, "{text}");
+        }
     }
 
     #[test]

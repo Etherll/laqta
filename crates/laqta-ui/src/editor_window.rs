@@ -639,6 +639,27 @@ impl EditorWindow {
         .detach();
     }
 
+    /// Asks for a size and gives it to the picture, or to the canvas around it.
+    fn resize(&mut self, canvas: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.chrome.canvas;
+        let prompt = cx.global::<UiState>().services.prompt.clone();
+        let title = if canvas { "Resize canvas" } else { "Resize image" };
+        let answer = cx.background_spawn(async move { prompt.ask_text(title, &format!("{} × {}", now.0, now.1)).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(text) = answer.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match editor_toolbar::typed_size(&text, now) {
+                Some(size) if size == now => {}
+                Some((width, height)) if canvas => this.command(editor_toolbar::canvas_resize(now, (width, height)), window, cx),
+                Some((width, height)) => this.command(Command::ResizeImage { width, height }, window, cx),
+                None => {
+                    this.message = Some(Notice::error(format!("“{text}” isn't a size. Type one such as 800 × 600 or 50%.")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Saves a temporary PNG and hands it to Task as a file upload.
     fn upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.defer(Deferred::Upload) {
@@ -1393,6 +1414,12 @@ impl EditorWindow {
                         let _ = entity.update(cx, |this, cx| this.command(c, window, cx));
                     }
                 };
+                let resize = |canvas: bool| {
+                    let entity = entity.clone();
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = entity.update(cx, |this, cx| this.resize(canvas, window, cx));
+                    }
+                };
                 let effect = |i: usize| {
                     let entity = entity.clone();
                     move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1421,6 +1448,8 @@ impl EditorWindow {
                             .on_click(run(Command::Flip { horizontal: false })),
                     )
                     .item(PopupMenuItem::new("Auto crop").icon(Icon::new(IconName::Scan)).on_click(run(Command::AutoCrop)))
+                    .item(PopupMenuItem::new("Resize image…").icon(Icon::new(IconName::Scaling)).on_click(resize(false)))
+                    .item(PopupMenuItem::new("Resize canvas…").icon(Icon::new(IconName::Frame)).on_click(resize(true)))
                     .separator()
                     .item(PopupMenuItem::label("Apply an effect preset"));
                 if presets.is_empty() {
