@@ -103,3 +103,19 @@ fn undo_and_redo_with_nothing_to_do_keep_the_revision() {
     assert!(!ed.redo());
     assert_eq!(ed.revision(), r0);
 }
+
+#[test]
+fn a_group_takes_its_layer_s_place_in_one_step() {
+    in_pool(|| {
+        let (mut ed, square) = scene();
+        let paper = ed.document().layers[0].id;
+        let before = ed.render();
+        ed.execute(Command::GroupLayer { layer: paper }).unwrap();
+        let layers = &ed.document().layers;
+        assert_eq!((layers.len(), layers[0].name.as_str(), layers[1].id), (2, "Group", square));
+        assert_eq!(ed.document().active, Some(layers[0].id));
+        assert_eq!(ed.render().pixels(), before.pixels());
+        assert!(ed.undo());
+        assert_eq!(ed.document().layers.iter().map(|l| l.id).collect::<Vec<_>>(), [paper, square]);
+    });
+}

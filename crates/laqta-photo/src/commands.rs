@@ -44,6 +44,10 @@ pub enum Command {
     DuplicateLayer {
         layer: LayerId,
     },
+    /// Puts a group that holds the layer in the layer's place.
+    GroupLayer {
+        layer: LayerId,
+    },
     MoveLayer {
         layer: LayerId,
         direction: Direction,
@@ -185,6 +189,12 @@ impl PhotoEditor {
                     *last = index + 1;
                 }
                 Ok((vec![Change::Insert { path: new_path, layer: Box::new(copy) }], Some(new_id)))
+            }
+            Command::GroupLayer { layer } => {
+                let (path, before) = self.find_unlocked(layer)?;
+                let id = self.alloc_id();
+                let after = Layer::new(id, "Group", LayerKind::Group(vec![before.clone()]));
+                Ok((vec![Change::Replace { path, before: Box::new(before), after: Box::new(after) }], Some(id)))
             }
             Command::MoveLayer { layer, direction } => {
                 let (path, _) = self.find_unlocked(layer)?;

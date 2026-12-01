@@ -988,10 +988,7 @@ type MenuAction = std::rc::Rc<dyn Fn(&mut PhotoWindow, &mut Context<PhotoWindow>
 
 /// Wraps the active layer in a group.
 fn group_active(t: &mut PhotoWindow, l: LayerId, cx: &mut Context<PhotoWindow>) {
-    if let Some(layer) = t.active_layer() {
-        t.exec(Command::AddLayer { name: "Group".into(), kind: LayerKind::Group(vec![layer]) }, cx);
-        t.exec(Command::RemoveLayer { layer: l }, cx);
-    }
+    t.exec(Command::GroupLayer { layer: l }, cx);
 }
 
 /// Turns the active raster layer into a smart object, so effects can be re-applied to its source.
