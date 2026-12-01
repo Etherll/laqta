@@ -689,6 +689,19 @@ fn clamp_limits(s: &mut Settings) {
     }
 }
 
+/// The platform's answers for recording recovery. Where there are none, every recording is taken to run and left alone.
+fn processes() -> crate::recover::Processes {
+    #[cfg(target_os = "linux")]
+    use laqta_platform_linux::process::{alive, interrupt, running};
+    #[cfg(target_os = "macos")]
+    use laqta_platform_macos::process::alive;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let alive = |_| true;
+    #[cfg(not(target_os = "linux"))]
+    let (running, interrupt) = (Vec::new, |_| {});
+    crate::recover::Processes { alive, running, interrupt }
+}
+
 /// The toast of an action that could not start.
 fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
     laqta_ports::Toast {
@@ -1533,7 +1546,15 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 .run_blocking(Box::new(move || {
                     let settings = app.settings();
                     let options = settings.defaults.general.toast.clone();
-                    crate::recover::run(&data, &settings.screenshots_dir, time, history.as_deref(), notifier.as_ref(), options);
+                    crate::recover::run(
+                        &data,
+                        &settings.screenshots_dir,
+                        time,
+                        history.as_deref(),
+                        notifier.as_ref(),
+                        options,
+                        &processes(),
+                    );
                 }))
                 .await;
         }));

@@ -13,6 +13,7 @@ mod clipboard;
 mod highlight;
 mod input;
 mod integration;
+pub mod process;
 mod secrets;
 pub mod session;
 mod shell;

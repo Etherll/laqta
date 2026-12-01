@@ -39,6 +39,8 @@ mod ocr;
 #[cfg(target_os = "macos")]
 mod permissions;
 #[cfg(target_os = "macos")]
+pub mod process;
+#[cfg(target_os = "macos")]
 mod secrets;
 #[cfg(target_os = "macos")]
 mod shell;

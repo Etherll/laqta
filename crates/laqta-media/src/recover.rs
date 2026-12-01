@@ -2,6 +2,7 @@
 //! session folder `rec-<pid>-<n>` under the work folder and joins them only when it stops. A folder
 //! whose process is gone holds segments that nothing joined, so each one is moved out as a file.
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,20 @@ fn session_pid(name: &str) -> Option<u32> {
     let (pid, number) = name.strip_prefix("rec-")?.split_once('-')?;
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if digits(pid) && digits(number) { pid.parse().ok() } else { None }
+}
+
+/// The FFmpegs among the `running` processes that write into a session of `work_dir` whose process is gone. One that
+/// grabs the screen itself doesn't notice that and goes on recording.
+pub fn orphans(work_dir: &Path, running: &[(u32, Vec<OsString>)], alive: &dyn Fn(u32) -> bool) -> Vec<u32> {
+    let owner = |arg: &OsString| -> Option<u32> {
+        let session = Path::new(arg).strip_prefix(work_dir).ok()?.components().next()?;
+        session_pid(session.as_os_str().to_str()?)
+    };
+    let orphan = |line: &[OsString]| {
+        let is_ffmpeg = line.first().and_then(|program| Path::new(program).file_name()).is_some_and(|name| name == "ffmpeg");
+        is_ffmpeg && line.iter().skip(1).filter_map(owner).any(|pid| !alive(pid))
+    };
+    running.iter().filter(|(_, line)| orphan(line)).map(|(pid, _)| *pid).collect()
 }
 
 /// Moves the finished segments of one session folder. The folder is removed only when all of them moved.
@@ -98,11 +113,24 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::recover;
+    use super::{orphans, recover};
 
     fn put(path: &Path, bytes: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn only_an_ffmpeg_of_a_dead_recording_is_an_orphan() {
+        let orphan = |line: &str| {
+            let running = [(5, line.split(' ').map(Into::into).collect())];
+            orphans(Path::new("/data/recordings-tmp"), &running, &|pid| pid == 7) == [5]
+        };
+        assert!(orphan("/usr/bin/ffmpeg -y -i :0 /data/recordings-tmp/rec-42-0/seg-0001.mkv"));
+        assert!(!orphan("/usr/bin/ffmpeg -y -i :0 /data/recordings-tmp/rec-7-0/seg-0001.mkv"), "its Laqta runs");
+        assert!(!orphan("/usr/bin/vim /data/recordings-tmp/rec-42-0/seg-0001.mkv"));
+        assert!(!orphan("/usr/bin/ffmpeg -i /home/me/in.mkv /home/me/out.mkv"));
+        assert!(!orphan("/usr/bin/ffmpeg /data/recordings-tmp/rec-42x-0/a.mkv /data/recordings-tmp/rec-42-/a.mkv"));
     }
 
     #[test]

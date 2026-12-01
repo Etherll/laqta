@@ -23,33 +23,18 @@ pub fn system_rng() -> Arc<dyn Rng> {
 pub fn host_info() -> HostInfo {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let user = if cfg!(windows) { env("USERNAME") } else { env("USER") };
-    let computer = if cfg!(windows) { env("COMPUTERNAME") } else { unix_computer_name() };
-    HostInfo { user_name: user.clone(), user_login: user, computer_name: computer }
+    HostInfo { user_name: user.clone(), user_login: user, computer_name: computer_name() }
 }
 
-/// The computer's name on unix: what `gethostname` gives, then `/etc/hostname`, then `$HOSTNAME`.
-fn unix_computer_name() -> String {
-    gethostname()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_default())
-}
-
-/// The machine's name from the kernel.
-#[cfg(unix)]
-fn gethostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is `buf.len()` bytes long, and a successful call leaves a NUL-terminated name in it.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..end]).into_owned()).filter(|name| !name.is_empty())
-}
-
-#[cfg(not(unix))]
-fn gethostname() -> Option<String> {
-    None
+/// The computer's name: what the platform says, then `$HOSTNAME`.
+fn computer_name() -> String {
+    #[cfg(target_os = "linux")]
+    let name = laqta_platform_linux::process::computer_name();
+    #[cfg(target_os = "macos")]
+    let name = laqta_platform_macos::process::computer_name();
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    name.unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_default())
 }
 
 /// Sandbox mode's secret store: kept in memory, gone on exit.
