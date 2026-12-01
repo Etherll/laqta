@@ -4,7 +4,7 @@
 
 use crate::support;
 
-use laqta_editor::{AnnotationKind, Command, Editor, EditorInput, EditorKey, Mods, PointerButton, Style, Tool};
+use laqta_editor::{AnnotationKind, Command, Editor, EditorInput, EditorKey, Mods, PointerButton, RectF, Style, Tool};
 use support::*;
 
 fn run(tool: Tool, script: impl FnOnce(&mut Editor) + Send) -> Editor {
@@ -168,6 +168,24 @@ fn step_numbers_increment() {
         .collect();
     assert_eq!(numbers, vec![1, 2]);
     snapshot("tool_step", &in_pool(|| e.export()));
+}
+
+#[test]
+fn crop_and_cut_out_show_their_box_while_it_is_dragged() {
+    let mut e = editor();
+    let (w, h) = e.canvas_size();
+    for (tool, to, expected) in [
+        (Tool::Crop, (20.0, 12.0), RectF::new(10.0, 8.0, 10.0, 4.0)),
+        (Tool::CutOut, (20.0, 12.0), RectF::new(10.0, 0.0, 10.0, h as f32)),
+        (Tool::CutOut, (12.0, 20.0), RectF::new(0.0, 8.0, w as f32, 12.0)),
+    ] {
+        e.execute(Command::SetTool(tool));
+        e.handle(EditorInput::PointerDown { x: 10.0, y: 8.0, button: PointerButton::Left, mods: Mods::default() });
+        let out = e.handle(EditorInput::PointerMove { x: to.0, y: to.1, mods: Mods::default() });
+        assert_eq!(out.chrome.pending, Some(expected), "{tool:?} while dragging");
+        let out = e.handle(EditorInput::PointerUp { x: to.0, y: to.1, button: PointerButton::Left, mods: Mods::default() });
+        assert_eq!(out.chrome.pending, Some(expected), "{tool:?} waiting for Enter");
+    }
 }
 
 #[test]

@@ -185,7 +185,7 @@ pub struct Chrome {
     /// Bounds of the selected annotation, or the box being dragged with the Object eraser.
     pub selection: Option<RectF>,
     pub handles: Vec<(Handle, PointF)>,
-    /// A crop or cut-out rect waiting for Enter.
+    /// The crop or cut-out rect being dragged, or waiting for Enter.
     pub pending: Option<RectF>,
     /// Where the text caret is, while typing.
     pub caret: Option<PointF>,
@@ -452,7 +452,7 @@ impl Editor {
             canvas: (self.base.w, self.base.h),
             selection: sel.map(Annotation::pick_box).or_else(|| self.rubber_band()),
             handles: sel.map(|a| a.kind.handles()).unwrap_or_default(),
-            pending: self.pending.map(|(_, r)| r),
+            pending: self.crop_drag().or(self.pending).map(|(tool, r)| self.removed_or_kept(tool, r)),
             caret,
             editing_text: self.editing.is_some(),
             can_undo: self.can_undo(),
@@ -1121,6 +1121,25 @@ impl Editor {
                 Some(Annotation { id: 0, kind: stroke_kind(points.clone(), *marker), style: self.style.clone() })
             }
             _ => None,
+        }
+    }
+
+    /// The box being dragged with Crop or Cut out.
+    fn crop_drag(&self) -> Option<(Tool, RectF)> {
+        match (&self.gesture, self.tool) {
+            (Gesture::Drawing { start, current, shift }, Tool::Crop | Tool::CutOut) => {
+                Some((self.tool, RectF::from_points(*start, self.constrained(*start, *current, *shift))))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the box `r` does: Crop keeps it, Cut out takes the whole columns or rows it crosses.
+    fn removed_or_kept(&self, tool: Tool, r: RectF) -> RectF {
+        match tool {
+            Tool::CutOut if r.w >= r.h => RectF::new(r.x, 0.0, r.w, self.base.h as f32),
+            Tool::CutOut => RectF::new(0.0, r.y, self.base.w as f32, r.h),
+            _ => r,
         }
     }
 
