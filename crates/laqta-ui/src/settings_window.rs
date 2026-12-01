@@ -496,7 +496,8 @@ impl SettingsWindow {
         Ok(())
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    /// Saves the draft. False when it was not saved; the footer says why.
+    fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let said = match self.collect(cx) {
             Err(e) => (false, e),
             Ok(()) => {
@@ -518,8 +519,10 @@ impl SettingsWindow {
                 }
             }
         };
+        let saved = said.0;
         self.say(said, cx);
         cx.notify();
+        saved
     }
 
     /// Applies and saves the theme at once: a choice that waits for Save looks broken.
@@ -1893,15 +1896,16 @@ impl SettingsWindow {
             if running { Pill::Default } else { Pill::Primary },
             false,
             cx.listener(move |this, _, _, cx| {
-                if !running {
-                    this.save(cx);
+                if !running && !this.save(cx) {
+                    return;
                 }
                 let services = cx.global::<UiState>().services.clone();
                 (services.dispatch)(if running { Action::StopAutoCapture } else { Action::StartAutoCapture });
                 cx.notify();
             }),
             cx,
-        );
+        )
+        .debug_selector(|| "auto-toggle".into());
         let mut watch = div().flex().flex_col().gap(space::S3);
         for (i, (folder, (dir, filter))) in self.draft.watch_folders.iter().zip(&self.watch).enumerate() {
             watch = watch.child(
@@ -3493,8 +3497,17 @@ impl Render for SettingsWindow {
         let line = self.flash.render(cx.listener(|this, _, _, cx| crate::flash::Flash::dismiss(this, cx)), cx);
         footer = footer.child(div().flex_1().min_w_0().children(line));
         footer = footer.child(
-            widgets::pill("save", "Save", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx)
-                .debug_selector(|| "save".into()),
+            widgets::pill(
+                "save",
+                "Save",
+                Pill::Primary,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.save(cx);
+                }),
+                cx,
+            )
+            .debug_selector(|| "save".into()),
         );
         let settings_label =
             div().font_family(text::HEADING_FONT).font_weight(FontWeight::SEMIBOLD).text_size(text::SECTION).child("Settings");

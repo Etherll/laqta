@@ -280,3 +280,37 @@ fn removing_an_account_keeps_the_text_typed_in_another(cx: &mut TestAppContext) 
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].get("directory"), "/mnt/shots");
 }
+
+/// Start saves the page first, so a page that can't be saved starts nothing.
+#[gpui::test]
+fn timed_capture_does_not_start_on_settings_that_were_not_saved(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let (fails, started) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    ui.save_settings = Arc::new({
+        let fails = fails.clone();
+        move |_| if fails.load(Ordering::SeqCst) { Err("the disk is full".into()) } else { Ok(()) }
+    });
+    ui.dispatch = Arc::new({
+        let started = started.clone();
+        move |_| started.store(true, Ordering::SeqCst)
+    });
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(3000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Automation").expect("the Automation page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    for (failing, starts) in [(true, false), (false, true)] {
+        fails.store(failing, Ordering::SeqCst);
+        let start = vcx.debug_bounds("auto-toggle").expect("the Start button");
+        vcx.simulate_click(start.center(), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(started.load(Ordering::SeqCst), starts);
+    }
+}
