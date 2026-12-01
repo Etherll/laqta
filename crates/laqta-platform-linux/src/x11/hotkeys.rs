@@ -4,7 +4,7 @@ use laqta_domain::{Action, Key, KeyChord, Modifiers};
 use laqta_ports::{HotkeyCallback, HotkeyRegistrar, PortError};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Mapping, ModMask, Window};
 use x11rb::rust_connection::RustConnection;
 
 use super::fail;
@@ -42,7 +42,7 @@ impl Session {
         let (thread_conn, thread_grabs) = (Arc::clone(&conn), Arc::clone(&grabs));
         std::thread::Builder::new()
             .name("laqta-x11-hotkeys".into())
-            .spawn(move || event_loop(&thread_conn, &thread_grabs))
+            .spawn(move || event_loop(&thread_conn, root, &thread_grabs))
             .map_err(fail)?;
         Ok(Self { conn, root, grabs })
     }
@@ -50,11 +50,16 @@ impl Session {
 
 /// Runs until the connection drops. The binding is looked up under the lock, but the callback runs
 /// after the lock is released, so it may call `register` or `unregister_all`.
-fn event_loop(conn: &RustConnection, grabs: &Mutex<Vec<Grab>>) {
+fn event_loop(conn: &RustConnection, root: Window, grabs: &Mutex<Vec<Grab>>) {
     let ignored = u16::from(ModMask::M2 | ModMask::LOCK);
     while let Ok(event) = conn.wait_for_event() {
-        let Event::KeyPress(press) = event else {
-            continue;
+        let press = match event {
+            Event::KeyPress(press) => press,
+            Event::MappingNotify(change) if change.request == Mapping::KEYBOARD => {
+                follow_layout(conn, root, &mut lock(grabs));
+                continue;
+            }
+            _ => continue,
         };
         let state = u16::from(press.state) & !ignored & 0xff;
         let fired = lock(grabs)
@@ -64,6 +69,45 @@ fn event_loop(conn: &RustConnection, grabs: &Mutex<Vec<Grab>>) {
         if let Some((chord, on_fire)) = fired {
             on_fire(chord);
         }
+    }
+}
+
+/// Grabs each chord where the new keyboard layout has its key.
+fn follow_layout(conn: &RustConnection, root: Window, grabs: &mut [Grab]) {
+    let layout = match Layout::read(conn) {
+        Ok(layout) => layout,
+        Err(error) => return tracing::warn!(%error, "the shortcuts stay where the last keyboard layout had them"),
+    };
+    let _ = conn.ungrab_key(0u8, root, ModMask::ANY);
+    for grab in grabs {
+        // 0 is no key: a chord this layout lacks waits for one that has it.
+        grab.keycode = keysym(grab.chord.key).and_then(|sym| layout.keycode(sym)).unwrap_or(0);
+        if grab.keycode != 0 && !grab_chord(conn, root, grab.keycode, grab.modifiers) {
+            tracing::warn!(chord = %grab.chord, "the shortcut is taken in the new keyboard layout");
+            grab.keycode = 0;
+        }
+    }
+    let _ = conn.flush();
+}
+
+/// The keys of the keyboard layout in use.
+struct Layout {
+    first: u8,
+    per_key: usize,
+    keysyms: Vec<u32>,
+}
+
+impl Layout {
+    fn read(conn: &RustConnection) -> Result<Layout, PortError> {
+        let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        match conn.get_keyboard_mapping(min, max - min + 1).map(|c| c.reply()) {
+            Ok(Ok(m)) => Ok(Layout { first: min, per_key: usize::from(m.keysyms_per_keycode).max(1), keysyms: m.keysyms }),
+            _ => Err(PortError::Failed("x11: keyboard mapping".into())),
+        }
+    }
+
+    fn keycode(&self, sym: u32) -> Option<u8> {
+        self.keysyms.chunks(self.per_key).position(|syms| syms.contains(&sym)).map(|i| self.first + i as u8)
     }
 }
 
@@ -255,13 +299,10 @@ impl HotkeyRegistrar for X11Hotkeys {
         let Some(session) = guard.as_ref() else {
             return all_err(PortError::Failed("x11: no hotkey session".into()));
         };
-        let (min, max) = (session.conn.setup().min_keycode, session.conn.setup().max_keycode);
-        let mapping = match session.conn.get_keyboard_mapping(min, max - min + 1).map(|c| c.reply()) {
-            Ok(Ok(m)) => m,
-            _ => return all_err(PortError::Failed("x11: keyboard mapping".into())),
+        let layout = match Layout::read(&session.conn) {
+            Ok(layout) => layout,
+            Err(e) => return all_err(e),
         };
-        let per = (mapping.keysyms_per_keycode as usize).max(1);
-        let keycode_of = |sym: u32| mapping.keysyms.chunks(per).position(|syms| syms.contains(&sym)).map(|i| min + i as u8);
 
         let mut results = Vec::with_capacity(bindings.len());
         for (chord, _) in bindings {
@@ -269,7 +310,7 @@ impl HotkeyRegistrar for X11Hotkeys {
                 results.push((*chord, Err(PortError::Unsupported(format!("no X keysym for {:?}", chord.key)))));
                 continue;
             };
-            let Some(keycode) = keycode_of(sym) else {
+            let Some(keycode) = layout.keycode(sym) else {
                 results.push((*chord, Err(PortError::Unsupported(format!("no keycode for {:?}", chord.key)))));
                 continue;
             };
