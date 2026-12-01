@@ -54,6 +54,18 @@ pub enum FtpTls {
     Implicit,
 }
 
+impl FtpTls {
+    /// The mode the account field names, in any case. A word it doesn't know asks for TLS: reading it as "none"
+    /// would send the password in clear text.
+    pub fn from_setting(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "no" | "off" | "false" => FtpTls::None,
+            "implicit" => FtpTls::Implicit,
+            _ => FtpTls::Explicit,
+        }
+    }
+}
+
 /// One FTP destination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FtpConfig {
@@ -405,6 +417,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tls_word_in_any_case_never_means_clear_text() {
+        for (text, expected) in
+            [("", FtpTls::None), ("None", FtpTls::None), ("Explicit", FtpTls::Explicit), (" IMPLICIT ", FtpTls::Implicit)]
+        {
+            assert_eq!(FtpTls::from_setting(text), expected, "{text:?}");
+        }
+        assert_eq!(FtpTls::from_setting("ftps"), FtpTls::Explicit);
+    }
 
     #[test]
     fn a_refused_certificate_is_auth_and_other_tls_failures_are_network() {

@@ -161,11 +161,7 @@ fn s3_config(account: &HostAccount) -> crate::hosts::s3::S3Config {
 #[cfg(feature = "host-ftp")]
 fn ftp_config(account: &HostAccount) -> crate::hosts::ftp::FtpConfig {
     use crate::hosts::ftp::FtpTls;
-    let tls = match account.get("tls").trim() {
-        "explicit" => FtpTls::Explicit,
-        "implicit" => FtpTls::Implicit,
-        _ => FtpTls::None,
-    };
+    let tls = FtpTls::from_setting(account.get("tls"));
     crate::hosts::ftp::FtpConfig {
         host: account.get("host").into(),
         port: account.get("port").trim().parse().unwrap_or(21),

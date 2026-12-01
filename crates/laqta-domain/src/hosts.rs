@@ -281,7 +281,7 @@ impl HostAccount {
     }
 
     pub fn flag(&self, key: &str) -> bool {
-        matches!(self.get(key).trim(), "true" | "yes" | "1")
+        matches!(self.get(key).trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
     }
 
     /// The secret-store key for a secret field.
@@ -300,6 +300,9 @@ mod tests {
         assert_eq!(a.get("port"), "21");
         assert!(!a.values.contains_key("password"));
         assert_eq!(a.secret_key("password"), "laqta/ftp/password");
+        let mut dropbox = HostAccount::new(HostKind::Dropbox);
+        dropbox.values.insert("direct_link".to_owned(), "True".to_owned());
+        assert!(dropbox.flag("direct_link"));
         let ids: std::collections::BTreeSet<_> = HostKind::ALL.iter().map(|k| k.id()).collect();
         assert_eq!(ids.len(), HostKind::ALL.len());
     }

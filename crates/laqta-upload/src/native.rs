@@ -128,11 +128,7 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 if let Some(pw) = secret(deps, a, "password") {
                     let _ = deps.secrets.set(ftp::PASSWORD_KEY, &pw);
                 }
-                let tls = match a.get("tls").trim() {
-                    "explicit" => ftp::FtpTls::Explicit,
-                    "implicit" => ftp::FtpTls::Implicit,
-                    _ => ftp::FtpTls::None,
-                };
+                let tls = ftp::FtpTls::from_setting(a.get("tls"));
                 let cfg = ftp::FtpConfig {
                     host: a.get("host").into(),
                     port: port(a, 21),
@@ -217,8 +213,8 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
             }
             HostKind::Smtp => {
                 use crate::hosts::smtp;
-                let tls = match a.get("tls").trim() {
-                    "tls" => smtp::SmtpTls::Tls,
+                let tls = match a.get("tls").trim().to_ascii_lowercase().as_str() {
+                    "tls" | "ssl" => smtp::SmtpTls::Tls,
                     "none" => smtp::SmtpTls::None,
                     _ => smtp::SmtpTls::StartTls,
                 };
