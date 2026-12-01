@@ -281,10 +281,12 @@ struct ToolsWindow {
     /// radio, which can change after Run.
     output_choice: usize,
     image: Option<Arc<RenderImage>>,
+    /// The picture a tool made, for Copy image.
+    made: Option<Bitmap>,
     busy: bool,
     /// The output is a failure line, drawn in the danger colour.
     failed: bool,
-    /// What became of the last Save, until the next result.
+    /// What became of the last Copy image or Save, until the next result.
     note: Option<SharedString>,
     colour_step: usize,
     /// Network monitor rows: (interface, received/s, sent/s, total received, total sent).
@@ -305,6 +307,7 @@ impl ToolsWindow {
             output: String::new(),
             output_choice: 0,
             image: None,
+            made: None,
             busy: false,
             note: None,
             failed: false,
@@ -410,10 +413,12 @@ impl ToolsWindow {
             Ok((text, image)) => {
                 self.output = text;
                 self.image = image.as_ref().and_then(render_image);
+                self.made = image.filter(|_| matches!(self.kind, ToolKind::QrCode | ToolKind::ImageComparer));
             }
             Err(e) => {
                 self.output = crate::presenters::notice::failure_line("The tool failed", &e.to_string());
                 self.image = None;
+                self.made = None;
             }
         }
         cx.notify();
@@ -905,6 +910,29 @@ impl Render for ToolsWindow {
             actions.push(widgets::FooterAction::new("copy", "Copy result", Pill::Ghost, move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(out.clone()));
             }));
+            if let Some(image) = &self.made {
+                let image = image.clone();
+                actions.push(widgets::FooterAction::new(
+                    "copy-image",
+                    "Copy image",
+                    Pill::Default,
+                    cx.listener(move |_, _, _, cx| {
+                        let app = cx.global::<UiState>().services.app.clone();
+                        let image = image.clone();
+                        cx.spawn(async move |this, cx| {
+                            let said = match app.copy_image(image).await {
+                                Ok(()) => "Copied to the clipboard.".to_owned(),
+                                Err(e) => crate::presenters::notice::failure_line("Couldn't copy the image", &e.to_string()),
+                            };
+                            let _ = this.update(cx, |this, cx| {
+                                this.note = Some(said.into());
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }),
+                ));
+            }
             if self.kind == ToolKind::IndexFolder {
                 let out = self.output.clone();
                 let ext = ["txt", "html", "json", "xml"].get(self.output_choice).copied().unwrap_or("txt");
