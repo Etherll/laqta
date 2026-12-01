@@ -45,7 +45,10 @@ pub(crate) fn open(result: TextResult, cx: &mut App) {
         crate::runtime::dismiss_on_escape(window, cx);
         let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(result.text.clone()));
         let clip = result.copied.then(|| result.text.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let view = cx.new(|_| TextWindow {
+            focus,
             title: result.title,
             preview,
             editor,
@@ -63,6 +66,7 @@ pub(crate) fn open(result: TextResult, cx: &mut App) {
 }
 
 struct TextWindow {
+    focus: gpui::FocusHandle,
     title: String,
     preview: Option<Arc<RenderImage>>,
     editor: Entity<TextareaState>,
@@ -288,7 +292,7 @@ impl Render for TextWindow {
         }
         let footer = widgets::footer(Some(note), actions, cx).flex_none();
 
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(self.title.clone()).flat())
             .child(body)
             .child(footer)
