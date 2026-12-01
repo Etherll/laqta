@@ -374,6 +374,24 @@ fn watch_restart_replaces_the_watches_and_skips_disabled_and_empty_folders() {
     assert!(uploads.requests.lock().unwrap().is_empty());
 }
 
+/// Saving another setting leaves a watch running: a file that arrives meanwhile would count as an old one.
+#[test]
+fn a_watch_that_stays_the_same_is_not_started_again() {
+    let tmp = TempDir::new().unwrap();
+    let watched = tmp.path().join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    let h = harness(tmp.path(), |s| s.watch_folders = vec![folder(&watched, "*")]);
+    h.app.start_watch_folders();
+    h.app.start_watch_folders();
+    assert_eq!(h.fake.watches.lock().unwrap().len(), 1);
+    assert_eq!(live_folders(&h), vec![watched.clone()]);
+
+    set_watch_folders(&h, vec![folder(&watched, "*.png")]);
+    h.app.start_watch_folders();
+    assert_eq!(h.fake.watches.lock().unwrap().len(), 2, "its filter changed");
+    assert_eq!(live_folders(&h), vec![watched]);
+}
+
 /// A watcher that cannot open one folder, as the platform watcher cannot for a folder that does not exist.
 struct RefusingWatcher {
     inner: Arc<FakeFileWatcher>,

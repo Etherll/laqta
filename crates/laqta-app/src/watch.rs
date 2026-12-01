@@ -12,13 +12,15 @@ use crate::dispatcher::{ActionInput, App};
 use crate::files;
 
 impl App {
-    /// Replaces the running watches with the current settings' enabled folders. `main` calls it at
+    /// Makes the running watches those of the current settings' enabled folders. `main` calls it at
     /// start and after the settings change.
     pub fn start_watch_folders(self: &Arc<Self>) {
         let settings = self.settings.get();
         let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
-        // Dropping the old handles stops their watches before the new ones start.
-        watches.clear();
+        // A watch that stays the same goes on: starting it again would miss the files that arrive meanwhile.
+        let mut running = std::mem::take(&mut *watches);
+        // Dropping the other handles stops their watches before the new ones start.
+        running.retain(|(watched, _)| settings.watch_folders.contains(watched));
         let outputs = screenshot_folders(&settings);
         for folder in settings.watch_folders.iter().filter(|f| f.enabled && !f.folder.as_os_str().is_empty()) {
             // Laqta's own files must not come back as new ones, so a folder it saves captures into (the
@@ -28,9 +30,13 @@ impl App {
                 tracing::warn!(folder = %folder.folder.display(), "watch folder skipped: it is a screenshots folder");
                 continue;
             }
+            if let Some(same) = running.iter().position(|(watched, _)| watched == folder) {
+                watches.push(running.swap_remove(same));
+                continue;
+            }
             let on_file = self.watch_callback(folder.clone());
             match self.ports.watcher.watch(&folder.folder, folder.include_subfolders, on_file) {
-                Ok(handle) => watches.push(handle),
+                Ok(handle) => watches.push((folder.clone(), handle)),
                 Err(error) => tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started"),
             }
         }

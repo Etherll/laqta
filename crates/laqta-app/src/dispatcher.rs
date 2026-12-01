@@ -129,8 +129,8 @@ pub struct App {
     pub(crate) last_recording_area: std::sync::Mutex<Option<PhysRect>>,
     /// The running auto capture's stop flag.
     pub(crate) auto_capture: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// Live watch-folder handles; replaced by `start_watch_folders`.
-    pub(crate) watches: std::sync::Mutex<Vec<laqta_ports::WatchHandle>>,
+    /// Live watch-folder handles, each with its folder's settings; replaced by `start_watch_folders`.
+    pub(crate) watches: std::sync::Mutex<Vec<(laqta_domain::settings::WatchFolder, laqta_ports::WatchHandle)>>,
     /// What the borderless and top-most toggles switched on.
     pub(crate) window_toggles: crate::tools::WindowToggles,
     /// The history the windows edit, once `main` attaches it (`history.rs`).
