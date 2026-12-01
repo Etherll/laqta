@@ -252,7 +252,12 @@ impl Job {
                     url = shortened.clone();
                     short = Some(shortened);
                 }
-                Err(reason) => self.step_failed("shorten", reason),
+                // Shortening is all the job does: the long URL is not a result.
+                Err(error) if sent.shorten_only => {
+                    self.notice("Shortening failed", error.to_string(), None, None);
+                    return Err(self.fail(error));
+                }
+                Err(error) => self.step_failed("shorten", error),
             }
         }
         if flags.contains(AfterUploadTasks::SHARE_URL) {
@@ -308,13 +313,13 @@ impl Job {
         Ok(url)
     }
 
-    /// Shortens `url` with the configured shortener. The error is the reason, for `StepFailed`.
-    async fn shorten(&self, url: &str) -> Result<String, String> {
+    /// Shortens `url` with the configured shortener.
+    async fn shorten(&self, url: &str) -> Result<String, AppError> {
         let id = &self.settings.upload.url_shortener;
         let Some(shortener) = self.cx.ports.uploaders.shortener(id) else {
-            return Err(format!("no shortener {id}"));
+            return Err(AppError::Unsupported(format!("no shortener {id}")));
         };
-        shortener.shorten(url).await.map_err(|error| error.to_string())
+        shortener.shorten(url).await.map_err(AppError::from)
     }
 
     /// Shares `url` with the configured sharing service: the page to open, or `None` when the

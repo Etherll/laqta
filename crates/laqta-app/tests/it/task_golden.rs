@@ -881,6 +881,24 @@ fn shorten_url_job() {
     });
 }
 
+#[test]
+fn a_shorten_url_job_that_cannot_shorten_fails() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let mut settings = settings_in(tmp.path());
+        settings.defaults.upload.url_shortener = "gone".into();
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), settings);
+        *rig.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text("https://example.com/long".to_owned()));
+        let mut events = rig.app.events();
+
+        let trace = dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::ShortenUrl);
+
+        assert!(trace.ends_with("status Failed\n"), "{trace}");
+        assert!(rig.clipboard.texts.lock().unwrap().is_empty(), "the long URL is not copied as if it were short");
+    });
+}
+
 /// Settings that save into `dir`, with `flags` as the default after-capture flags.
 fn with_flags(dir: &Path, flags: AfterCaptureTasks) -> Settings {
     let mut settings = settings_in(dir);
