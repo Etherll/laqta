@@ -216,6 +216,38 @@ fn hastebin_asks_once_and_sends_the_text_as_the_body() {
 }
 
 #[test]
+fn a_refused_answer_is_asked_again() {
+    let server = Server::start(vec![Canned::new(401, "no such key"), Canned::ok(r#"{"link":"https://paste.ee/p/xyz"}"#)]);
+    let asker = Arc::new(Asker::answering("key"));
+    let destination = SxcuDestination::new(
+        "sxcu:paste-ee",
+        uploader_at("paste-ee", &server, "/v1/pastes"),
+        asker.clone(),
+        Arc::new(CountingRng::default()),
+    );
+
+    assert!(upload(&destination, text("one")).is_err());
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 2);
+}
+
+#[test]
+fn a_users_own_uploader_asks_on_every_upload() {
+    let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#), Canned::ok(r#"{"key":"def"}"#)]);
+    let base = server.url("");
+    let asker = Arc::new(Asker::answering(&base));
+    let destination = SxcuDestination::new("custom:mine", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+
+    upload(&destination, text("one")).unwrap();
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 2, "once per upload, though the request and the response both name it");
+}
+
+#[test]
 fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
     let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#)]);
     let base = server.url("");
