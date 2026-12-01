@@ -64,7 +64,7 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
     };
 
     if json::text(root, "ImgurAccountType").is_some_and(|kind| kind.eq_ignore_ascii_case("User")) {
-        warnings.push("the Imgur account login is not transferred; sign in to Imgur again in Laqta".to_owned());
+        warnings.push("the Imgur account login is not transferred; uploads to Imgur are anonymous in Laqta".to_owned());
     }
     if let Some(client_id) = json::text(root, "ImgurClientID") {
         out.hosts.push(account(HostKind::Imgur, &[("client_id", client_id)]));
