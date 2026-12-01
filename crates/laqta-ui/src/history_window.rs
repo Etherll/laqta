@@ -656,9 +656,12 @@ impl Render for HistoryWindow {
                             "Open",
                             Pill::Default,
                             true,
-                            move |_, _, _| {
-                                let _ = s.open_url(&url);
-                            },
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(e) = s.open_url(&url) {
+                                    let notice = crate::presenters::notice::Notice::failure_text("Couldn't open the link", &e.to_string());
+                                    Flash::notice(this, notice, cx);
+                                }
+                            }),
                             cx,
                         ));
                 }
