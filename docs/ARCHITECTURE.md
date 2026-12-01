@@ -266,9 +266,9 @@ ADR 029).
 - Interface: start with a mode (region, window, custom, last region) and a record spec; pause,
   resume, stop or abort; receive recording events. The finished file goes to Task as an upload
   job of the saved file.
-- A **record spec** holds the area, codec (the container follows from it), frame rate, quality
-  (CRF or bitrate), cursor on or off, the audio devices to record, custom encoder arguments, an
-  optional camera overlay and the recorder backend (FFmpeg or the native Windows recorder). The
+- A **record spec** holds the area, codec (the container follows from it, or is MKV), frame rate, quality
+  (a level, CRF or bitrate), encode options, cursor on or off, the audio devices to record, custom
+  encoder arguments, an optional camera overlay and the recorder backend (FFmpeg or the native Windows recorder). The
   session fills the backend from the effective task settings of that recording, so a shortcut with
   its own recording section picks its own recorder; the `Media` adapter in `apps/laqta` reads
   `spec.backend` and holds no copy of the setting.
@@ -525,9 +525,11 @@ editor "Smart tools" ─▶ App::recognize_text | remove_background | erase | an
 ```text
 dispatch(Action::ScreenRecorder) ─▶ Recording session
   ├─ Region session.pick(...)                      only for the region area; the other areas need no selection
+  ├─ Media.pick_encoder(candidates, record spec)   only for a hardware encoder; Unsupported = software
   ├─ countdown
   ├─ ScreenStream.open(one rect, audio inputs)     Frames (PipeWire) or Target (Windows, X11)
   ├─ Media.start(input, record spec, output)       pause, resume, stop, abort
+  ├─ fit to the target size, when set               Media.transcode; a failure keeps the recording
   └─ finished file ─▶ Task.submit(upload job of the saved file)
 ```
 
@@ -679,6 +681,7 @@ Full records are in [`adr/`](adr/).
 | [029](adr/029-capture-toolbar-and-in-place-annotation.md) | A selected region stays adjustable under a capture toolbar; the overlay hosts the Editor engine on the selection while the app owns the pixels; the chosen action becomes Task flags; AI work is `App` use cases | the Region session hosting the engine; an editor window for every annotation; windows calling AI ports |
 | [030](adr/030-macos.md) | macOS through one adapter crate on `objc2`, ScreenCaptureKit and Carbon hotkeys, proven in CI | a Finder Sync extension; macOS 13; a Swift helper |
 | [031](adr/031-text-read-in-place.md) | The Region session reads the selection's text and the overlay shows it on the frozen screen: words light up, a drag picks them, a bar copies them; the text window stays for editing | the overlay calling the recogniser or the clipboard; a window over a live screen; locking the selection; selecting by character |
+| [034](adr/034-recording-encoders.md) | The recorder proves an encoder, the Recording session chooses it; fit to size is a session step | capability lists; a stored format and hardware pair |
 
 ---
 

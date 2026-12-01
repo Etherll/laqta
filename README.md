@@ -116,7 +116,9 @@ are <kbd>⌃</kbd>+<kbd>⌥</kbd>+<kbd>2</kbd> (region) and <kbd>⌃</kbd>+<kbd>
 
 ### 🎥 Record
 * Video or GIF of a region, a window or the whole screen, with system audio and microphone.
-* FFmpeg encoders: x264, x265, VP9, AV1, NVENC, AMF, QSV and VAAPI, plus GIF, WebP and APNG.
+* FFmpeg encoders: x264, x265, VP9, AV1, NVENC, AMF, QSV, VAAPI and VideoToolbox, plus GIF, WebP
+  and APNG. Automatic hardware encoding falls back to the processor when a graphics card can't.
+* Quality levels, a resolution limit and fitting a recording to a target size.
 * Pause, timer, fixed length, camera overlay and a mouse highlighter.
 * Native screen capture on Wayland through PipeWire, including KDE window recording.
 

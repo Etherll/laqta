@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laqta_domain::record::RecordSpec;
+use laqta_domain::record::{RecordSpec, VideoCodec};
 use laqta_domain::workflow::ToastOptions;
 use laqta_media::{FfmpegMedia, FfmpegPaths};
 use laqta_ports::{BoxFuture, Media, MediaInfo, Notifier, PortError, Prompt, RecordingHandle, RecordingInput, Toast, TranscodeSpec};
@@ -16,6 +16,8 @@ const TITLE: &str = "FFmpeg";
 
 /// Looks for FFmpeg on this computer: the configured path, then the data folder, then `PATH`.
 type Find = fn(&str, &Path) -> Option<FfmpegPaths>;
+
+const NOT_SET_UP: &str = "FFmpeg could not be set up; try again, or choose its location in Settings > Recording.";
 
 pub struct LazyMedia {
     data: PathBuf,
@@ -69,6 +71,13 @@ impl LazyMedia {
         self.ready_for(configured).or_else(|| Some(self.store(configured, (self.find)(configured, &self.data)?)))
     }
 
+    /// The FFmpeg a recording uses, without asking or downloading. A path set since `prepare` that holds no FFmpeg
+    /// leaves the one `prepare` found.
+    fn usable(&self) -> Option<Arc<FfmpegMedia>> {
+        self.on_disk(&(self.configured)()).or_else(|| self.prepared())
+    }
+
+    /// Keeps `paths` as the FFmpeg of `configured`, so its encoder checks are kept with it.
     fn store(&self, configured: &str, paths: FfmpegPaths) -> Arc<FfmpegMedia> {
         let media = Arc::new(FfmpegMedia::new(paths, self.data.join("recordings-tmp")));
         if let Ok(mut g) = self.ready.lock() {
@@ -94,11 +103,7 @@ impl LazyMedia {
         // Or tried and failed: the calls that waited for it share its outcome instead of asking again. A
         // call for another path (the setting changed meanwhile) tries that one.
         if resolving.0 != seen && resolving.2 == configured {
-            return Err(if resolving.1 {
-                PortError::Cancelled
-            } else {
-                PortError::Failed("FFmpeg could not be set up; try again, or choose its location in Settings > Recording.".into())
-            });
+            return Err(if resolving.1 { PortError::Cancelled } else { PortError::Failed(NOT_SET_UP.into()) });
         }
         let result = self.resolve(&configured, downloading).await;
         resolving.0 += 1;
@@ -165,11 +170,7 @@ impl Media for LazyMedia {
         output: PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>> {
         Box::pin(async move {
-            // A path set since `prepare` that holds no FFmpeg leaves the one `prepare` found.
-            let m = self
-                .on_disk(&(self.configured)())
-                .or_else(|| self.prepared())
-                .ok_or_else(|| PortError::Failed("FFmpeg is not set up. Record again to set it up.".into()))?;
+            let m = self.usable().ok_or_else(|| PortError::Failed("FFmpeg is not set up. Record again to set it up.".into()))?;
             m.start(input, spec, output).await
         })
     }
@@ -185,6 +186,13 @@ impl Media for LazyMedia {
         Box::pin(async move {
             let m = self.get(FOR_TOOL).await?;
             m.probe(&i).await
+        })
+    }
+    fn pick_encoder(&self, candidates: Vec<VideoCodec>, spec: RecordSpec) -> BoxFuture<'_, Result<VideoCodec, PortError>> {
+        Box::pin(async move {
+            // Never asks or downloads: an encoder check only probes what is already there.
+            let m = self.usable().ok_or_else(|| PortError::Failed(NOT_SET_UP.into()))?;
+            m.pick_encoder(candidates, spec).await
         })
     }
 }
@@ -204,18 +212,40 @@ impl SwitchingMedia {
     pub fn new(ffmpeg: Arc<dyn Media>, native: Option<Arc<dyn Media>>, stream: Arc<dyn laqta_ports::ScreenStream>) -> Self {
         SwitchingMedia { ffmpeg, native, stream, native_failed: AtomicBool::new(false) }
     }
+
+    /// The native recorder, when the settings choose it and it takes `spec`.
+    async fn native_for(&self, spec: &RecordSpec) -> Option<&Arc<dyn Media>> {
+        let native = self.native.as_ref().filter(|_| spec.backend == laqta_domain::record::RecorderBackend::Native)?;
+        native.prepare(spec.clone()).await.is_ok().then_some(native)
+    }
+
+    /// Records with FFmpeg what the native recorder did not. The stream is opened again, and the encoder is checked
+    /// here: `pick_encoder` answered for the native recorder.
+    async fn start_ffmpeg(&self, mut spec: RecordSpec, output: PathBuf) -> Result<Box<dyn RecordingHandle>, PortError> {
+        let auto = spec.encode.auto_hardware;
+        let candidates = spec.codec.encoder_candidates(auto);
+        if !candidates.is_empty() {
+            spec.codec = match self.ffmpeg.pick_encoder(candidates, spec.clone()).await {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    tracing::warn!(%error, "the encoder is not known to work");
+                    if auto || matches!(error, PortError::Unsupported(_)) { spec.codec.software() } else { spec.codec }
+                }
+            };
+        }
+        let input = self.stream.open(spec.area, spec.show_cursor, spec.fps, &spec.audio).await?;
+        self.ffmpeg.start(input, spec, output).await
+    }
 }
 
 impl laqta_ports::Media for SwitchingMedia {
-    /// FFmpeg is made ready for what the native recorder refuses, and after the native recorder failed to start:
+    /// FFmpeg is made ready for what the native recorder refuses, for a fit to a size, and after the native recorder failed to start:
     /// `start` cannot ask for FFmpeg, so recording again does.
     fn prepare(&self, spec: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
         Box::pin(async move {
-            if spec.backend == laqta_domain::record::RecorderBackend::Native
-                && let Some(native) = &self.native
-                && native.prepare(spec.clone()).await.is_ok()
-                && !self.native_failed.load(Ordering::SeqCst)
-            {
+            // A fit after the stop is FFmpeg's work, and a question then would hold the finished file.
+            let fits = spec.encode.target_size_mb > 0;
+            if !fits && self.native_for(&spec).await.is_some() && !self.native_failed.load(Ordering::SeqCst) {
                 return Ok(());
             }
             let result = self.ffmpeg.prepare(spec).await;
@@ -239,16 +269,14 @@ impl laqta_ports::Media for SwitchingMedia {
                     Err(laqta_ports::PortError::Unsupported(why)) => {
                         self.native_failed.store(true, Ordering::SeqCst);
                         tracing::info!("native recorder declined ({why}); recording with FFmpeg");
-                        let input = self.stream.open(spec.area, spec.show_cursor, spec.fps, &spec.audio).await?;
-                        return self.ffmpeg.start(input, spec, output).await;
+                        return self.start_ffmpeg(spec, output).await;
                     }
                     // A failure before the recording exists (no encoder, a lost device): FFmpeg gets a
                     // try, and if it fails too the error keeps the native recorder's cause.
                     Err(laqta_ports::PortError::Failed(why)) => {
                         self.native_failed.store(true, Ordering::SeqCst);
                         tracing::warn!("native recorder failed to start ({why}); recording with FFmpeg");
-                        let input = self.stream.open(spec.area, spec.show_cursor, spec.fps, &spec.audio).await?;
-                        return match self.ffmpeg.start(input, spec, output).await {
+                        return match self.start_ffmpeg(spec, output).await {
                             Err(laqta_ports::PortError::Failed(ffmpeg)) => {
                                 Err(laqta_ports::PortError::Failed(format!("{why}. FFmpeg could not record either: {ffmpeg}")))
                             }
@@ -271,6 +299,19 @@ impl laqta_ports::Media for SwitchingMedia {
     }
     fn probe(&self, input: &std::path::Path) -> laqta_ports::BoxFuture<'_, Result<laqta_ports::MediaInfo, laqta_ports::PortError>> {
         self.ffmpeg.probe(input)
+    }
+    fn pick_encoder(
+        &self,
+        candidates: Vec<laqta_domain::record::VideoCodec>,
+        spec: laqta_domain::record::RecordSpec,
+    ) -> laqta_ports::BoxFuture<'_, Result<laqta_domain::record::VideoCodec, laqta_ports::PortError>> {
+        Box::pin(async move {
+            // It has its own encoder, so whether FFmpeg's run says nothing about this recording.
+            if self.native_for(&spec).await.is_some() {
+                return Ok(spec.codec);
+            }
+            self.ffmpeg.pick_encoder(candidates, spec).await
+        })
     }
 }
 
@@ -337,6 +378,7 @@ mod tests {
             camera: None,
             gif_max_width: 0,
             backend,
+            encode: laqta_domain::record::EncodeOptions::default(),
         }
     }
 
@@ -403,6 +445,19 @@ mod tests {
             assert_eq!(prepared.is_none(), asks, "{backend:?}, takes {takes}");
             assert_eq!(ui.asked.load(Ordering::SeqCst), usize::from(asks), "{backend:?}, takes {takes}");
         }
+    }
+
+    /// The native recorder records, and FFmpeg fits the file to the target size afterwards.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn ffmpeg_is_asked_for_before_a_native_recording_that_is_fitted() {
+        let root = tempfile::tempdir().unwrap();
+        let (ffmpeg, ui) = without_ffmpeg(root.path().to_path_buf());
+        let media = SwitchingMedia::new(Arc::new(ffmpeg), Some(Arc::new(Native { takes: true })), Arc::new(FakeScreenStream::default()));
+        let mut fitted = spec(RecorderBackend::Native);
+        fitted.encode.target_size_mb = 10;
+        assert!(block_on(poll_once(media.prepare(fitted))).is_none(), "it waits for the answer");
+        assert_eq!(ui.asked.load(Ordering::SeqCst), 1);
     }
 
     /// The native recorder takes the recording and cannot start it, and FFmpeg is not here: the recording fails at
@@ -483,5 +538,87 @@ mod tests {
         *setting.lock().unwrap() = second.to_string_lossy().into_owned();
         let b = block_on(media.get("")).unwrap();
         assert_eq!(ffmpeg_dir(b), second);
+    }
+
+    /// With no FFmpeg, an encoder check fails and neither asks nor downloads.
+    #[test]
+    fn an_encoder_check_without_ffmpeg_fails_and_never_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let (media, ui) = without_ffmpeg(root.path().to_path_buf());
+        let result = block_on(media.pick_encoder(vec![VideoCodec::Nvenc], spec(RecorderBackend::Ffmpeg)));
+        assert!(matches!(result, Err(PortError::Failed(_))), "{result:?}");
+        assert_eq!(ui.asked.load(Ordering::SeqCst), 0, "an encoder check asks nothing");
+    }
+
+    /// FFmpeg with one encoder that works, noting the encoders asked about and started.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[derive(Default)]
+    struct OneEncoder {
+        works: Option<VideoCodec>,
+        asked: Mutex<Vec<Vec<VideoCodec>>>,
+        started: Mutex<Vec<VideoCodec>>,
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    impl Media for OneEncoder {
+        fn prepare(&self, _: RecordSpec) -> BoxFuture<'_, Result<(), PortError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn start(&self, _: RecordingInput, spec: RecordSpec, _: PathBuf) -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>> {
+            self.started.lock().unwrap().push(spec.codec);
+            Box::pin(std::future::ready(Err(PortError::Cancelled)))
+        }
+        fn transcode(&self, _: &Path, _: &Path, _: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
+            Box::pin(std::future::pending())
+        }
+        fn probe(&self, _: &Path) -> BoxFuture<'_, Result<MediaInfo, PortError>> {
+            Box::pin(std::future::pending())
+        }
+        fn pick_encoder(&self, candidates: Vec<VideoCodec>, _: RecordSpec) -> BoxFuture<'_, Result<VideoCodec, PortError>> {
+            let found = self.works.filter(|codec| candidates.contains(codec));
+            self.asked.lock().unwrap().push(candidates);
+            Box::pin(std::future::ready(found.ok_or_else(|| PortError::Unsupported("none".into()))))
+        }
+    }
+
+    /// The native recorder has its own encoder: FFmpeg's are checked only when FFmpeg records.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn the_native_recorders_choice_of_encoder_is_its_own() {
+        let nvenc = |backend| RecordSpec { codec: VideoCodec::Nvenc, ..spec(backend) };
+        let pick = |takes, backend| {
+            let ffmpeg = Arc::new(OneEncoder::default());
+            let media = SwitchingMedia::new(ffmpeg.clone(), Some(Arc::new(Native { takes })), Arc::new(FakeScreenStream::default()));
+            let answer = block_on(media.pick_encoder(vec![VideoCodec::Nvenc], nvenc(backend)));
+            let asked = ffmpeg.asked.lock().unwrap().len();
+            (answer, asked)
+        };
+        assert!(matches!(pick(true, RecorderBackend::Native), (Ok(VideoCodec::Nvenc), 0)));
+        assert!(matches!(pick(false, RecorderBackend::Native), (Err(PortError::Unsupported(_)), 1)), "FFmpeg records");
+        assert!(matches!(pick(true, RecorderBackend::Ffmpeg), (Err(PortError::Unsupported(_)), 1)));
+    }
+
+    /// FFmpeg takes over from the native recorder with an encoder that works.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn ffmpeg_takes_over_with_an_encoder_that_works() {
+        // (codec, automatic, the one that works, what FFmpeg starts with)
+        let cases = [
+            (VideoCodec::Nvenc, false, None, VideoCodec::X264),
+            (VideoCodec::Nvenc, false, Some(VideoCodec::Nvenc), VideoCodec::Nvenc),
+            (VideoCodec::X264, true, Some(VideoCodec::Amf), VideoCodec::Amf),
+            (VideoCodec::X264, false, Some(VideoCodec::Amf), VideoCodec::X264),
+        ];
+        for (codec, auto_hardware, works, starts) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let ffmpeg = Arc::new(OneEncoder { works, ..OneEncoder::default() });
+            let stream = Arc::new(FakeScreenStream::default());
+            let media = SwitchingMedia::new(ffmpeg.clone(), Some(Arc::new(Native { takes: true })), stream.clone());
+            let encode = laqta_domain::record::EncodeOptions { auto_hardware, ..laqta_domain::record::EncodeOptions::default() };
+            let native = RecordSpec { codec, encode, ..spec(RecorderBackend::Native) };
+            let input = block_on(stream.open(native.area, false, 30, &[])).unwrap();
+            assert!(block_on(media.start(input, native, root.path().join("a.mp4"))).is_err(), "OneEncoder starts nothing");
+            assert_eq!(*ffmpeg.started.lock().unwrap(), [starts], "{codec:?}, automatic {auto_hardware}");
+        }
     }
 }

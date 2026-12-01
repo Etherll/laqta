@@ -30,6 +30,7 @@ fn spec(codec: VideoCodec, quality: Quality) -> RecordSpec {
         camera: None,
         gif_max_width: 0,
         backend: laqta_domain::record::RecorderBackend::Ffmpeg,
+        encode: laqta_domain::record::EncodeOptions::default(),
     }
 }
 
@@ -99,12 +100,12 @@ fn probe_streams(path: &Path) -> String {
 /// Records one segment from `args`, then joins it into `final_ext` the way `process.rs` does.
 fn segment_then_concat(dir: &Path, s: &RecordSpec, video: &VideoInputDesc, audio: &[AudioInputDesc]) -> PathBuf {
     let seg = dir.join("seg-0001.mkv");
-    let args = with_test_inputs(argv::record_args_on(Host::Linux, WindowsCapture::Ddagrab, s, video, audio, &seg));
+    let args = with_test_inputs(argv::record_args_on(Host::Linux, WindowsCapture::Ddagrab, "/dev/dri/renderD128", s, video, audio, &seg));
     let out = run("ffmpeg", &args);
     assert!(out.status.success(), "segment failed for {:?}\nargs: {args:?}\n{}", s.codec, String::from_utf8_lossy(&out.stderr));
     std::fs::write(dir.join("list.txt"), argv::concat_list(&["seg-0001.mkv".into()])).expect("list");
     let output = dir.join(format!("final.{}", s.codec.extension()));
-    let concat = argv::concat_args("list.txt", &output.to_string_lossy(), None);
+    let concat = argv::concat_args("list.txt", &output.to_string_lossy(), None, Some(s.codec));
     let out = Command::new("ffmpeg").args(&concat).current_dir(dir).output().expect("ffmpeg");
     assert!(out.status.success(), "concat failed for {:?}: {}", s.codec, String::from_utf8_lossy(&out.stderr));
     output
@@ -115,6 +116,7 @@ fn camera_overlay_graphs_with_two_mixed_audio_inputs_run_in_ffmpeg() {
     for shape in [CameraShape::Circle, CameraShape::RoundedRectangle, CameraShape::Rectangle] {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut s = spec(VideoCodec::X264, Quality::Crf(23));
+        s.encode.sharp_text = shape == CameraShape::Circle;
         s.camera =
             Some(CameraOverlay { enabled: true, device: String::new(), shape, corner: Corner::TopLeft, size_percent: 25, margin: 16 });
         let video = VideoInputDesc::RawFrames { width: 320, height: 240, fps: 15 };
@@ -127,19 +129,45 @@ fn camera_overlay_graphs_with_two_mixed_audio_inputs_run_in_ffmpeg() {
 #[test]
 fn every_codec_with_audio_records_and_joins_into_its_container() {
     let video = VideoInputDesc::RawFrames { width: 320, height: 240, fps: 15 };
-    for (codec, vname, aname) in [
+    // Every software video codec: the table must name each one, checked below.
+    let software: Vec<VideoCodec> = VideoCodec::ALL.into_iter().filter(|c| c.vendor().is_none() && !c.is_animation()).collect();
+    let table = [
         (VideoCodec::X264, "h264", "aac"),
         (VideoCodec::X265, "hevc", "aac"),
         (VideoCodec::Vp8, "vp8", "opus"),
         (VideoCodec::Vp9, "vp9", "opus"),
         (VideoCodec::Av1, "av1", "aac"),
         (VideoCodec::Xvid, "mpeg4", "aac"),
-    ] {
+    ];
+    for codec in &software {
+        assert!(table.iter().any(|row| row.0 == *codec), "{codec:?} has no row");
+    }
+    for (codec, vname, aname) in table {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = segment_then_concat(dir.path(), &spec(codec, Quality::Crf(30)), &video, &[mic("a")]);
         let streams = probe_streams(&output);
         assert!(streams.contains(&format!("{vname},video")) && streams.contains(&format!("{aname},audio")), "{codec:?}: {streams}");
     }
+}
+
+/// C4: an HEVC MP4 joined from segments is tagged hvc1 and has its moov box before mdat.
+#[test]
+fn joined_hevc_mp4_is_tagged_hvc1_with_moov_before_mdat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let video = VideoInputDesc::RawFrames { width: 320, height: 240, fps: 15 };
+    let output = segment_then_concat(dir.path(), &spec(VideoCodec::X265, Quality::Crf(30)), &video, &[mic("a")]);
+    assert_eq!(output.extension().and_then(|e| e.to_str()), Some("mp4"), "{output:?}");
+    let tag = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_tag_string", "-of", "csv=p=0"])
+        .arg(&output)
+        .output()
+        .expect("run ffprobe");
+    assert_eq!(String::from_utf8_lossy(&tag.stdout).trim(), "hvc1");
+    let bytes = std::fs::read(&output).expect("read the joined file");
+    let find = |name: &[u8]| bytes.windows(4).position(|w| w == name);
+    let moov = find(b"moov").expect("a moov box");
+    let mdat = find(b"mdat").expect("an mdat box");
+    assert!(moov < mdat, "moov at byte {moov} comes after mdat at {mdat}: the file is not faststart");
 }
 
 /// Frames paced in real time (as `tests/ffmpeg.rs` does).
@@ -197,31 +225,55 @@ fn webp_and_apng_recordings_finish_through_the_real_pipeline() {
 
 /// The quality flag each hardware encoder gets must be one of that encoder's options. FFmpeg
 /// ignores an unknown codec option with only a warning (hidden by `-loglevel error`), so the
-/// quality setting would silently do nothing. QSV has no private quality option; it reads the
-/// generic `-global_quality`. An encoder this FFmpeg build lacks is skipped.
+/// quality setting would silently do nothing. QSV and AV1 VAAPI take the generic `-global_quality`
+/// (the plan's table sets it) and VideoToolbox the generic `-q:v`, which FFmpeg's help does not list
+/// for them. An encoder this FFmpeg build lacks is skipped.
 #[test]
 fn audit_bug_hardware_quality_flag_is_an_option_of_its_encoder() {
     let mut wrong = Vec::new();
-    for (codec, encoder) in [
+    let table = [
         (VideoCodec::Nvenc, "h264_nvenc"),
         (VideoCodec::NvencHevc, "hevc_nvenc"),
+        (VideoCodec::NvencAv1, "av1_nvenc"),
         (VideoCodec::Amf, "h264_amf"),
+        (VideoCodec::AmfHevc, "hevc_amf"),
+        (VideoCodec::AmfAv1, "av1_amf"),
         (VideoCodec::Qsv, "h264_qsv"),
+        (VideoCodec::QsvHevc, "hevc_qsv"),
+        (VideoCodec::QsvAv1, "av1_qsv"),
         (VideoCodec::Vaapi, "h264_vaapi"),
-    ] {
+        (VideoCodec::VaapiHevc, "hevc_vaapi"),
+        (VideoCodec::VaapiAv1, "av1_vaapi"),
+        (VideoCodec::VtH264, "h264_videotoolbox"),
+        (VideoCodec::VtHevc, "hevc_videotoolbox"),
+    ];
+    for codec in VideoCodec::ALL.into_iter().filter(|c| c.vendor().is_some()) {
+        assert!(table.iter().any(|row| row.0 == codec), "{codec:?} is not audited");
+    }
+    for (codec, encoder) in table {
         let video = VideoInputDesc::RawFrames { width: 64, height: 48, fps: 15 };
-        let args =
-            argv::record_args_on(Host::Linux, WindowsCapture::Ddagrab, &spec(codec, Quality::Crf(23)), &video, &[], Path::new("/o.mkv"));
-        let flag = args.windows(2).find(|w| w[1] == "23").map(|w| w[0].clone()).expect("a quality flag");
+        let args = argv::record_args_on(
+            Host::Linux,
+            WindowsCapture::Ddagrab,
+            "/dev/dri/renderD128",
+            &spec(codec, Quality::Crf(23)),
+            &video,
+            &[],
+            Path::new("/o.mkv"),
+        );
+        let videotoolbox = matches!(codec, VideoCodec::VtH264 | VideoCodec::VtHevc);
+        let value = if videotoolbox { "60" } else { "23" };
+        let flag = args.windows(2).find(|w| w[1] == value).map(|w| w[0].clone()).expect("a quality flag");
+        let name = flag.trim_end_matches(":v");
         let help = run("ffmpeg", &["-hide_banner".into(), "-h".into(), format!("encoder={encoder}")]);
         let help = String::from_utf8_lossy(&help.stdout).into_owned();
         if !help.contains(&format!("Encoder {encoder} ")) {
             eprintln!("skipped: this ffmpeg has no {encoder}");
             continue;
         }
-        let generic = encoder.ends_with("_qsv") && flag == "-global_quality";
-        if !generic && !help.lines().any(|line| line.trim_start().starts_with(&format!("{flag} "))) {
-            wrong.push(format!("{encoder} gets {flag} 23, which it does not have"));
+        let generic = flag == "-global_quality" || (videotoolbox && flag == "-q:v");
+        if !generic && !help.lines().any(|line| line.trim_start().starts_with(&format!("{name} "))) {
+            wrong.push(format!("{encoder} gets {flag} {value}, which it does not have"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

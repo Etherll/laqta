@@ -79,9 +79,14 @@ pub(crate) async fn save_atomic(spawner: &dyn Spawner, path: PathBuf, bytes: Vec
     .await
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Not called outside tests yet; the cleanup path will use it.
 pub(crate) async fn remove(spawner: &dyn Spawner, path: PathBuf) -> io::Result<()> {
     blocking(spawner, move || std::fs::remove_file(&path)).await
+}
+
+/// Moves `from` onto `to`, replacing the file there. `std::fs::rename` replaces on every OS (Windows uses
+/// `MoveFileExW` with replace), so one call serves all three.
+pub(crate) async fn replace(spawner: &dyn Spawner, from: PathBuf, to: PathBuf) -> io::Result<()> {
+    blocking(spawner, move || std::fs::rename(&from, &to)).await
 }
 
 /// Moves the file at `from` into `dir` under its own name, or `name (n).ext` for the first free `n`, and returns the new

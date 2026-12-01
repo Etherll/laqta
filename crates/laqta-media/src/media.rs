@@ -1,6 +1,7 @@
 //! The `Media` port over FFmpeg: recording, file conversion and probing (ADR 005).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laqta_domain::record::{RecordSpec, VideoCodec};
@@ -9,6 +10,7 @@ use laqta_ports::{BoxFuture, PortError};
 use serde::Deserialize;
 
 use crate::argv::{self, AudioInputDesc, Host, VideoInputDesc};
+use crate::encoders::{self, Encoders};
 use crate::locate::FfmpegPaths;
 use crate::process::{Feed, FfmpegRecorder, Plan, SIDE_PIPE, ensure_success, run_tool};
 use crate::run_blocking;
@@ -18,13 +20,15 @@ use crate::run_blocking;
 pub struct FfmpegMedia {
     paths: FfmpegPaths,
     work_dir: PathBuf,
+    /// The encoder checks, kept for every recording and settings page of this FFmpeg.
+    encoders: Arc<Encoders>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 impl FfmpegMedia {
     pub fn new(paths: FfmpegPaths, work_dir: PathBuf) -> Self {
-        Self { paths, work_dir }
+        Self { paths, work_dir, encoders: Arc::new(Encoders::new()) }
     }
 
     pub fn paths(&self) -> &FfmpegPaths {
@@ -43,7 +47,9 @@ impl FfmpegMedia {
         let prepared = prepare(input, &spec, host);
         let session = self.work_dir.join(format!("rec-{}-{}", std::process::id(), NEXT_SESSION.fetch_add(1, Ordering::Relaxed)));
         let paths = self.paths.clone();
-        let plan = Plan { video: prepared.video, audio: prepared.audio, spec, host };
+        // The render node of this recording's encoder check; the default when none was checked.
+        let vaapi_device = self.encoders.node_for(&spec).unwrap_or_else(|| argv::VAAPI_DEVICE.to_owned());
+        let plan = Plan { video: prepared.video, audio: prepared.audio, spec, host, vaapi_device };
         let (feed, side) = (prepared.feed, prepared.side);
         run_blocking(move || FfmpegRecorder::start(paths, plan, session, output, feed, side))
     }
@@ -72,6 +78,8 @@ impl Media for FfmpegMedia {
         run_blocking(move || {
             if two_pass_gif(&spec, &output) {
                 transcode_gif(&paths.ffmpeg, &spec, &input, &output)?;
+            } else if spec.fit.is_some() && argv::two_pass(argv::transcode_codec(&spec, &output)) {
+                transcode_two_pass(&paths.ffmpeg, &spec, &input, &output)?;
             } else {
                 let args = argv::transcode_args(&spec, &input, &output);
                 let result = run_tool(&paths.ffmpeg, &args, None)?;
@@ -89,6 +97,16 @@ impl Media for FfmpegMedia {
             ensure_success(&result, "probe")?;
             let size = std::fs::metadata(&input).map(|meta| meta.len()).unwrap_or(0);
             parse_probe(&result.stdout, size)
+        })
+    }
+
+    fn pick_encoder(&self, candidates: Vec<VideoCodec>, spec: RecordSpec) -> BoxFuture<'_, Result<VideoCodec, PortError>> {
+        let ffmpeg = self.paths.ffmpeg.clone();
+        let cache = Arc::clone(&self.encoders);
+        run_blocking(move || {
+            let host = Host::current();
+            let nodes = encoders::render_nodes(host);
+            cache.pick(&ffmpeg, host, &nodes, &candidates, &spec)
         })
     }
 }
@@ -111,6 +129,33 @@ fn transcode_gif(ffmpeg: &Path, spec: &TranscodeSpec, input: &Path, output: &Pat
         .and_then(|r| ensure_success(&r, "transcode"));
     let _ = std::fs::remove_file(&palette);
     result
+}
+
+/// A fitted transcode in two passes. The first writes its analysis to a pass log next to the output and no
+/// file; the second reads the log and writes the output. The logs are removed either way.
+fn transcode_two_pass(ffmpeg: &Path, spec: &TranscodeSpec, input: &Path, output: &Path) -> Result<(), PortError> {
+    let absolute = |path: &Path| std::path::absolute(path).map_err(|err| PortError::Failed(format!("{}: {err}", path.display())));
+    let (input, output) = (absolute(input)?, absolute(output)?);
+    let dir = output.parent().map(Path::to_path_buf).unwrap_or_default();
+    let log = format!("laqta-fit-{}-{}.stats", std::process::id(), NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+    let pass = |n: u8| {
+        run_tool(ffmpeg, &argv::transcode_pass_args(spec, &input, &output, &log, n), Some(&dir))
+            .and_then(|r| ensure_success(&r, if n == 1 { "transcode pass 1" } else { "transcode pass 2" }))
+    };
+    let result = pass(1).and_then(|()| pass(2));
+    remove_pass_logs(&dir.join(&log));
+    result
+}
+
+/// Removes the pass log and the side files an encoder writes beside it (x264 and x265 add suffixes to the name).
+fn remove_pass_logs(log: &Path) {
+    let (Some(dir), Some(stem)) = (log.parent(), log.file_name()) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&*stem.to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The recording inputs as FFmpeg sees them, the one stdin source they share, if any, and the PCM
@@ -282,6 +327,7 @@ mod tests {
             camera: None,
             gif_max_width: 0,
             backend: laqta_domain::record::RecorderBackend::Ffmpeg,
+            encode: laqta_domain::record::EncodeOptions::default(),
         }
     }
 

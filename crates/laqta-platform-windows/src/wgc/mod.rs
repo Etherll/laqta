@@ -46,6 +46,8 @@ const NO_CUSTOM_ARGS: &str = "custom FFmpeg arguments need FFmpeg";
 const SYSTEM_SOUND_ONLY: &str = "the native recorder records system sound only; use FFmpeg for microphones";
 #[cfg(windows)]
 const SYSTEM_SOUND_FORMAT: &str = "the native recorder records 48 kHz stereo system sound only";
+#[cfg(windows)]
+const NO_ENCODE_OPTIONS: &str = "the native recorder has no encode options beyond the defaults; use FFmpeg for these";
 
 /// Maps a Windows error to a port failure that names the step that failed.
 #[cfg(windows)]
@@ -146,6 +148,9 @@ fn check(spec: &RecordSpec) -> Result<(), PortError> {
     }
     if !spec.custom_args.trim().is_empty() {
         return Err(PortError::Unsupported(NO_CUSTOM_ARGS.into()));
+    }
+    if pure::declines(&spec.encode) {
+        return Err(PortError::Unsupported(NO_ENCODE_OPTIONS.into()));
     }
     Ok(())
 }

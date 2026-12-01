@@ -14,17 +14,20 @@
 //! opens (a portal dialog nobody answers) cancels that step instead of waiting for it.
 
 mod drive;
+mod fit;
+mod notices;
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_channel::mpsc;
 use futures_lite::{FutureExt, StreamExt, future};
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::{AudioDevice, RecordSpec};
+use laqta_domain::record::{AudioDevice, RecordSpec, VideoCodec};
 use laqta_domain::workflow::{TaskSettings, ToastOptions};
 use laqta_ports::{AppError, PortError, RecordingHandle, TaskEvent, TaskId, Toast};
 
@@ -65,23 +68,54 @@ pub(crate) enum Control {
 pub(crate) struct ActiveRecording {
     id: TaskId,
     control: mpsc::UnboundedSender<Control>,
+    /// Whether a stop was asked for. The driver can be busy (a pause) and read it later.
+    stopping: bool,
+}
+
+impl ActiveRecording {
+    fn send(&mut self, control: Control) {
+        self.stopping |= matches!(control, Control::Stop);
+        let _ = self.control.unbounded_send(control);
+    }
+}
+
+/// A stopped recording that is being finished. It outlives the slot: the next recording can start before the file of
+/// this one is a task.
+struct Finishing<'a>(&'a AtomicUsize);
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A started recording, handed to its driver.
 struct Live {
     handle: Box<dyn RecordingHandle>,
     output: PathBuf,
+    /// The codec the user chose for this recording (the GIF codec for a GIF). A fit re-encodes to its format.
+    codec: VideoCodec,
     commands: mpsc::UnboundedReceiver<Control>,
     /// The settings the file goes to Task with. They are the ones the start action ran with.
     ts: TaskSettings,
     /// Stop after this many seconds of recording (0 = until stopped).
     fixed_secs: u32,
+    /// The encoder the user chose did not run, and the software one records.
+    encoder_fell_back: bool,
 }
 
 impl App {
     /// Whether a recording is running, or starting (its area is being chosen, or it is counting down).
     pub fn is_recording(&self) -> bool {
         self.slot().is_some()
+    }
+
+    /// Whether a recording was asked to stop and its file is still being made (an animation converted, a fit to a
+    /// size), or is not a task yet.
+    pub fn is_finishing_recording(&self) -> bool {
+        // In this order: the driver counts itself before it frees the slot.
+        let stopping = self.slot().as_ref().is_some_and(|active| active.stopping);
+        stopping || self.finishing_recordings.load(Ordering::SeqCst) > 0
     }
 
     /// Pauses the current recording, if any.
@@ -146,12 +180,12 @@ impl App {
     /// stop, and `None` comes back.
     fn claim(&self, control: mpsc::UnboundedSender<Control>) -> Option<TaskId> {
         let mut slot = self.slot();
-        if let Some(active) = slot.as_ref() {
-            let _ = active.control.unbounded_send(Control::Stop);
+        if let Some(active) = slot.as_mut() {
+            active.send(Control::Stop);
             return None;
         }
         let id = self.task.next_id();
-        *slot = Some(ActiveRecording { id, control });
+        *slot = Some(ActiveRecording { id, control, stopping: false });
         Some(id)
     }
 
@@ -194,6 +228,7 @@ impl App {
             camera: ts.recording.camera.enabled.then(|| ts.recording.camera.clone()),
             gif_max_width: ts.recording.gif_max_width,
             backend: ts.recording.backend,
+            encode: ts.recording.encode,
         };
         let Some(prepared) = unless_stopped(&mut commands, self.ports.media.prepare(spec.clone())).await else {
             return Ok(None);
@@ -213,6 +248,11 @@ impl App {
         if stop_requested(&mut commands) {
             return Ok(None);
         }
+        // The encoder is found before the countdown, so a probe never delays the first frame.
+        spec.area = rect;
+        let Some(probed) = self.probe_encoder(&mut commands, &spec).await else {
+            return Ok(None);
+        };
         for seconds_left in (1..=ts.recording.countdown_secs).rev() {
             self.emit(TaskEvent::RecordingCountdown { id, seconds_left, area: rect });
             self.ports.clock.sleep(SECOND).await;
@@ -225,7 +265,8 @@ impl App {
         self.emit(TaskEvent::RecordingStarted { id, area: rect, show_border: ts.recording.show_border });
         // The output is prepared before the stream opens, so no error path below drops an open stream.
         let dir = self.settings.get().screenshots_dir_for(&ts);
-        let output = self.task.recording_output(&ts, &dir, (rect.width, rect.height), codec.extension()).await?;
+        let output =
+            self.task.recording_output(&ts, &dir, (rect.width, rect.height), codec.file_extension(ts.recording.encode.container)).await?;
         if let Some(folder) = output.parent() {
             files::create_dir_all(self.ports.spawner.as_ref(), folder.to_path_buf())
                 .await
@@ -255,10 +296,24 @@ impl App {
             return Ok(None);
         };
         let (devices, input, clipped) = opened?;
+        // A clipped area is asked again, at the size that is recorded.
+        let answer = match clipped {
+            Some(part) => {
+                spec.area = part;
+                match self.probe_encoder(&mut commands, &spec).await {
+                    Some(answer) => answer,
+                    None => {
+                        self.ports.spawner.run_blocking(Box::new(move || drop(input))).await;
+                        return Ok(None);
+                    }
+                }
+            }
+            None => probed,
+        };
         // Nothing is written to `output` until the encoder starts, so a clipped area names its file again
         // from the size that is recorded (`%width`, `%height`).
         let output = match clipped {
-            Some(part) => match self.clipped_output(&ts, &dir, part, codec.extension()).await {
+            Some(part) => match self.clipped_output(&ts, &dir, part, codec.file_extension(ts.recording.encode.container)).await {
                 Ok(path) => path,
                 Err(error) => {
                     self.ports.spawner.run_blocking(Box::new(move || drop(input))).await;
@@ -285,7 +340,8 @@ impl App {
             self.ports.spawner.run_blocking(Box::new(move || drop(input))).await;
             return Ok(None);
         }
-        spec.area = rect;
+        let encoder_fell_back = !ts.recording.encode.auto_hardware && matches!(answer, Err(PortError::Unsupported(_)));
+        spec.codec = self.settle_encoder(id, &ts, codec, answer);
         spec.audio = devices;
         spec.camera = self.camera(&ts).await;
         let handle = self.ports.media.start(input, spec, output.clone()).await.map_err(AppError::from)?;
@@ -296,7 +352,41 @@ impl App {
         }
         *self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner) = Some(rect);
         let fixed_secs = ts.recording.fixed_duration_secs;
-        Ok(Some(Live { handle, output, commands, ts, fixed_secs }))
+        Ok(Some(Live { handle, output, codec, commands, ts, fixed_secs, encoder_fell_back }))
+    }
+
+    /// The encoder `spec` records with, as `Media::pick_encoder` answers. A codec with no hardware candidate is not
+    /// asked. `None` means a stop arrived while the probe ran.
+    async fn probe_encoder(
+        &self,
+        commands: &mut mpsc::UnboundedReceiver<Control>,
+        spec: &RecordSpec,
+    ) -> Option<Result<VideoCodec, PortError>> {
+        let candidates = spec.codec.encoder_candidates(spec.encode.auto_hardware);
+        if candidates.is_empty() {
+            return Some(Ok(spec.codec));
+        }
+        unless_stopped(commands, self.ports.media.pick_encoder(candidates, spec.clone())).await
+    }
+
+    /// The encoder the recording starts with, from the probe's answer. A hardware encoder that cannot run falls back to
+    /// its software sibling: an explicit choice says so with a StepFailed, an automatic one falls back silently. Any
+    /// other probe failure keeps an explicit choice and falls back for an automatic one.
+    fn settle_encoder(&self, id: TaskId, ts: &TaskSettings, codec: VideoCodec, answer: Result<VideoCodec, PortError>) -> VideoCodec {
+        let auto = ts.recording.encode.auto_hardware;
+        match answer {
+            Ok(encoder) => encoder,
+            Err(PortError::Unsupported(_)) => {
+                if !auto {
+                    self.emit(TaskEvent::StepFailed { id, step: notices::ENCODER_STEP, reason: notices::ENCODER_FALLBACK.to_owned() });
+                }
+                codec.software()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "recording: the encoder could not be checked");
+                if auto { codec.software() } else { codec }
+            }
+        }
     }
 
     /// The area to record: a drawn one, the active window's rectangle, the custom region, or the last recording's.
@@ -380,8 +470,8 @@ impl App {
 
     /// Sends a control command to the recording, if one runs. Its driver does the work.
     fn send_control(&self, control: Control) {
-        if let Some(active) = self.slot().as_ref() {
-            let _ = active.control.unbounded_send(control);
+        if let Some(active) = self.slot().as_mut() {
+            active.send(control);
         }
     }
 
@@ -399,6 +489,22 @@ impl App {
 
     fn emit(&self, event: TaskEvent) {
         self.task.emit(event);
+    }
+
+    /// Counts a stopped recording as being finished until the guard is dropped, which a panic does too.
+    fn finishing(&self) -> Finishing<'_> {
+        self.finishing_recordings.fetch_add(1, Ordering::SeqCst);
+        Finishing(&self.finishing_recordings)
+    }
+
+    /// A toast about a recording that was made, but not the way the settings ask. It stays at least six seconds: the
+    /// toast of the finished file comes over it.
+    fn show_notice(&self, title: &str, body: &str, options: &ToastOptions) {
+        let options = ToastOptions { duration_ms: options.duration_ms.max(6000), ..options.clone() };
+        let toast = Toast { title: title.to_owned(), body: body.to_owned(), image: None, path: None, url: None, options };
+        if let Err(error) = self.ports.notifier.toast(toast) {
+            tracing::warn!(%error, "recording: the notice was not shown");
+        }
     }
 
     /// Reports the recording `id` as failed: the event, and a toast unless the user cancelled it. The toast names

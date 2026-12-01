@@ -506,7 +506,12 @@ pub struct UiServices {
     /// `true` while the shortcut recorder listens: the global shortcuts do nothing then, so pressing
     /// a key that is already a shortcut records it instead of running it (as ShareX does).
     pub hold_hotkeys: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Whether a hardware encoder works on this machine, for the Recording page. `None` when that
+    /// can't be found out (no FFmpeg yet).
+    pub encoder_works: EncoderWorks,
 }
+
+pub type EncoderWorks = Arc<dyn Fn(laqta_domain::record::VideoCodec) -> laqta_ports::BoxFuture<'static, Option<bool>> + Send + Sync>;
 
 /// The outcome of the last global-hotkey registration.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -9,6 +9,7 @@ use futures_lite::{StreamExt, future};
 use laqta_ports::{AppError, TaskEvent, TaskId};
 
 use super::{Control, Live, SECOND};
+use super::{fit, notices};
 use crate::dispatcher::App;
 use crate::files;
 use crate::task::{TaskJob, UploadSource};
@@ -87,13 +88,25 @@ async fn drive(app: &Arc<App>, id: TaskId, mut live: Live) {
 
 /// Finishes the file, reports it and hands it to Task with the settings the recording started with.
 async fn stop_recording(app: &App, id: TaskId, live: Live) {
-    let Live { handle, output, ts, .. } = live;
+    let Live { handle, output, ts, codec, encoder_fell_back, .. } = live;
+    // Held until the file is a task, so a quit in between waits for it.
+    let _finishing = app.finishing();
     // Finishing a GIF, WebP or APNG converts the whole recording and takes a while, so say so before it starts.
     app.emit(TaskEvent::RecordingFinishing { id });
     match handle.stop().await {
         Ok(path) => {
+            // The fit runs before the slot is freed: the file is final once it is, and only then is it reported.
+            let unfitted = fit::fit_to_target(app, &ts, codec, &path).await;
             app.release(id);
             app.emit(TaskEvent::RecordingStopped { id, path: path.clone() });
+            // Shown now and not at the start, where the notice would be in the picture.
+            if encoder_fell_back {
+                app.show_notice(notices::ENCODER_TITLE, notices::ENCODER_FALLBACK, &ts.general.toast);
+            }
+            if let Some(reason) = unfitted {
+                app.emit(TaskEvent::StepFailed { id, step: notices::FIT_STEP, reason: reason.to_owned() });
+                app.show_notice(notices::FIT_TITLE, reason, &ts.general.toast);
+            }
             app.task.submit(TaskJob::Upload { source: UploadSource::SavedFile(path), settings: ts });
         }
         Err(error) => {

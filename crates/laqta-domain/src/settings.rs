@@ -65,6 +65,20 @@ pub mod limits {
     pub const RETRIES: (u32, u32) = (0, 10);
     /// Constant rate factor of x264 and friends.
     pub const CRF: (u32, u32) = (0, 63);
+    /// Video bitrate, in kbit/s.
+    pub const BITRATE_KBPS: (u32, u32) = (100, 200_000);
+    /// Height limit of a recording, in pixels (0: no limit).
+    pub const MAX_HEIGHT: (u32, u32) = (144, 4_320);
+    /// Seconds between keyframes (0: the encoder's choice).
+    pub const KEYFRAME_SECS: (u32, u32) = (0, 60);
+    /// Sound bitrate, in kbit/s.
+    pub const AUDIO_KBPS: (u32, u32) = (32, 320);
+    /// Colours in a GIF.
+    pub const GIF_COLORS: (u32, u32) = (4, 256);
+    /// WebP quality, in percent.
+    pub const WEBP_QUALITY: (u32, u32) = (1, 100);
+    /// Size a finished recording is made to fit, in megabytes (0: off).
+    pub const TARGET_SIZE_MB: (u32, u32) = (1, 100_000);
     /// Scrolling capture: frames, wheel notches per step, and the wait between steps in milliseconds.
     pub const SCROLL_FRAMES: (u32, u32) = (2, 500);
     pub const SCROLL_AMOUNT: (u32, u32) = (1, 50);

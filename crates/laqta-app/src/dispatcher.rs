@@ -123,6 +123,8 @@ pub struct App {
     last_region: std::sync::Mutex<Option<(Vec<PhysRect>, Option<HoverTarget>)>>,
     /// The recording that is starting or running (one at a time). Its driver clears it when the recording ends.
     pub(crate) recording: std::sync::Mutex<Option<ActiveRecording>>,
+    /// How many stopped recordings have a file that is being made or is not a task yet.
+    pub(crate) finishing_recordings: std::sync::atomic::AtomicUsize,
     /// The area of the last recording, for `StartScreenRecorder`.
     pub(crate) last_recording_area: std::sync::Mutex<Option<PhysRect>>,
     /// The running auto capture's stop flag.
@@ -159,6 +161,7 @@ impl App {
             task,
             last_region: std::sync::Mutex::new(None),
             recording: std::sync::Mutex::new(None),
+            finishing_recordings: 0.into(),
             last_recording_area: std::sync::Mutex::new(None),
             auto_capture: std::sync::Mutex::new(None),
             watches: std::sync::Mutex::new(Vec::new()),

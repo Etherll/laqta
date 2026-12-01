@@ -193,6 +193,7 @@ pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
         free_print_screen: None,
         record_keys: None,
         hold_hotkeys: Arc::new(|_| {}),
+        encoder_works: Arc::new(|_| Box::pin(async { None })),
         app: App::new(ports, settings),
         history: None,
         shell,

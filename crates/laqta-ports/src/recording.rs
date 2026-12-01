@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use laqta_domain::Bitmap;
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::{AudioDevice, Quality, RecordSpec, VideoCodec};
+use laqta_domain::record::{AudioDevice, FitPlan, Quality, RecordSpec, VideoCodec};
 
 use crate::{BoxFuture, PortError};
 
@@ -149,6 +149,10 @@ pub struct TranscodeSpec {
     /// Extract one frame (thumbnail) at `start_secs` instead of converting.
     pub single_frame: bool,
     pub extra_args: String,
+    /// Mix the sound down to one channel.
+    pub audio_mono: bool,
+    /// Encode to this plan's bitrates and height instead of `quality` and `width`.
+    pub fit: Option<FitPlan>,
 }
 
 pub trait Media: Send + Sync {
@@ -162,4 +166,10 @@ pub trait Media: Send + Sync {
     -> BoxFuture<'_, Result<Box<dyn RecordingHandle>, PortError>>;
     fn transcode(&self, input: &Path, output: &Path, spec: TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>>;
     fn probe(&self, input: &Path) -> BoxFuture<'_, Result<MediaInfo, PortError>>;
+    /// The first of `candidates` that this machine can record `spec` with. A recorder with an encoder of its own takes
+    /// none of them and answers `spec.codec`. `Unsupported` when none can; any other error means it could not be
+    /// found out.
+    fn pick_encoder(&self, _candidates: Vec<VideoCodec>, _spec: RecordSpec) -> BoxFuture<'_, Result<VideoCodec, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("this recorder has no encoders to choose from".into())) })
+    }
 }

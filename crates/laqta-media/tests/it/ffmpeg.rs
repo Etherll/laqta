@@ -10,7 +10,7 @@ use futures_lite::future::block_on;
 use laqta_domain::Bitmap;
 use laqta_domain::PixelFormat;
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::{Quality, RecordSpec, VideoCodec};
+use laqta_domain::record::{FitPlan, Quality, RecordSpec, VideoCodec};
 use laqta_media::{FfmpegMedia, argv, find_ffmpeg};
 use laqta_ports::PortError;
 #[cfg(unix)]
@@ -166,6 +166,7 @@ fn spec(codec: VideoCodec, fps: u32) -> RecordSpec {
         camera: None,
         gif_max_width: 0,
         backend: laqta_domain::record::RecorderBackend::Ffmpeg,
+        encode: laqta_domain::record::EncodeOptions::default(),
     }
 }
 
@@ -294,7 +295,20 @@ fn raw_frames_and_pcm_sound_are_recorded_together_across_a_pause() {
     let Some(media) = media(dir.path()) else { return };
     // Long stretches, as below: a pause or stop that comes while the encoder is behind cuts what it
     // has not written yet, and a slow machine is a second behind.
-    record_sound_across_a_pause(&media, dir.path(), Duration::from_secs(3));
+    record_sound_across_a_pause(&media, dir.path(), &spec(VideoCodec::X264, 30), Duration::from_secs(3));
+}
+
+/// Dropped frames must not cost time: each stretch keeps its length, and the sound stays whole.
+#[cfg(unix)]
+#[test]
+fn skipping_unchanged_frames_keeps_both_stretches_and_the_sound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let Some(media) = media(dir.path()) else { return };
+    let mut spec = spec(VideoCodec::X264, 30);
+    spec.encode.skip_unchanged = true;
+    spec.encode.keyframe_secs = 1;
+    let lasted = record_sound_across_a_pause(&media, dir.path(), &spec, Duration::from_secs(3));
+    assert_lasts(lasted, 6.0, 1.0);
 }
 
 /// FFmpeg takes about half a second to start on macOS. The recording must come out whole however
@@ -311,18 +325,18 @@ fn sound_is_whole_when_ffmpeg_is_slow_to_start() {
     let media = FfmpegMedia::new(laqta_media::FfmpegPaths { ffmpeg: slow, ffprobe: paths.ffprobe }, dir.path().join("work"));
     // Long stretches: a stop that comes while the frames from the wait are still being written
     // cuts them, which is not what this test is about.
-    record_sound_across_a_pause(&media, dir.path(), Duration::from_secs(3));
+    record_sound_across_a_pause(&media, dir.path(), &spec(VideoCodec::X264, 30), Duration::from_secs(3));
 }
 
 /// Records two stretches of `stretch` with a pause between, and expects a file of both.
 #[cfg(unix)]
-fn record_sound_across_a_pause(media: &FfmpegMedia, dir: &Path, stretch: Duration) {
+fn record_sound_across_a_pause(media: &FfmpegMedia, dir: &Path, spec: &RecordSpec, stretch: Duration) -> f64 {
     let output = dir.join("sound.mp4");
     let input = RecordingInput {
         video: VideoSource::Frames(Box::new(PacedFrames::new(30, None))),
         audio: vec![AudioInput::Pcm(Box::new(Tone { started: None, sent: 0, stopped: false }))],
     };
-    let mut recording = block_on(media.start(input, spec(VideoCodec::X264, 30), output.clone())).expect("start");
+    let mut recording = block_on(media.start(input, spec.clone(), output.clone())).expect("start");
     thread::sleep(stretch);
     block_on(recording.pause()).expect("pause");
     thread::sleep(Duration::from_millis(300));
@@ -344,6 +358,7 @@ fn record_sound_across_a_pause(media: &FfmpegMedia, dir: &Path, stretch: Duratio
     let expected = stretch.as_secs_f64() * 2.0;
     assert!((info.duration_secs - expected).abs() <= expected * 0.3, "expected {expected} +/- 30%, got {}: {streams}", info.duration_secs);
     assert!(!dir.join("work").read_dir().is_ok_and(|mut entries| entries.next().is_some()), "the session folder is gone");
+    info.duration_secs
 }
 
 /// Silence that records when it was stopped.
@@ -535,6 +550,131 @@ fn webp_and_apng_are_converted_through_a_temporary_name() {
         let codec_name = probe(&media, &output).video_codec;
         assert!(codec_name.contains(expected), "{name}: {codec_name}");
         assert!(!dir.path().join(format!("{name}.part")).exists());
+    }
+}
+
+/// C6: an x264 fit transcode of a 10 s clip lands at or under 110% of its target size.
+#[test]
+fn x264_fit_transcode_of_a_10_second_clip_lands_within_110_percent_of_target() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let Some(media) = media(dir.path()) else { return };
+    let source = dir.path().join("clip.mp4");
+    let made = Command::new(&media.paths().ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-b:v",
+            "4000k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&source)
+        .status()
+        .expect("run ffmpeg");
+    assert!(made.success(), "making the clip failed");
+    let target_bytes: u64 = 1_000_000;
+    let audio_kbps = 96;
+    // 1 MB over 10 s is 800 kbps in all; the audio takes its share.
+    let video_kbps = (target_bytes * 8 / 10 / 1000) as u32 - audio_kbps;
+    let fit = TranscodeSpec {
+        codec: Some(VideoCodec::X264),
+        fit: Some(FitPlan { video_kbps, audio_kbps, height: None }),
+        ..TranscodeSpec::default()
+    };
+    let output = dir.path().join("fit.mp4");
+    block_on(media.transcode(&source, &output, fit)).expect("fit transcode");
+    let size = std::fs::metadata(&output).expect("the fitted file").len();
+    assert!(size as f64 <= target_bytes as f64 * 1.1, "{size} bytes for a target of {target_bytes}");
+}
+
+/// Each hardware encoder that works here records a file of its own format, with every option it can meet. One
+/// that does not work is skipped, so this proves VideoToolbox on a Mac and VA-API or NVENC on a PC.
+#[test]
+fn every_hardware_encoder_that_works_records() {
+    use laqta_domain::record::{EncodeOptions, Quality, QualityLevel, VideoFormat};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let Some(media) = media(dir.path()) else { return };
+    let options = [
+        (Quality::Level(QualityLevel::Balanced), EncodeOptions::default()),
+        (Quality::Bitrate(3000), EncodeOptions { max_height: 240, keyframe_secs: 1, skip_unchanged: true, ..EncodeOptions::default() }),
+        (Quality::Level(QualityLevel::Best), EncodeOptions { sharp_text: true, ..EncodeOptions::default() }),
+    ];
+    for codec in VideoCodec::ALL.into_iter().filter(|codec| codec.vendor().is_some()) {
+        for (quality, encode) in options {
+            let mut spec = spec(codec, 30);
+            (spec.area.width, spec.area.height) = (640, 360);
+            (spec.quality, spec.encode) = (quality, encode);
+            let Ok(picked) = block_on(media.pick_encoder(vec![codec], spec.clone())) else {
+                eprintln!("skipped: {codec:?} with {quality:?} does not work here");
+                continue;
+            };
+            assert_eq!(picked, codec);
+            let output = dir.path().join(format!("{codec:?}-{}.mp4", encode.max_height));
+            let frames = PacedFrames { size: (640, 360), fps: 30, left: Some(30), frame: 0, due: None };
+            let recording = block_on(media.start(input(frames), spec, output.clone())).expect("start");
+            thread::sleep(Duration::from_millis(1800));
+            block_on(recording.stop()).unwrap_or_else(|err| panic!("{codec:?} {quality:?}: {err}"));
+            let info = probe(&media, &output);
+            let wanted = match codec.format() {
+                Some(VideoFormat::Hevc) => "hevc",
+                Some(VideoFormat::Av1) => "av1",
+                _ => "h264",
+            };
+            assert_eq!(info.video_codec, wanted, "{codec:?}");
+            assert_eq!(info.height, if encode.max_height == 0 { 360 } else { encode.max_height }, "{codec:?}");
+            assert_lasts(info.duration_secs, 1.0, 0.6);
+            eprintln!("recorded: {codec:?} with {quality:?}");
+        }
+    }
+}
+
+/// Every format a recording can have fits a size it can reach, and leaves no pass logs behind.
+#[test]
+fn every_software_format_fits_a_target() {
+    for codec in [VideoCodec::X264, VideoCodec::X265, VideoCodec::Av1, VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Xvid] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let Some(media) = media(dir.path()) else { return };
+        let folder = dir.path().join("with space");
+        std::fs::create_dir(&folder).expect("folder");
+        let source = folder.join(format!("clip.{}", codec.extension()));
+        let made = Command::new(&media.paths().ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=5"])
+            .args(["-f", "lavfi", "-i", "sine=duration=5", "-b:v", "6000k"])
+            .arg(&source)
+            .status()
+            .expect("run ffmpeg");
+        assert!(made.success(), "{codec:?}: making the clip failed");
+        let fit = TranscodeSpec {
+            codec: Some(codec),
+            fit: Some(FitPlan { video_kbps: 900, audio_kbps: 64, height: Some(240) }),
+            ..TranscodeSpec::default()
+        };
+        let output = folder.join(format!("fit.{}", codec.extension()));
+        block_on(media.transcode(&source, &output, fit)).unwrap_or_else(|err| panic!("{codec:?}: {err}"));
+        let info = probe(&media, &output);
+        assert_eq!(info.height, 240, "{codec:?}");
+        assert!(info.audio_codec.is_some(), "{codec:?} keeps its sound");
+        let target = 964 * 125 * 5;
+        // One pass lands wide on a clip this short; the session then tries a lower bitrate.
+        let slack = if matches!(codec, VideoCodec::Av1 | VideoCodec::Xvid) { 16 } else { 12 };
+        assert!(info.size_bytes < target * slack / 10, "{codec:?}: {} bytes for {target}", info.size_bytes);
+        assert_eq!(std::fs::read_dir(&folder).expect("list").count(), 2, "{codec:?} left a pass log");
     }
 }
 

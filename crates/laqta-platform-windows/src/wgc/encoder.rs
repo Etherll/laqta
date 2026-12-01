@@ -17,13 +17,12 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::PCWSTR;
 
-use super::failed;
+use super::{failed, pure};
 
 /// The audio the native recorder writes: 48 kHz stereo.
 pub(crate) const AUDIO_RATE: u32 = 48_000;
 pub(crate) const AUDIO_CHANNELS: u16 = 2;
-/// AAC at 160 kbit/s, in bytes per second.
-const AAC_BYTES_PER_SECOND: u32 = 20_000;
+const AAC_BYTES_PER_SECOND: u32 = pure::AUDIO_KBPS * 1000 / 8;
 
 /// An open sink writer with its video stream and, when recording sound, its AAC stream. It is created,
 /// written and finished on the recording threads, all in the multithreaded apartment.
@@ -162,7 +161,7 @@ fn describe_video(media: &IMFMediaType, width: u32, height: u32, fps: u32) -> wi
     Ok(())
 }
 
-/// The AAC output type (160 kbit/s) and the 16-bit PCM input type, both 48 kHz stereo.
+/// The AAC output type and the 16-bit PCM input type, both 48 kHz stereo.
 fn audio_types() -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
     let channels = u32::from(AUDIO_CHANNELS);
     let block_align = channels * 2;

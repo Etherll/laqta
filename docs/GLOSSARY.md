@@ -33,7 +33,8 @@ adapter, leverage, locality) follow the deep-module design vocabulary and are no
 | **Watch folders** | The module that watches configured folders and submits a Task for each new file, using that folder's workflow |
 | **Recording session** | The module that owns a recording from region selection to finished file |
 | **ScreenStream** | The port a recording reads from; it opens a **RecordingInput**: video is `Frames` (a frame source Laqta pumps) or `Target` (a screen target the recorder may capture itself), and audio is a list of `Device` (an audio device ID and name) or `Pcm` (a PCM source, such as Windows system audio). It uses no FFmpeg vocabulary except the user's custom arguments; `laqta-media` maps it to FFmpeg inputs |
-| **Record spec** | The settings for one recording (`RecordSpec`): area, codec (the container follows from it), frame rate, quality (CRF or bitrate), cursor, audio devices, custom encoder arguments and an optional camera overlay |
+| **Record spec** | The settings for one recording (`RecordSpec`): area, codec (the container follows from it, or is MKV), frame rate, quality (a level, CRF or bitrate), encode options, cursor, audio devices, custom encoder arguments and an optional camera overlay |
+| **Encode options** | How a recording is encoded beyond its codec, frame rate and quality (`EncodeOptions`): automatic hardware, effort, height limit, unchanged frames, container, sound, GIF and WebP numbers, target size |
 | **Media port** | The port that records a ScreenStream to a file and transcodes files. Its first adapter is FFmpeg |
 | **Editor engine** | The module behind every annotation surface: document, tools, undo, effect cache and rendering. The image editor window and the region overlay both host it |
 | **AI use cases** | `App::recognize_text`, `remove_background`, `erase` and `analyze`: one port call each, with the error mapped to `AppError`. The editors and the library call them instead of the ports |

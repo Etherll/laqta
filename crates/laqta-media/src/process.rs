@@ -57,6 +57,8 @@ pub(crate) struct Plan {
     pub(crate) audio: Vec<AudioInputDesc>,
     pub(crate) spec: RecordSpec,
     pub(crate) host: Host,
+    /// The VA-API render node the VAAPI encoders use, for this recording.
+    pub(crate) vaapi_device: String,
 }
 
 /// Refuses a plan this host cannot run, before FFmpeg is spawned. A codec the OS lacks is
@@ -322,7 +324,15 @@ impl Inner {
         let name = format!("seg-{:04}.mkv", self.index);
         let log = self.session.join(format!("seg-{:04}.log", self.index));
         let output = self.session.join(&name);
-        let args = argv::record_args_on(self.plan.host, self.capture, &self.plan.spec, &self.plan.video, &self.plan.audio, &output);
+        let args = argv::record_args_on(
+            self.plan.host,
+            self.capture,
+            &self.plan.vaapi_device,
+            &self.plan.spec,
+            &self.plan.video,
+            &self.plan.audio,
+            &output,
+        );
         let mut child = spawn_ffmpeg(&self.paths.ffmpeg, &args, &log)?;
         let stdin = child.stdin.take();
         let (feeder, stdin) = match self.feed.take() {
@@ -468,7 +478,9 @@ impl Inner {
         fs::write(&list, argv::concat_list(&usable)).map_err(|err| PortError::Failed(format!("write {}: {err}", list.display())))?;
         let animation = self.plan.spec.codec.is_animation();
         let joined = if animation { self.session.join("merged.mkv") } else { self.output.clone() };
-        let concat = argv::concat_args("list.txt", &path_text(&joined), animation.then_some("matroska"));
+        let spec = &self.plan.spec;
+        let codec = (!argv::overrides_video_codec(&spec.custom_args)).then_some(spec.codec);
+        let concat = argv::concat_args("list.txt", &path_text(&joined), animation.then_some("matroska"), codec);
         self.run_step(&concat, "join the segments", self.session.join(&last))?;
         if animation {
             self.convert_animation(&joined)?;
@@ -503,14 +515,8 @@ impl Inner {
         let spec = &self.plan.spec;
         let palette = self.session.join("palette.png");
         let runs = match spec.codec {
-            VideoCodec::Gif => {
-                let scale_to = argv::gif_scale_width(spec);
-                vec![
-                    argv::palette_args(merged, spec.fps, scale_to, &palette),
-                    argv::paletteuse_args(merged, &palette, spec.fps, scale_to, part),
-                ]
-            }
-            codec => vec![argv::animation_args(codec, merged, part)],
+            VideoCodec::Gif => vec![argv::palette_args(merged, spec, &palette), argv::paletteuse_args(merged, &palette, spec, part)],
+            _ => vec![argv::animation_args(spec, merged, part)],
         };
         for args in &runs {
             let output = run_tool(&self.paths.ffmpeg, args, Some(&self.session)).map_err(|err| err.to_string())?;
@@ -1001,8 +1007,15 @@ mod tests {
             camera,
             gif_max_width: 1280,
             backend: laqta_domain::record::RecorderBackend::Ffmpeg,
+            encode: laqta_domain::record::EncodeOptions::default(),
         };
-        Plan { video: VideoInputDesc::RawFrames { width: 64, height: 48, fps: 30 }, audio: Vec::new(), spec, host }
+        Plan {
+            video: VideoInputDesc::RawFrames { width: 64, height: 48, fps: 30 },
+            audio: Vec::new(),
+            spec,
+            host,
+            vaapi_device: argv::VAAPI_DEVICE.to_owned(),
+        }
     }
 
     fn camera(enabled: bool, device: &str) -> Option<CameraOverlay> {

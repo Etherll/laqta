@@ -3,6 +3,7 @@
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use laqta_app::{App, Dispatched, Ports, UploadSource};
 use laqta_domain::settings::{AutoCaptureOptions, SETTINGS_VERSION};
@@ -543,9 +544,65 @@ fn repair_loaded(s: &mut Settings) {
     }
 }
 
+/// Holds a quit while a stopped recording's file is being made, and for a moment after, so Task can record the
+/// file. A second quit ends the wait.
+fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
+    const STEP: Duration = Duration::from_millis(100);
+    const TASK_LIMIT: Duration = Duration::from_secs(10);
+    let asked_again = || !matches!(quit.recv_timeout(STEP), Err(mpsc::RecvTimeoutError::Timeout));
+    if !app.is_finishing_recording() {
+        return;
+    }
+    while app.is_finishing_recording() {
+        if asked_again() {
+            return;
+        }
+    }
+    // The file is a task by now.
+    let deadline = Instant::now() + TASK_LIMIT;
+    while !asked_again() && !app.unfinished_tasks().is_empty() && Instant::now() < deadline {}
+}
+
+/// The recording the encoder check of the settings page asks about: 1280 x 720 at 30 frames a second.
+fn encoder_probe_spec(codec: laqta_domain::record::VideoCodec) -> laqta_domain::record::RecordSpec {
+    use laqta_domain::geometry::PhysRect;
+    use laqta_domain::record::{EncodeOptions, Quality, RecordSpec, RecorderBackend};
+    RecordSpec {
+        area: PhysRect { x: 0, y: 0, width: 1280, height: 720 },
+        codec,
+        fps: 30,
+        quality: Quality::Default,
+        show_cursor: false,
+        audio: Vec::new(),
+        custom_args: String::new(),
+        camera: None,
+        gif_max_width: 0,
+        backend: RecorderBackend::Ffmpeg,
+        encode: EncodeOptions::default(),
+    }
+}
+
+/// Whether each encoder the settings page lists runs here: `Some(true)` when it runs, `Some(false)` when no
+/// encoder does (Unsupported), `None` when the check could not be made.
+fn encoder_works(
+    media: Arc<dyn laqta_ports::Media>,
+) -> Arc<dyn Fn(laqta_domain::record::VideoCodec) -> laqta_ports::BoxFuture<'static, Option<bool>> + Send + Sync> {
+    Arc::new(move |codec: laqta_domain::record::VideoCodec| -> laqta_ports::BoxFuture<'static, Option<bool>> {
+        let media = media.clone();
+        Box::pin(async move {
+            match media.pick_encoder(vec![codec], encoder_probe_spec(codec)).await {
+                Ok(_) => Some(true),
+                Err(laqta_ports::PortError::Unsupported(_)) => Some(false),
+                Err(_) => None,
+            }
+        })
+    })
+}
+
 /// Brings each bounded number of the defaults back inside its `limits` range, so a hand-edited or
 /// imported file cannot hand a reader a value the window would refuse.
 fn clamp_limits(s: &mut Settings) {
+    use laqta_domain::record::Quality;
     use laqta_domain::settings::limits;
     fn clamp(name: &str, value: &mut u32, (min, max): (u32, u32)) {
         let bounded = (*value).clamp(min, max);
@@ -579,6 +636,32 @@ fn clamp_limits(s: &mut Settings) {
     clamp("scrolling.scroll_amount", &mut o.scroll_amount, limits::SCROLL_AMOUNT);
     clamp("scrolling.ignore_top", &mut o.ignore_top, limits::IGNORE_ROWS);
     clamp("scrolling.ignore_bottom", &mut o.ignore_bottom, limits::IGNORE_ROWS);
+    match &mut d.recording.quality {
+        Quality::Bitrate(kbps) => clamp("quality.bitrate", kbps, limits::BITRATE_KBPS),
+        Quality::Crf(crf) => {
+            let mut value = u32::from(*crf);
+            clamp("quality.crf", &mut value, limits::CRF);
+            *crf = u8::try_from(value).unwrap_or(u8::MAX);
+        }
+        _ => {}
+    }
+    let e = &mut d.recording.encode;
+    // Zero means no limit for these two, so only a set number is brought back into range.
+    if e.max_height != 0 {
+        clamp("encode.max_height", &mut e.max_height, limits::MAX_HEIGHT);
+    }
+    if e.target_size_mb != 0 {
+        clamp("encode.target_size_mb", &mut e.target_size_mb, limits::TARGET_SIZE_MB);
+    }
+    clamp("encode.keyframe_secs", &mut e.keyframe_secs, limits::KEYFRAME_SECS);
+    clamp("encode.audio_kbps", &mut e.audio_kbps, limits::AUDIO_KBPS);
+    // The clamp works on u32; the two fields below are narrower, and their bounds fit them.
+    let mut colors = u32::from(e.gif_colors);
+    clamp("encode.gif_colors", &mut colors, limits::GIF_COLORS);
+    e.gif_colors = u16::try_from(colors).unwrap_or(u16::MAX);
+    let mut webp = u32::from(e.webp_quality);
+    clamp("encode.webp_quality", &mut webp, limits::WEBP_QUALITY);
+    e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
 }
 
 /// Saves the settings after `Action::DisableHotkeys` flipped them in memory. False when the save failed: the
@@ -985,6 +1068,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         host: stubs::host_info(),
         codecs: laqta_imaging::Codecs::builtin(),
     };
+    let probe_media = ports.media.clone();
     let app = App::new(ports, settings);
     let (quit_tx, quit_rx) = mpsc::channel::<()>();
     let hotkeys = platform.hotkeys;
@@ -1410,16 +1494,19 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     } else {
         // Quit from any source (tray, IPC, hotkey) reaches the GPUI loop.
         let ui_quit = ui.clone();
+        let finishing = app.clone();
         std::thread::Builder::new()
             .name("laqta-quit".into())
             .spawn(move || {
                 let _ = quit_rx.recv();
+                wait_for_recording(&finishing, &quit_rx);
                 ui_quit.quit();
             })
             .map_err(|e| e.to_string())?;
         let updater = Arc::new(crate::updates::Updater::new(data.clone()));
         let quit_ui = quit_tx.clone();
         let services = UiServices {
+            encoder_works: encoder_works(probe_media),
             hotkey_report: Arc::new(|| hotkey_reports().lock().unwrap_or_else(|e| e.into_inner()).clone()),
             default_settings: Arc::new(default_settings),
             configure_shortcuts: cfg!(target_os = "linux").then(|| {
@@ -1950,5 +2037,35 @@ mod tests {
         assert!(!stored_key_allowed("https://api.example.com.evil.net/v1", saved));
         assert!(!stored_key_allowed("https://api.example.com/v1", ""));
         assert!(!stored_key_allowed("", ""));
+    }
+
+    #[test]
+    fn encoding_numbers_out_of_range_are_brought_back() {
+        use laqta_domain::record::{EncodeOptions, Quality};
+        let mut s = Settings::default();
+        s.defaults.recording.quality = Quality::Bitrate(9_000_000);
+        s.defaults.recording.encode = EncodeOptions {
+            max_height: 10,
+            keyframe_secs: 600,
+            audio_kbps: 9_999,
+            target_size_mb: 900_000,
+            gif_colors: 1,
+            webp_quality: 0,
+            ..EncodeOptions::default()
+        };
+        clamp_limits(&mut s);
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(200_000));
+        assert_eq!((e.max_height, e.keyframe_secs, e.audio_kbps), (144, 60, 320));
+        assert_eq!((e.target_size_mb, e.gif_colors, e.webp_quality), (100_000, 4, 1));
+
+        // Zero is no limit for the height and the target size, so it stays; a Crf above its range is brought back.
+        s.defaults.recording.quality = Quality::Crf(200);
+        s.defaults.recording.encode = EncodeOptions { max_height: 0, target_size_mb: 0, ..EncodeOptions::default() };
+        clamp_limits(&mut s);
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Crf(63));
+        assert_eq!((e.max_height, e.target_size_mb), (0, 0));
+        assert_eq!((e.gif_colors, e.webp_quality), (256, 75));
     }
 }
