@@ -509,7 +509,7 @@ impl PhotoWindow {
     fn layout(&self, window: &Window) -> (f32, f32, f32) {
         let (left, top, room_w, room_h) = self.area(window);
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
-        let z = (self.fit(window) * self.zoom).max(SMALLEST);
+        let z = (self.fit(window) * self.zoom).clamp(SMALLEST, MAX_ZOOM);
         // Centred while there is room, else moved by the pan.
         let origin = |room: f32, size: f32, pan: f32| {
             let free = room - size;
@@ -543,6 +543,8 @@ impl PhotoWindow {
 
     /// Moves the view by `by`, as far as the picture goes.
     fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        // The window or the picture may have changed size since.
+        self.keep_pan(window);
         self.pan = (self.pan.0 - f32::from(by.x), self.pan.1 - f32::from(by.y));
         self.keep_pan(window);
         cx.notify();
@@ -1634,6 +1636,15 @@ mod tests {
                 // Far past the edge, the picture's left side stops at the area's.
                 this.scroll(gpui::point(px(9_000.), px(0.)), window, cx);
                 assert_eq!(this.layout(window).0, this.area(window).0);
+
+                // A pan past the picture's end, as after a crop, doesn't hold the view.
+                this.pan.0 = 9_000.0;
+                let before = this.layout(window).0;
+                this.scroll(gpui::point(px(40.), px(0.)), window, cx);
+                assert_eq!(this.layout(window).0, before + 40.0);
+
+                this.zoom = 400.0;
+                assert_eq!(this.layout(window).2, MAX_ZOOM);
                 this.zoom_to(0.0, None, window, cx);
                 assert_eq!(this.layout(window).2, MIN_ZOOM);
             });
