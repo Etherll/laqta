@@ -87,7 +87,7 @@ const MINIMAL_COMMENT: &str = "Comment=Screen capture, recording and upload";
 
 fn minimal_entry(executable: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Laqta\n{MINIMAL_COMMENT}\nExec={}\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\nCategories=Graphics;Utility;\n",
+        "[Desktop Entry]\nType=Application\nName=Laqta\n{MINIMAL_COMMENT}\nExec={}\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\nCategories=Graphics;Utility;\nStartupWMClass={APP_ID}\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n",
         exec_value(executable, "")
     )
 }
@@ -327,6 +327,7 @@ mod tests {
         assert!(path.ends_with("applications/io.github.etherll.Laqta.desktop"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("/opt/laqta/laqta") && text.contains("NoDisplay=true"), "{text}");
+        assert!(text.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"), "{text}");
         assert!(!ensure_entry(&dir, exe, "", true), "an existing entry is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }

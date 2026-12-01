@@ -261,15 +261,18 @@ const MIME_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 const MIME_TYPES: &str = "application/x-sharex-custom-uploader;application/x-sharex-image-effect;application/x-sharex-backup;";
 
+/// The entry the packages install. The user's own hides it, so it says all that one does.
+const PACKAGED: &str = include_str!("../../../packaging/linux/io.github.etherll.Laqta.desktop");
+
 /// The application's desktop file. `Actions=upload` puts the upload action on the entry; the MIME
 /// types open ShareX's files in Laqta.
 fn desktop_file(executable: &Path) -> String {
-    format!(
-        "[Desktop Entry]\nType=Application\nName=Laqta\nIcon={}\nExec={}\nMimeType={MIME_TYPES}\nActions=upload;\n\n[Desktop Action upload]\nName=Upload with Laqta\nExec={}\n",
-        crate::app_id::APP_ID,
-        exec_value(executable, " %F"),
-        exec_value(executable, " %F"),
-    )
+    let exec = exec_value(executable, " %F");
+    let mut entry = String::new();
+    for line in PACKAGED.lines() {
+        entry.push_str(&if line.starts_with("Exec=") { format!("Exec={exec}\n") } else { format!("{line}\n") });
+    }
+    entry + &format!("MimeType={MIME_TYPES}\nActions=upload;\n\n[Desktop Action upload]\nName=Upload with Laqta\nExec={exec}\n")
 }
 
 /// A KDE service menu for every file type. KDE only lists an executable service menu.
@@ -384,6 +387,8 @@ mod tests {
 
         let desktop = fs::read_to_string(dir.join("share/applications/io.github.etherll.Laqta.desktop")).expect("desktop");
         assert!(desktop.contains("Actions=upload;\n"));
+        assert!(desktop.contains("\nExec=\"/opt/laqta/laqta\" %F\n") && !desktop.contains("/usr/bin/laqta"), "{desktop}");
+        assert!(desktop.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"), "{desktop}");
         assert!(desktop.contains("MimeType=application/x-sharex-custom-uploader;"));
         let mime = fs::read_to_string(dir.join("share/mime/packages/laqta.xml")).expect("mime");
         assert!(mime.contains("<glob pattern=\"*.sxb\"/>"));
