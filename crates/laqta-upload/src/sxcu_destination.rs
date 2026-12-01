@@ -29,6 +29,11 @@ impl SxcuDestination {
         SxcuDestination { id: id.into(), uploader, remembered: Remembered::new(prompt.clone()), prompt, rng }
     }
 
+    /// True when the file says where the response holds the link. An `{outputbox}` shows the response instead.
+    fn expects_link(&self) -> bool {
+        self.uploader.url.as_deref().is_some_and(|url| !url.trim().is_empty() && !url.contains("{outputbox"))
+    }
+
     /// Builds the request, sends it and reads the response.
     async fn exchange(&self, input: &Input<'_>, progress: ProgressCallback) -> Result<UploadResult, UploadError> {
         let own;
@@ -73,7 +78,14 @@ impl Destination for SxcuDestination {
             // A text upload is also the `{input}` of the file; images and files have none.
             let text = (request.kind == UploadKind::Text).then(|| String::from_utf8_lossy(&data).into_owned());
             let input = Input { file_name: &request.file_name, data: &data, mime: &request.mime, text: text.as_deref() };
-            self.exchange(&input, progress).await
+            let result = self.exchange(&input, progress).await?;
+            if result.url.is_none() && self.expects_link() {
+                // An error the service answers with HTTP 200, or a template that doesn't fit the response.
+                self.remembered.forget();
+                let response: String = result.response.trim().chars().take(MAX_ERROR_CHARS).collect();
+                return Err(UploadError::BadResponse(format!("the response has no link: {response}")));
+            }
+            Ok(result)
         })
     }
 }
@@ -160,6 +172,9 @@ fn http_error(error: HttpError) -> UploadError {
         other => UploadError::BadResponse(other.to_string()),
     }
 }
+
+/// How much of a response an error quotes.
+const MAX_ERROR_CHARS: usize = 200;
 
 /// What the id of a user's own uploader starts with.
 const CUSTOM_ID: &str = "custom:";

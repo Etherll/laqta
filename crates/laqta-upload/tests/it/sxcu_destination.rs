@@ -167,15 +167,14 @@ fn pastebin_posts_a_form_and_reads_the_plain_url() {
 }
 
 #[test]
-fn pastebin_reports_an_error_reply_as_no_url() {
+fn pastebin_reports_an_error_reply() {
     let server = Server::start(vec![Canned::ok("Bad API request, invalid api_dev_key")]);
     let destination = destination_for("pastebin", uploader_at("pastebin", &server, "/api/api_post.php"), fake_prompt());
 
-    let result = upload(&destination, text("hi")).unwrap();
+    let error = upload(&destination, text("hi")).unwrap_err();
     server.finish();
 
-    assert_eq!(result.url, None);
-    assert_eq!(result.response, "Bad API request, invalid api_dev_key");
+    assert!(error.to_string().contains("Bad API request, invalid api_dev_key"), "{error}");
 }
 
 #[test]
@@ -361,14 +360,29 @@ fn puush_reads_the_url_from_its_comma_separated_reply() {
     let destination = destination_for("puush", uploader_at("puush", &server, "/api/up"), fake_prompt());
 
     let first = upload(&destination, image(b"PNG")).unwrap();
-    let second = upload(&destination, image(b"PNG")).unwrap();
+    let refused = upload(&destination, image(b"PNG")).unwrap_err();
     let seen = server.finish();
 
     assert_eq!(first.url.as_deref(), Some("https://puush.me/i/abc.png"));
-    assert_eq!(second.url, None);
-    assert_eq!(second.response, "-1");
+    assert!(refused.to_string().ends_with("-1"), "{refused}");
     assert!(contains(&seen[0].body, b"name=\"k\""));
     assert!(contains(&seen[0].body, b"name=\"f\"; filename=\"shot.png\""));
+}
+
+/// The file is online: a deletion template that fails loses only that link.
+#[test]
+fn a_broken_deletion_template_keeps_the_link() {
+    let server = Server::start(vec![Canned::ok(r#"{"link":"https://x.example/a.png"}"#)]);
+    let file =
+        format!(r#"{{"RequestURL": "{}", "Body": "Binary", "URL": "{{json:link}}", "DeletionURL": "{{regex:(}}"}}"#, server.url("/up"));
+    let uploader = CustomUploader::parse(&file).unwrap();
+    let destination = SxcuDestination::new("custom:mine", uploader, fake_prompt(), Arc::new(CountingRng::default()));
+
+    let result = upload(&destination, image(b"PNG")).unwrap();
+    server.finish();
+
+    assert_eq!(result.url.as_deref(), Some("https://x.example/a.png"));
+    assert_eq!(result.deletion_url, None);
 }
 
 #[test]

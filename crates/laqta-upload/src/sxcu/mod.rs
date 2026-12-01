@@ -118,14 +118,8 @@ pub async fn parse_response(
         Some(template) => evaluated(&ctx, template).await?,
         None => non_empty(body.trim()),
     };
-    let thumbnail_url = match template(u.thumbnail_url.as_deref()) {
-        Some(template) => evaluated(&ctx, template).await?,
-        None => None,
-    };
-    let deletion_url = match template(u.deletion_url.as_deref()) {
-        Some(template) => evaluated(&ctx, template).await?,
-        None => None,
-    };
+    let thumbnail_url = optional(&ctx, u.thumbnail_url.as_deref()).await?;
+    let deletion_url = optional(&ctx, u.deletion_url.as_deref()).await?;
     Ok(UploadResult { url, thumbnail_url, deletion_url, response: body })
 }
 
@@ -167,6 +161,19 @@ async fn text_body(
 fn take_content_type(headers: &mut Vec<(String, String)>) -> Option<String> {
     let index = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case("content-type"))?;
     Some(headers.remove(index).1)
+}
+
+/// A thumbnail or deletion link. The file is online by now, so a template that fails loses only this link.
+async fn optional(ctx: &Ctx<'_>, source: Option<&str>) -> Result<Option<String>, UploadError> {
+    let Some(source) = template(source) else { return Ok(None) };
+    match evaluated(ctx, source).await.map_err(UploadError::from) {
+        Err(UploadError::Cancelled) => Err(UploadError::Cancelled),
+        Err(error) => {
+            tracing::warn!(%error, "a link of the response was not read");
+            Ok(None)
+        }
+        Ok(link) => Ok(link),
+    }
 }
 
 /// The error body: the evaluated `ErrorMessage`, or the raw body when there is none or it fails.
