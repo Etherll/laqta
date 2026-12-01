@@ -15,6 +15,7 @@ mod models;
 mod name_counter;
 mod notifier;
 mod ocr;
+mod recover;
 mod requests;
 mod spawner;
 mod stubs;

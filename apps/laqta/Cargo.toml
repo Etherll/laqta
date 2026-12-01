@@ -69,7 +69,7 @@ uuid = { version = "1.29", default-features = false, features = ["v5"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 laqta-platform-macos.workspace = true
-# `gethostname`, for the computer name in file names.
+# `gethostname`, for the computer name in file names, and `kill`, to see whether a process runs.
 libc = "0.2.191"
 # The native view of a GPUI window, for `laqta_platform_macos::cover_screen`.
 raw-window-handle = "0.6"

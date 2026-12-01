@@ -79,7 +79,7 @@ impl LazyMedia {
 
     /// Keeps `paths` as the FFmpeg of `configured`, so its encoder checks are kept with it.
     fn store(&self, configured: &str, paths: FfmpegPaths) -> Arc<FfmpegMedia> {
-        let media = Arc::new(FfmpegMedia::new(paths, self.data.join("recordings-tmp")));
+        let media = Arc::new(FfmpegMedia::new(paths, self.data.join(crate::recover::WORK_DIR)));
         if let Ok(mut g) = self.ready.lock() {
             *g = Some((configured.to_owned(), media.clone()));
         }

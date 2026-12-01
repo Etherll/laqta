@@ -1552,6 +1552,20 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         spawner.spawn(Box::pin(async move { blocking.run_blocking(Box::new(move || app.start_watch_folders())).await }));
     }
 
+    if !args.sandbox {
+        let (app, blocking) = (app.clone(), spawner.clone());
+        let (data, history, notifier, time) = (data.clone(), history.clone(), notifier.clone(), clock.now());
+        spawner.spawn(Box::pin(async move {
+            blocking
+                .run_blocking(Box::new(move || {
+                    let settings = app.settings();
+                    let options = settings.defaults.general.toast.clone();
+                    crate::recover::run(&data, &settings.screenshots_dir, time, history.as_deref(), notifier.as_ref(), options);
+                }))
+                .await;
+        }));
+    }
+
     // Startup requests run in order. `-autoclose` quits once they and the tasks they started are done.
     // Without `-silent`, a plain start opens the main window.
     if startup.is_empty() && !args.silent && !args.autoclose {
