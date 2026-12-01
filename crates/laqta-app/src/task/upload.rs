@@ -89,7 +89,7 @@ impl Job {
             UploadSource::File(path) => {
                 let size = match files::size(self.cx.ports.spawner.as_ref(), path.clone()).await {
                     Ok(size) => size,
-                    Err(error) => return Err(self.fail(AppError::Io(error.to_string()))),
+                    Err(error) => return Err(self.fail_upload(AppError::Io(error.to_string()))),
                 };
                 let name = file_name_of(&path);
                 let kind = kind_for_name(&name);
@@ -104,7 +104,7 @@ impl Job {
             UploadSource::Url(url) => {
                 let (bytes, name, mime) = match self.cx.ports.uploaders.download(&url).await {
                     Ok(downloaded) => downloaded,
-                    Err(error) => return Err(self.fail(AppError::from(error))),
+                    Err(error) => return Err(self.fail_upload(AppError::from(error))),
                 };
                 let kind = kind_for_name(&name);
                 let mime = if mime.is_empty() { mime_for_name(&name).to_owned() } else { mime };
@@ -126,13 +126,15 @@ impl Job {
 
     /// Uploads for an Upload job, then ends the job: `Completed`, or the failure or stop already reported.
     async fn send_job(&self, kind: UploadKind, request: UploadRequest, size: u64, sent: Sent) -> Step {
+        let (name, path) = (sent.name.clone(), sent.path.clone());
         match self.send(kind, request, size, sent, self.settings.after_upload).await {
-            Ok(_) => {
+            Ok(url) => {
+                self.notice("Uploaded", url.clone().unwrap_or(name), path, url);
                 self.complete();
                 Ok(())
             }
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 

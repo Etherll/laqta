@@ -459,7 +459,7 @@ impl Job {
         let (data, bytes) = match output {
             Some(path) => {
                 let answer = files::size(self.cx.ports.spawner.as_ref(), path.clone()).await;
-                let bytes = answer.map_err(|error| self.fail(AppError::Io(error.to_string())))?;
+                let bytes = answer.map_err(|error| self.fail_upload(AppError::Io(error.to_string())))?;
                 (UploadData::Path(path), bytes)
             }
             None => {
@@ -472,7 +472,7 @@ impl Job {
         match self.send(kind, request, bytes, sent, self.settings.after_upload).await {
             Ok(url) => Ok(url),
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 
@@ -483,6 +483,7 @@ impl Job {
         self.checkpoint()?;
         self.cx.counter.fetch_add(1, Ordering::SeqCst);
         let saved = SavedFile { path };
+        self.file = Some(saved.path.clone());
         self.emit(TaskEvent::Saved { id: self.id, path: saved.path.clone() });
         let flags = self.settings.after_capture;
         // One clipboard copy, as for an image: the file wins over its path, the path over its folder.
@@ -515,7 +516,7 @@ impl Job {
         }
         let size = match files::size(self.cx.ports.spawner.as_ref(), saved.path.clone()).await {
             Ok(size) => size,
-            Err(error) => return Err(self.fail(AppError::Io(error.to_string()))),
+            Err(error) => return Err(self.fail_upload(AppError::Io(error.to_string()))),
         };
         let request = UploadRequest {
             file_name: name.clone(),
@@ -527,7 +528,7 @@ impl Job {
         match self.send(kind, request, size, sent, self.settings.after_upload).await {
             Ok(url) => Ok(url),
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 
@@ -850,6 +851,28 @@ impl Job {
         }
         self.cx.reporter.fail(self.id, error);
         Halt
+    }
+
+    /// Reports an upload that ended the job, with a toast: the main window's list is often closed. A declined
+    /// upload is the user's choice, so it shows none.
+    pub(super) fn fail_upload(&self, error: AppError) -> Halt {
+        if !matches!(error, AppError::Cancelled) {
+            let kept = self.file.clone().filter(|_| !self.settings.after_capture.contains(AfterCaptureTasks::DELETE_FILE));
+            self.notice("Upload failed", error.to_string(), kept, None);
+        }
+        self.fail(error)
+    }
+
+    /// A toast with no picture, when toasts are on.
+    pub(super) fn notice(&self, title: &str, body: String, path: Option<PathBuf>, url: Option<String>) {
+        let general = &self.settings.general;
+        if !general.show_toast {
+            return;
+        }
+        let toast = Toast { title: title.to_owned(), body, image: None, path, url, options: general.toast.clone() };
+        if let Err(error) = self.cx.ports.notifier.toast(toast) {
+            tracing::warn!(%error, "the notice was not shown");
+        }
     }
 
     /// The task-completed sound, then `Completed`. Only a job that ran to its last step gets here.
