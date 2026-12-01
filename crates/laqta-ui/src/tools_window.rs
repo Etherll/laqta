@@ -284,6 +284,8 @@ struct ToolsWindow {
     busy: bool,
     /// The output is a failure line, drawn in the danger colour.
     failed: bool,
+    /// What became of the last Save, until the next result.
+    note: Option<SharedString>,
     colour_step: usize,
     /// Network monitor rows: (interface, received/s, sent/s, total received, total sent).
     net: Vec<(String, u64, u64, u64, u64)>,
@@ -304,6 +306,7 @@ impl ToolsWindow {
             output_choice: 0,
             image: None,
             busy: false,
+            note: None,
             failed: false,
             colour_step: 0,
             net: Vec::new(),
@@ -401,6 +404,7 @@ impl ToolsWindow {
 
     fn finish(&mut self, r: Result<(String, Option<Bitmap>), String>, cx: &mut Context<Self>) {
         self.busy = false;
+        self.note = None;
         self.failed = r.is_err();
         match r {
             Ok((text, image)) => {
@@ -904,17 +908,29 @@ impl Render for ToolsWindow {
             if self.kind == ToolKind::IndexFolder {
                 let out = self.output.clone();
                 let ext = ["txt", "html", "json", "xml"].get(self.output_choice).copied().unwrap_or("txt");
-                actions.push(widgets::FooterAction::new("save", "Save…", Pill::Default, move |_, _, cx| {
-                    let out = out.clone();
-                    cx.background_spawn(async move {
-                        if let Some(f) = rfd::AsyncFileDialog::new().set_file_name(format!("index.{ext}")).save_file().await
-                            && let Err(e) = crate::presenters::output::write_file(f.path(), out.as_bytes())
-                        {
-                            tracing::warn!("index not saved: {e}");
-                        }
-                    })
-                    .detach();
-                }));
+                actions.push(widgets::FooterAction::new(
+                    "save",
+                    "Save…",
+                    Pill::Default,
+                    cx.listener(move |_, _, _, cx| {
+                        let out = out.clone();
+                        let task = cx.background_spawn(async move {
+                            let file = rfd::AsyncFileDialog::new().set_file_name(format!("index.{ext}")).save_file().await?;
+                            Some(match crate::presenters::output::write_file(file.path(), out.as_bytes()) {
+                                Ok(()) => format!("Saved to {}.", file.path().display()),
+                                Err(e) => crate::presenters::notice::failure_line("Couldn't save the index", &e.to_string()),
+                            })
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let Some(said) = task.await else { return };
+                            let _ = this.update(cx, |this, cx| {
+                                this.note = Some(said.into());
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }),
+                ));
             }
         }
         if self.kind == ToolKind::ColorPicker {
@@ -934,7 +950,7 @@ impl Render for ToolsWindow {
             };
             actions.push(action);
         }
-        let note = self.busy.then(|| SharedString::from("Working…"));
+        let note = if self.busy { Some(SharedString::from("Working…")) } else { self.note.clone() };
         let mut page = crate::chrome::rounded(widgets::page(cx), window)
             .child(crate::chrome::TitleBar::new().title(title(self.kind)).flat())
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(body));
