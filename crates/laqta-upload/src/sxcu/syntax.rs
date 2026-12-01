@@ -378,7 +378,7 @@ fn json(args: &[String], response: &Response) -> Result<String, SxcuError> {
     let path = normalize_path(path.trim());
     let parsed = serde_json_path::JsonPath::parse(&path).map_err(|e| SxcuError::Syntax(format!("JSON path `{path}`: {e}")))?;
     Ok(match parsed.query(&document).first() {
-        None => String::new(),
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
         Some(other) => other.to_string(),
     })
@@ -389,15 +389,38 @@ fn response_json(response: &Response) -> Result<Value, SxcuError> {
 }
 
 /// Accepts the RFC 9535 form (`$.data.link`, `$[0]`) and ShareX's dotted form (`data.link`,
-/// `files[0].url`).
+/// `files[0].url`). The dotted form names any member, also one RFC 9535 wants quoted
+/// (`data.direct-url`, `0.url`).
 fn normalize_path(path: &str) -> String {
     if path.starts_with('$') {
-        path.to_string()
-    } else if path.starts_with('[') {
-        format!("${path}")
-    } else {
-        format!("$.{path}")
+        return path.to_string();
     }
+    // A filter or a descendant search: nothing here is a plain member name to quote.
+    if path.contains('?') || path.contains("..") {
+        return if path.starts_with('[') { format!("${path}") } else { format!("$.{path}") };
+    }
+    let plain = |name: &str| name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+    let mut out = String::from("$");
+    let mut rest = path;
+    while !rest.is_empty() {
+        // A bracket part stays as written: an index, a quoted name or a filter.
+        if rest.starts_with('[') {
+            let Some(end) = rest.find(']') else { return format!("{out}{rest}") };
+            out.push_str(&rest[..=end]);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        rest = rest.strip_prefix('.').unwrap_or(rest);
+        let name = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+        if name.is_empty() || name == "*" || plain(name) {
+            out.push('.');
+            out.push_str(name);
+        } else {
+            out.push_str(&format!("['{}']", name.replace('\\', "\\\\").replace('\'', "\\'")));
+        }
+        rest = &rest[name.len()..];
+    }
+    out
 }
 
 /// `{regex:pattern}`, `{regex:pattern|group}` or `{regex:input|pattern|group}`. The text searched is

@@ -160,6 +160,22 @@ fn json_reads_a_path_in_either_form() {
 }
 
 #[test]
+fn json_reads_members_that_are_not_plain_names() {
+    let body = r#"{"data":{"direct-url":"https://d","it's":"https://q"},"0":{"url":"https://z"},"a":[{"b-c":"https://b"}],"none":null}"#;
+    let reply = response(200, "https://h/up", &[], body);
+    for (path, link) in [
+        ("data.direct-url", "https://d"),
+        ("data.it's", "https://q"),
+        ("0.url", "https://z"),
+        ("a[0].b-c", "https://b"),
+        ("a[?@['b-c']]['b-c']", "https://b"),
+    ] {
+        assert_eq!(read_url(&format!("{{json:{path}}}"), &reply).unwrap().as_deref(), Some(link), "{path}");
+    }
+    assert_eq!(read_url("{json:none}", &reply).unwrap(), None, "null is no link, not the word null");
+}
+
+#[test]
 fn json_returns_non_strings_as_json_text() {
     let reply = response(200, "https://h/up", &[], JSON_BODY);
     assert_eq!(read_url("{json:data.count}", &reply).unwrap().as_deref(), Some("3"));
