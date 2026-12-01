@@ -1467,6 +1467,10 @@ impl Render for PhotoWindow {
         let (bx, by) = self.canvas_bounds.get().map(|b| (f32::from(b.origin.x), f32::from(b.origin.y))).unwrap_or((TOOLS_W, head(window)));
         let mut canvas = div().id("photo-canvas").flex_1().relative().overflow_hidden().bg(x.stage).child(measure).on_scroll(cx.listener(
             |this, ev: &gpui::ScrollEvent, window, cx| {
+                // A stroke's points are in the picture: a view that moves under the pointer would draw.
+                if !this.drag.is_empty() {
+                    return;
+                }
                 let m = ev.modifiers;
                 let by = ev.delta.pixel_delta(px(SCROLL_LINE));
                 if m.control || m.platform {
