@@ -25,7 +25,7 @@ use laqta_domain::{Bitmap, Frame};
 use laqta_ports::{AppError, BoxFuture, Spawner, TaskEvent, TaskId, TaskStatus};
 
 use crate::dispatcher::{Ports, SettingsCell};
-use status::{Jobs, Queue, Reporter, Stop};
+use status::{Jobs, Queue, Reporter, Slot, Stop};
 
 /// Capture jobs that may run at once. Further jobs wait in `InQueue`.
 const CAPTURE_SLOTS: usize = 2;
@@ -219,19 +219,21 @@ impl Task {
                 return;
             }
             // The slot is taken and released outside the guarded body (ADR 020). Upload jobs take a slot too.
-            let _slot = capture_slots.acquire().await;
+            let slot = Arc::new(Slot::take(capture_slots).await);
+            let held = Arc::clone(&slot);
             let Some(stop) = jobs.start(id) else { return };
             let reporter = cx.reporter.clone();
             let body = async move {
                 match job {
-                    TaskJob::Capture { image, settings, info } => run::capture(cx, id, image, settings, info, stop).await,
-                    TaskJob::Upload { source, settings } => upload::run(cx, id, source, settings, stop).await,
+                    TaskJob::Capture { image, settings, info } => run::capture(cx, id, image, settings, info, stop, held).await,
+                    TaskJob::Upload { source, settings } => upload::run(cx, id, source, settings, stop, held).await,
                 }
             };
             if let Err(payload) = AssertUnwindSafe(body).catch_unwind().await {
                 reporter.fail(id, AppError::Panic(panic_message(&*payload)));
             }
             jobs.finish(id);
+            drop(slot);
         })
     }
 }

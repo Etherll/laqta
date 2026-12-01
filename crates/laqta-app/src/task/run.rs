@@ -23,7 +23,7 @@ use laqta_ports::{AppError, Clipboard, PortError, TaskEvent, TaskId, TaskStatus,
 
 use super::encode::{self, Encoded, Plan, Prepared};
 use super::save::{self, Outcome, SavedFile};
-use super::status::StopFlag;
+use super::status::{Slot, StopFlag};
 use super::upload::{self, Ended, Sent};
 use super::{CaptureImage, CaptureInfo, Context, compute};
 use crate::files;
@@ -38,11 +38,29 @@ pub(super) struct Halt;
 const QUICK_MENU: [&str; 7] = ["Save and copy", "Save", "Copy", "Upload", "Save and upload", "Annotate", "Cancel"];
 
 /// Runs one Capture job from `Preparing` to its last step.
-pub(super) async fn capture(cx: Context, id: TaskId, input: CaptureImage, settings: TaskSettings, info: CaptureInfo, stop: Arc<StopFlag>) {
+pub(super) async fn capture(
+    cx: Context,
+    id: TaskId,
+    input: CaptureImage,
+    settings: TaskSettings,
+    info: CaptureInfo,
+    stop: Arc<StopFlag>,
+    slot: Arc<Slot>,
+) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
-    let mut job =
-        Job { cx, id, settings, info, stop, file: None, upload_sound: Default::default(), save_error: None, copied: Default::default() };
+    let mut job = Job {
+        cx,
+        id,
+        settings,
+        info,
+        stop,
+        slot,
+        file: None,
+        upload_sound: Default::default(),
+        save_error: None,
+        copied: Default::default(),
+    };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
     // failure that the caller reports (ADR 020), but the file still goes first.
@@ -68,6 +86,7 @@ pub(super) struct Job {
     pub(super) settings: TaskSettings,
     pub(super) info: CaptureInfo,
     pub(super) stop: Arc<StopFlag>,
+    pub(super) slot: Arc<Slot>,
     /// The file this job wrote and later steps use. `DELETE_FILE` removes it when the job ends, whatever the outcome.
     pub(super) file: Option<PathBuf>,
     /// An upload already played the task-completed sound (`play_sound_after_upload`), so the end of
@@ -209,7 +228,7 @@ impl Job {
         }
         self.checkpoint()?;
         let options: Vec<String> = QUICK_MENU.iter().map(|label| (*label).to_owned()).collect();
-        let answer = self.cx.ports.prompt.choose("What to do with this capture?", &options).await;
+        let answer = self.slot.lend(self.cx.ports.prompt.choose("What to do with this capture?", &options)).await;
         match answer.ok().and_then(quick_menu_flags) {
             Some(flags) => {
                 self.settings.after_capture = flags;
@@ -252,7 +271,7 @@ impl Job {
         self.checkpoint()?;
         let flags = self.settings.after_capture.bits();
         let after = self.settings.after_upload.bits();
-        let answer = self.cx.ports.prompt.after_capture(image, flags, after).await;
+        let answer = self.slot.lend(self.cx.ports.prompt.after_capture(image, flags, after)).await;
         match answer {
             Ok((flags, after)) => {
                 self.settings.after_capture = AfterCaptureTasks::from_bits_truncate(flags);
@@ -270,7 +289,7 @@ impl Job {
     /// The annotation editor. The image it returns replaces the capture. A closed editor keeps the original.
     async fn annotate(&self, image: Bitmap) -> Bitmap {
         let kept = image.clone();
-        let answer = self.cx.ports.editor.edit(image).await;
+        let answer = self.slot.lend(self.cx.ports.editor.edit(image)).await;
         match answer {
             Ok(edited) => edited,
             Err(PortError::Cancelled) => kept,
@@ -378,7 +397,7 @@ impl Job {
         let size = (image.width(), image.height());
         let dir = self.settings.screenshots_dir.clone().unwrap_or_default();
         let suggested = dir.join(self.generated_name(encoded.format.extension(), Some(size)));
-        let answer = self.cx.ports.prompt.save_path(&suggested).await;
+        let answer = self.slot.lend(self.cx.ports.prompt.save_path(&suggested)).await;
         let path = match answer {
             Ok(path) => path,
             Err(PortError::Cancelled) => return Ok(None),
@@ -550,7 +569,7 @@ impl Job {
         self.checkpoint()?;
         let destinations = self.cx.ports.uploaders.destination_list();
         let current = self.destination_slot(&kind).clone();
-        let answer = self.cx.ports.prompt.before_upload(name, &destinations, &current).await;
+        let answer = self.slot.lend(self.cx.ports.prompt.before_upload(name, &destinations, &current)).await;
         match answer {
             Ok(id) => {
                 *self.destination_slot(&kind) = id;

@@ -69,6 +69,32 @@ impl Drop for Permit {
     }
 }
 
+/// A job's slot, which it gives up while it waits for the user: an open editor holds up no other capture.
+pub(super) struct Slot {
+    queue: Arc<Queue>,
+    held: Mutex<Option<Permit>>,
+}
+
+impl Slot {
+    pub(super) async fn take(queue: Arc<Queue>) -> Slot {
+        let permit = Arc::clone(&queue).acquire().await;
+        Slot { queue, held: Mutex::new(Some(permit)) }
+    }
+
+    fn hold(&self, permit: Option<Permit>) -> Option<Permit> {
+        std::mem::replace(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner), permit)
+    }
+
+    /// Gives the slot up, waits for `answer`, and takes a slot again.
+    pub(super) async fn lend<T>(&self, answer: impl Future<Output = T>) -> T {
+        drop(self.hold(None));
+        let answer = answer.await;
+        let permit = Arc::clone(&self.queue).acquire().await;
+        drop(self.hold(Some(permit)));
+        answer
+    }
+}
+
 /// Jobs that have not finished, with their stop flags. A job leaves the map when it finishes, or when a
 /// stop request finds it still queued.
 #[derive(Default)]

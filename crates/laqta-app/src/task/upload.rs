@@ -14,7 +14,7 @@ use laqta_domain::workflow::{AfterUploadTasks, TaskSettings};
 use laqta_ports::{AppError, ProgressCallback, TaskEvent, TaskId, TaskStatus, UploadData, UploadKind, UploadRequest, UploadResult};
 
 use super::run::{Halt, Job, Step};
-use super::status::StopFlag;
+use super::status::{Slot, StopFlag};
 use super::{CaptureInfo, Context, UploadSource, save};
 use crate::files;
 
@@ -51,7 +51,7 @@ pub(super) struct Sent {
 }
 
 /// Runs an Upload job. Its statuses follow a capture's: `Preparing`, `Working`, then the last step.
-pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<StopFlag>) {
+pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<StopFlag>, slot: Arc<Slot>) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
     let mut job = Job {
@@ -60,6 +60,7 @@ pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings:
         settings,
         info: CaptureInfo::default(),
         stop,
+        slot,
         file: None,
         upload_sound: Default::default(),
         save_error: None,

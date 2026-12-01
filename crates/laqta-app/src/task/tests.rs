@@ -485,6 +485,41 @@ fn stop_ends_an_upload_in_the_middle() {
     assert!(matches!(last, Some(TaskEvent::StatusChanged { status: laqta_ports::TaskStatus::Stopped, .. })), "{last:?}");
 }
 
+/// An editor that stays open.
+struct OpenEditor;
+
+impl laqta_ports::EditorHost for OpenEditor {
+    fn edit(&self, _: Bitmap) -> BoxFuture<'_, Result<Bitmap, laqta_ports::PortError>> {
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+/// Captures open in the editor don't hold up the next one.
+#[test]
+fn open_editors_hold_up_no_capture() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let settings = settings_in(tmp.path());
+        let mut ports = ports(spawner.clone());
+        Arc::get_mut(&mut ports).unwrap().editor = Arc::new(OpenEditor);
+        let (mut tx, _events) = async_broadcast::broadcast::<TaskEvent>(256);
+        tx.set_overflow(true);
+        let task = Task::new(ports, Arc::new(SettingsCell::new(settings.clone())), Arc::default(), tx);
+
+        let mut annotated = settings.clone();
+        annotated.defaults.after_capture |= AfterCaptureTasks::ANNOTATE_IMAGE;
+        task.submit(frames_job(&annotated));
+        task.submit(frames_job(&annotated));
+        task.submit(frames_job(&settings));
+        let mut jobs: Vec<_> = spawner.take_spawned().into_iter().map(Some).collect();
+        for _ in 0..20 {
+            poll_pass(&mut jobs);
+        }
+        assert_eq!(jobs.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false], "the third one ended");
+    });
+}
+
 /// A stop after the save ends the job at its next checkpoint, and `DELETE_FILE` still removes the file.
 #[test]
 fn delete_file_after_stop() {
