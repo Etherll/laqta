@@ -222,6 +222,11 @@ fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option
         if let Some(height) = spec.fit.as_ref().and_then(|fit| fit.height) {
             filters.push(format!("scale=-2:{height}:flags=lanczos"));
         }
+        // Half-size colour needs even sides: a clip from elsewhere, or a typed width, can be odd.
+        let scaled_even = spec.width.is_some_and(|width| width % 2 == 0) || spec.fit.as_ref().is_some_and(|fit| fit.height.is_some());
+        if !scaled_even {
+            filters.push("crop=trunc(iw/2)*2:trunc(ih/2)*2".to_owned());
+        }
         filters.extend(pixel_filters(codec).into_iter().map(String::from));
         if !filters.is_empty() {
             a.opt("-vf", filters.join(","));
@@ -1650,7 +1655,7 @@ mod tests {
             assert!(!has_tags(&args), "{codec:?}: {args:?}");
             assert!(!video_filters(&args).is_some_and(|vf| vf.contains("bt709")), "{codec:?}: {args:?}");
         }
-        assert_eq!(video_filters(&transcode_to(VideoCodec::Vaapi)), Some("format=nv12,hwupload"));
+        assert_eq!(video_filters(&transcode_to(VideoCodec::Vaapi)), Some("crop=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload"));
         assert!(seq(&transcode_to(VideoCodec::X264), &["-pix_fmt", "yuv420p"]));
     }
 
