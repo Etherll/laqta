@@ -75,6 +75,10 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
     if let Some(s3) = json::sub(root, "AmazonS3Settings") {
         read_s3(s3, &mut out, warnings);
     }
+    read_nextcloud(root, &mut out, warnings);
+    read_smtp(root, &mut out, warnings);
+    read_azure_blob(root, &mut out, warnings);
+    read_backblaze_b2(root, &mut out, warnings);
 
     if let Some(token) = json::sub(root, "BitlyOAuth2Info").and_then(|info| json::text(info, "AccessToken")) {
         let account = HostAccount::new(HostKind::Bitly);
@@ -226,8 +230,7 @@ fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
     set(&mut account, "region", json::text(object, "Region"));
     set(&mut account, "bucket", bucket);
     // ShareX's prefix is a folder. Laqta's goes before the name as written.
-    let folder = json::text(object, "ObjectPrefix").map(|prefix| prefix.trim_matches('/').to_owned());
-    set(&mut account, "path_prefix", folder.filter(|folder| !folder.is_empty()).map(|folder| format!("{folder}/")).as_deref());
+    set(&mut account, "path_prefix", json::text(object, "ObjectPrefix").and_then(folder_prefix).as_deref());
     set(&mut account, "access_key_id", access_key);
     // ShareX uses the custom domain only while `UseCustomCNAME` is on. A file without the switch keeps the domain.
     if json::flag(object, "UseCustomCNAME") == Some(false) {
@@ -247,6 +250,100 @@ fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
         out.secrets.push((account.secret_key("secret_access_key"), plain));
     }
     out.hosts.push(account);
+}
+
+/// ShareX's own-cloud account. It needs a server and a user name.
+fn read_nextcloud(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(url), Some(username)) = (json::text(root, "OwnCloudHost"), json::text(root, "OwnCloudUsername")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::Nextcloud);
+    set(&mut account, "url", Some(url));
+    set(&mut account, "username", Some(username));
+    set(&mut account, "directory", json::text(root, "OwnCloudPath"));
+    if let Some(share) = json::flag(root, "OwnCloudCreateShare") {
+        account.values.insert("share".to_owned(), share.to_string());
+    }
+    if let Some(direct_link) = json::flag(root, "OwnCloudDirectLink") {
+        account.values.insert("direct_link".to_owned(), direct_link.to_string());
+    }
+    let password =
+        json::text(root, "OwnCloudPassword").and_then(|stored| reveal(stored, "the password of the Nextcloud account", warnings));
+    if let Some(plain) = password {
+        out.secrets.push((account.secret_key("app_password"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's e-mail account. It needs a sender, and ShareX's placeholder sender does not count.
+fn read_smtp(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let Some(from) = json::text(root, "EmailFrom").filter(|from| *from != "...@gmail.com") else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::Smtp);
+    set(&mut account, "host", json::text(root, "EmailSmtpServer"));
+    let port = json::number(root, "EmailSmtpPort").filter(|port| (1.0..=65535.0).contains(port)).map(|port| port as u32);
+    if let Some(port) = port {
+        account.values.insert("port".to_owned(), port.to_string());
+    }
+    // Port 465 is implicit TLS. Other ports use STARTTLS, which is the default.
+    if port == Some(465) {
+        account.values.insert("tls".to_owned(), "tls".to_owned());
+    }
+    set(&mut account, "username", Some(from));
+    set(&mut account, "from", Some(from));
+    set(&mut account, "to", json::text(root, "EmailAutomaticSendTo").or_else(|| json::text(root, "EmailLastTo")));
+    set(&mut account, "subject", json::text(root, "EmailDefaultSubject"));
+    let password = json::text(root, "EmailPassword").and_then(|stored| reveal(stored, "the password of the e-mail account", warnings));
+    if let Some(plain) = password {
+        out.secrets.push((account.secret_key("password"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's Azure Blob account. It needs a storage account and a container.
+fn read_azure_blob(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(name), Some(container)) = (json::text(root, "AzureStorageAccountName"), json::text(root, "AzureStorageContainer")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::AzureBlob);
+    set(&mut account, "account", Some(name));
+    set(&mut account, "container", Some(container));
+    set(&mut account, "path_prefix", json::text(root, "AzureStorageUploadPath").and_then(folder_prefix).as_deref());
+    set(&mut account, "public_url_base", json::text(root, "AzureStorageCustomDomain"));
+    let key = json::text(root, "AzureStorageAccountAccessKey")
+        .and_then(|stored| reveal(stored, "the account key of the Azure Blob account", warnings));
+    if let Some(plain) = key {
+        out.secrets.push((account.secret_key("account_key"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's Backblaze B2 account. It needs a key ID and a bucket.
+fn read_backblaze_b2(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(key_id), Some(bucket)) = (json::text(root, "B2ApplicationKeyId"), json::text(root, "B2BucketName")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::BackblazeB2);
+    set(&mut account, "key_id", Some(key_id));
+    set(&mut account, "bucket", Some(bucket));
+    set(&mut account, "path_prefix", json::text(root, "B2UploadPath").and_then(folder_prefix).as_deref());
+    // ShareX uses the custom URL only while `B2UseCustomUrl` is on.
+    if json::flag(root, "B2UseCustomUrl") == Some(true) {
+        set(&mut account, "public_url_base", json::text(root, "B2CustomUrl"));
+    }
+    let key =
+        json::text(root, "B2ApplicationKey").and_then(|stored| reveal(stored, "the application key of the Backblaze B2 account", warnings));
+    if let Some(plain) = key {
+        out.secrets.push((account.secret_key("application_key"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// A folder prefix as Laqta keeps it: the slashes trimmed, then one trailing slash. Blank stays absent.
+fn folder_prefix(prefix: &str) -> Option<String> {
+    let folder = prefix.trim_matches('/');
+    (!folder.is_empty()).then(|| format!("{folder}/"))
 }
 
 fn account(kind: HostKind, values: &[(&str, &str)]) -> HostAccount {

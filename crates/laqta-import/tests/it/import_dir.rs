@@ -346,3 +346,101 @@ fn a_custom_destination_with_an_out_of_range_selection_keeps_the_default() {
     assert_eq!(result.settings.defaults.upload.file_destination, "sxcu:uguu");
     assert!(result.warnings.iter().any(|warning| warning.contains("no custom uploader is selected")), "{:?}", result.warnings);
 }
+
+/// Imports a folder whose only file is `UploadersConfig.json` with this text.
+fn uploaders_only(text: &str) -> ImportResult {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("UploadersConfig.json"), text).unwrap();
+    import_dir(dir.path(), base()).unwrap()
+}
+
+fn host_of(result: &ImportResult, kind: HostKind) -> &HostAccount {
+    result.settings.hosts.iter().find(|host| host.kind == kind).unwrap()
+}
+
+#[test]
+fn a_nextcloud_account_is_imported() {
+    let result = uploaders_only(
+        r#"{"OwnCloudHost": "https://cloud.example.test", "OwnCloudUsername": "erin", "OwnCloudPassword": "nc-pass",
+            "OwnCloudPath": "/Shots", "OwnCloudCreateShare": false, "OwnCloudDirectLink": true}"#,
+    );
+    let account = host_of(&result, HostKind::Nextcloud);
+    assert_eq!(account.get("url"), "https://cloud.example.test");
+    assert_eq!(account.get("username"), "erin");
+    assert_eq!(account.get("directory"), "/Shots");
+    assert_eq!(account.get("share"), "false");
+    assert_eq!(account.get("direct_link"), "true");
+    assert_eq!(result.secrets, [("laqta/nextcloud/app_password".to_owned(), "nc-pass".to_owned())]);
+}
+
+#[test]
+fn an_e_mail_account_is_imported() {
+    let result = uploaders_only(
+        r#"{"EmailSmtpServer": "smtp.example.test", "EmailSmtpPort": 465, "EmailFrom": "erin@example.test", "EmailPassword": "mail-pass",
+            "EmailAutomaticSendTo": "", "EmailLastTo": "last@example.test", "EmailDefaultSubject": "Shot %filename%"}"#,
+    );
+    let account = host_of(&result, HostKind::Smtp);
+    assert_eq!(account.get("host"), "smtp.example.test");
+    assert_eq!(account.get("port"), "465");
+    assert_eq!(account.get("tls"), "tls");
+    assert_eq!(account.get("username"), "erin@example.test");
+    assert_eq!(account.get("from"), "erin@example.test");
+    assert_eq!(account.get("to"), "last@example.test");
+    assert_eq!(account.get("subject"), "Shot %filename%");
+    assert_eq!(result.secrets, [("laqta/email/password".to_owned(), "mail-pass".to_owned())]);
+
+    let result = uploaders_only(
+        r#"{"EmailSmtpPort": 587, "EmailFrom": "erin@example.test", "EmailAutomaticSendTo": "to@example.test", "EmailLastTo": "last@example.test"}"#,
+    );
+    let account = host_of(&result, HostKind::Smtp);
+    assert_eq!(account.get("tls"), "starttls");
+    assert_eq!(account.get("to"), "to@example.test");
+}
+
+#[test]
+fn an_azure_blob_account_is_imported() {
+    let result = uploaders_only(
+        r#"{"AzureStorageAccountName": "shotsacct", "AzureStorageAccountAccessKey": "azure-key", "AzureStorageContainer": "shots",
+            "AzureStorageUploadPath": "/up/%y/", "AzureStorageCustomDomain": "https://cdn.example.test"}"#,
+    );
+    let account = host_of(&result, HostKind::AzureBlob);
+    assert_eq!(account.get("account"), "shotsacct");
+    assert_eq!(account.get("container"), "shots");
+    assert_eq!(account.get("path_prefix"), "up/%y/");
+    assert_eq!(account.get("public_url_base"), "https://cdn.example.test");
+    assert_eq!(result.secrets, [("laqta/azure-blob/account_key".to_owned(), "azure-key".to_owned())]);
+}
+
+#[test]
+fn a_backblaze_b2_account_is_imported() {
+    let result = uploaders_only(
+        r#"{"B2ApplicationKeyId": "0012ab", "B2ApplicationKey": "b2-key", "B2BucketName": "shots", "B2UploadPath": "laqta",
+            "B2UseCustomUrl": true, "B2CustomUrl": "https://b2.example.test"}"#,
+    );
+    let account = host_of(&result, HostKind::BackblazeB2);
+    assert_eq!(account.get("key_id"), "0012ab");
+    assert_eq!(account.get("bucket"), "shots");
+    assert_eq!(account.get("path_prefix"), "laqta/");
+    assert_eq!(account.get("public_url_base"), "https://b2.example.test");
+    assert_eq!(result.secrets, [("laqta/backblaze-b2/application_key".to_owned(), "b2-key".to_owned())]);
+
+    let result = uploaders_only(
+        r#"{"B2ApplicationKeyId": "0012ab", "B2BucketName": "shots", "B2UseCustomUrl": false, "B2CustomUrl": "https://b2.example.test"}"#,
+    );
+    assert_eq!(host_of(&result, HostKind::BackblazeB2).get("public_url_base"), "");
+}
+
+/// ShareX's defaults: the identifying fields are empty, and the e-mail sender is its placeholder.
+#[test]
+fn fresh_sharex_settings_add_none_of_the_new_accounts() {
+    let result = uploaders_only(
+        r#"{"OwnCloudHost": "", "OwnCloudUsername": "", "OwnCloudPath": "/Laqta", "OwnCloudCreateShare": true, "OwnCloudDirectLink": false,
+            "EmailSmtpServer": "smtp.gmail.com", "EmailSmtpPort": 587, "EmailFrom": "...@gmail.com", "EmailPassword": "",
+            "AzureStorageAccountName": "", "AzureStorageContainer": "", "B2ApplicationKeyId": "", "B2BucketName": "", "B2UseCustomUrl": false}"#,
+    );
+    let kinds: Vec<HostKind> = result.settings.hosts.iter().map(|host| host.kind).collect();
+    for kind in [HostKind::Nextcloud, HostKind::Smtp, HostKind::AzureBlob, HostKind::BackblazeB2] {
+        assert!(!kinds.contains(&kind), "{kind:?} must not be imported from defaults");
+    }
+    assert!(result.secrets.is_empty(), "{:?}", result.secrets);
+}
