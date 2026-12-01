@@ -211,6 +211,13 @@ impl Settings {
         moved.extend(clamp_number("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX));
         moved.extend(clamp_number("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX));
         moved.extend(clamp_number("retries", &mut d.upload.retries, limits::RETRIES));
+        const MB: u64 = 1024 * 1024;
+        let most = limits::LARGE_FILE_MB.1;
+        if d.upload.large_file_warning_bytes / MB > u64::from(most) {
+            let was = u32::try_from(d.upload.large_file_warning_bytes / MB).unwrap_or(u32::MAX);
+            d.upload.large_file_warning_bytes = u64::from(most) * MB;
+            moved.push(Adjustment::Number { setting: "large_file_warning_mb", was, now: most });
+        }
         moved.extend(clamp_number("beautify.padding", &mut d.beautify.padding, limits::BEAUTIFY_PADDING));
         moved.extend(clamp_number("beautify.corner_radius", &mut d.beautify.corner_radius, limits::BEAUTIFY_CORNERS));
         moved.extend(clamp_number("beautify.shadow_size", &mut d.beautify.shadow_size, limits::BEAUTIFY_SHADOW));
@@ -697,6 +704,7 @@ mod tests {
         d.image.thumbnail_width = u32::MAX;
         d.image.thumbnail_height = u32::MAX;
         d.upload.retries = u32::MAX;
+        d.upload.large_file_warning_bytes = u64::MAX;
         d.beautify.padding = u32::MAX;
         d.beautify.corner_radius = u32::MAX;
         d.beautify.shadow_size = u32::MAX;
@@ -716,7 +724,8 @@ mod tests {
             webp_quality: u8::MAX,
             ..EncodeOptions::default()
         };
-        assert_eq!(s.bring_into_range().len(), 29);
+        assert_eq!(s.bring_into_range().len(), 30);
+        assert_eq!(s.defaults.upload.large_file_warning_bytes, u64::from(limits::LARGE_FILE_MB.1) * 1024 * 1024);
         let d = &s.defaults;
         let e = &d.recording.encode;
         assert_eq!(

@@ -64,7 +64,8 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     d.general.custom_error_sound = path(&texts.sound_error);
     d.general.toast.duration_ms = bounded(&texts.toast_ms, "Notification time", limits::TOAST_DURATION_MS, 3000)?;
     d.general.toast.fade_ms = bounded(&texts.toast_fade, "Fade time", limits::TOAST_FADE_MS, 0)?;
-    if texts.thumb_suffix.contains(['/', '\\']) {
+    // An ending that is already stored blocks no save of other settings.
+    if texts.thumb_suffix != d.image.thumbnail_suffix && texts.thumb_suffix.contains(['/', '\\']) {
         return Err(FieldError { field: "Thumbnail name ending", message: "It can't contain / or \\".into() });
     }
     d.image.thumbnail_suffix = texts.thumb_suffix.clone();

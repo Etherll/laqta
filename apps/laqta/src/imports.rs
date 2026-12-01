@@ -114,7 +114,10 @@ impl Importer {
         }
         let history = items.map(|items| format!(", {items} history items")).unwrap_or_default();
         let workflows = result.settings.workflows.len();
-        (self.save)(result.settings)?;
+        let mut settings = result.settings;
+        // ShareX allows values the settings window refuses, and one of those would block the next Save.
+        settings.bring_into_range();
+        (self.save)(settings)?;
         for w in &warnings {
             tracing::warn!("ShareX import: {w}");
         }
