@@ -251,11 +251,13 @@ where
     if stopped.load(Ordering::SeqCst) {
         return Err(UploadError::Cancelled);
     }
-    let mut reader = Counting { inner: source, sent: 0, total, progress, stopped };
+    let mut reader = Counting { inner: source, sent: 0, total, progress, stopped, started: false };
     let stored = ftp.put_file(name, &mut reader);
     if stored.is_err() && stopped.load(Ordering::SeqCst) {
-        // The start of the file is on the server.
-        let _ = ftp.rm(name);
+        // Only a STOR the server accepted left a file here. A refused one leaves an older file of this name alone.
+        if reader.started {
+            let _ = ftp.rm(name);
+        }
         let _ = ftp.quit();
         return Err(UploadError::Cancelled);
     }
@@ -269,10 +271,13 @@ struct Counting<'a, R> {
     total: u64,
     progress: ProgressCallback,
     stopped: &'a AtomicBool,
+    /// Set by the first read, which only happens once the server has accepted STOR.
+    started: bool,
 }
 
 impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.started = true;
         if self.stopped.load(Ordering::SeqCst) {
             // `io::copy` reads on after an `Interrupted`.
             return Err(io::Error::other("the upload was stopped"));
@@ -482,7 +487,8 @@ mod tests {
     }
 
     /// A server for one upload: answers each command, reads the data until it ends, and returns the commands.
-    fn server() -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    /// With `refuse`, it sets that flag when STOR arrives and answers STOR with 550.
+    fn server(refuse: Option<Arc<AtomicBool>>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -502,11 +508,17 @@ mod tests {
                     "PASS" => "230 in".to_owned(),
                     "PASV" => format!("227 here (127,0,0,1,{},{})", at >> 8, at & 0xff),
                     "EPSV" => format!("229 here (|||{at}|)"),
-                    "STOR" => {
-                        stream.write_all(b"150 go on\r\n").unwrap();
-                        io::copy(&mut data.accept().unwrap().0, &mut io::sink()).unwrap();
-                        "226 stored".to_owned()
-                    }
+                    "STOR" => match &refuse {
+                        Some(flag) => {
+                            flag.store(true, Ordering::SeqCst);
+                            "550 refused".to_owned()
+                        }
+                        None => {
+                            stream.write_all(b"150 go on\r\n").unwrap();
+                            io::copy(&mut data.accept().unwrap().0, &mut io::sink()).unwrap();
+                            "226 stored".to_owned()
+                        }
+                    },
                     "DELE" => "250 deleted".to_owned(),
                     "QUIT" => "221 bye".to_owned(),
                     _ => "200 ok".to_owned(),
@@ -522,8 +534,9 @@ mod tests {
         (port, thread)
     }
 
-    fn upload(stop_after: u64) -> (Result<(), UploadError>, Vec<String>, u64) {
-        let (port, server) = server();
+    fn upload(stop_after: u64, refuse: bool) -> (Result<(), UploadError>, Vec<String>, u64) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (port, server) = server(refuse.then(|| Arc::clone(&stopped)));
         let config = FtpConfig {
             host: "127.0.0.1".into(),
             port,
@@ -533,7 +546,6 @@ mod tests {
             passive: true,
             tls: FtpTls::None,
         };
-        let stopped = Arc::new(AtomicBool::new(false));
         let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (flag, seen) = (Arc::clone(&stopped), Arc::clone(&read));
         let progress: ProgressCallback = Arc::new(move |sent, _| {
@@ -546,14 +558,22 @@ mod tests {
 
     #[test]
     fn a_stopped_upload_sends_no_more_and_leaves_no_part_of_the_file() {
-        let (done, commands, sent) = upload(1);
+        let (done, commands, sent) = upload(1, false);
         assert!(matches!(done, Err(UploadError::Cancelled)), "{done:?}");
         assert!(sent < 1 << 20, "{sent}");
         assert_eq!(commands[commands.len() - 2..], ["DELE a.png", "QUIT"], "{commands:?}");
 
-        let (done, commands, sent) = upload(u64::MAX);
+        let (done, commands, sent) = upload(u64::MAX, false);
         done.unwrap();
         assert_eq!(sent, 1 << 20);
+        assert!(!commands.iter().any(|command| command.starts_with("DELE")), "{commands:?}");
+    }
+
+    #[test]
+    fn a_stop_while_the_server_refuses_the_file_removes_nothing() {
+        let (done, commands, sent) = upload(u64::MAX, true);
+        assert!(matches!(done, Err(UploadError::Cancelled)), "{done:?}");
+        assert_eq!(sent, 0);
         assert!(!commands.iter().any(|command| command.starts_with("DELE")), "{commands:?}");
     }
 
