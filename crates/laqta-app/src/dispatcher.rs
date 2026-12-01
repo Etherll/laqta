@@ -405,7 +405,7 @@ impl App {
 
     /// Reads the clipboard on the blocking pool, so the OS clipboard never stalls the async worker. A panic in the
     /// read resumes here, as it would have from the read itself.
-    async fn clipboard_get(&self) -> Result<Option<ClipboardContent>, PortError> {
+    pub async fn clipboard_get(&self) -> Result<Option<ClipboardContent>, PortError> {
         let clipboard = Arc::clone(&self.ports.clipboard);
         let (tx, rx) = oneshot::channel();
         self.ports

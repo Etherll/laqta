@@ -1282,9 +1282,15 @@ impl Editor {
 
     fn type_text(&mut self, s: &str) {
         let Some((id, _)) = &self.editing else { return };
-        let Some(i) = self.index_of(*id) else { return };
-        if let Some(t) = self.annotations[i].kind.text_mut() {
-            t.extend(s.chars().filter(|c| !c.is_control()));
+        let id = *id;
+        let Some(i) = self.index_of(id) else { return };
+        for (n, line) in s.lines().enumerate() {
+            if n > 0 {
+                self.type_newline(id);
+            }
+            if let Some(t) = self.annotations[i].kind.text_mut() {
+                t.extend(line.chars().filter(|c| !c.is_control()));
+            }
         }
     }
 

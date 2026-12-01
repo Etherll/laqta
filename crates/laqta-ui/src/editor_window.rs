@@ -20,7 +20,7 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Root, Sizable as 
 use laqta_domain::color::Rgba;
 use laqta_domain::{Bitmap, ImageFormat};
 use laqta_editor::{Chrome, Command, Editor, EditorInput, EditorKey, EditorRequest, Mods, PointerButton, Tool};
-use laqta_ports::PortError;
+use laqta_ports::{ClipboardContent, PortError};
 
 use crate::assets::IconName;
 use crate::chrome;
@@ -180,6 +180,8 @@ struct EditorWindow {
     reach: f32,
     /// The failure on show had its detail copied: its button says so.
     detail_copied: bool,
+    /// Ctrl+C copied a mark since the window was last left.
+    mark_copied: bool,
 }
 
 /// An output that reads the image, so it waits for queued edits.
@@ -283,11 +285,14 @@ impl EditorWindow {
             space: SpaceLend::new(Tool::Select),
             reach: 0.0,
             detail_copied: false,
+            mark_copied: false,
         };
         // Space let go in another window never comes back as a key-up here: losing focus ends the
         // lend and any press.
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                // Something else may be copied meanwhile, so the next paste looks at the clipboard.
+                this.mark_copied = false;
                 // A drag whose release went to another window ends here, so the engine doesn't
                 // keep moving the mark (or lose its undo step) when the pointer comes back.
                 if this.pressed
@@ -607,6 +612,28 @@ impl EditorWindow {
             let _ = this.update(cx, |this, cx| {
                 this.message = Some(copied.map_or_else(|e| e, |()| Notice::info("Copied to the clipboard.")));
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pastes the clipboard: text into the box being typed in, else a picture. A mark copied here comes first, as the
+    /// clipboard then still holds what was copied before it.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typing = self.chrome.editing_text;
+        let mark = EditorInput::Key { key: EditorKey::Char('v'), mods: Mods { ctrl: true, ..Mods::default() } };
+        if self.mark_copied && !typing {
+            self.input(mark, window, cx);
+            return;
+        }
+        let app = cx.global::<UiState>().services.app.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let content = app.clipboard_get().await;
+            let _ = this.update_in(cx, |this, window, cx| match content {
+                Ok(Some(ClipboardContent::Text(text))) if typing => this.input(EditorInput::Text(text), window, cx),
+                Ok(Some(ClipboardContent::Image(image))) if !typing => this.command(Command::Paste(image), window, cx),
+                _ if typing => {}
+                _ => this.input(mark, window, cx),
             });
         })
         .detach();
@@ -1797,6 +1824,13 @@ impl Render for EditorWindow {
                     this.select_tool(t, window, cx);
                     return;
                 }
+                match key {
+                    "v" if m.ctrl => return this.paste(window, cx),
+                    // With no mark to copy, Ctrl+C copies the picture.
+                    "c" if m.ctrl && this.chrome.selection.is_none() && !this.chrome.editing_text => return this.copy(window, cx),
+                    "c" | "x" if m.ctrl && this.chrome.selection.is_some() => this.mark_copied = true,
+                    _ => {}
+                }
                 if let Some(key) = editor_key(key) {
                     this.input(EditorInput::Key { key, mods: m }, window, cx);
                 }
@@ -1904,6 +1938,63 @@ mod tests {
         assert!(!view.read_with(&vcx, |this, _| this.chrome.editing_text));
         click(&mut vcx, inside, 2);
         assert!(view.read_with(&vcx, |this, _| this.chrome.editing_text));
+    }
+
+    /// Ctrl+V takes a picture from the clipboard, or text while typing; a mark copied here comes first. Ctrl+C with no
+    /// mark copies the picture.
+    #[gpui::test]
+    fn the_clipboard_goes_in_and_out(cx: &mut TestAppContext) {
+        use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard};
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let clipboard = Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed));
+        let ui = crate::headless_tests::services_with_clipboard(spawner.clone(), dir.path(), clipboard.clone());
+        let (view, mut vcx) = open(ui, cx);
+        let press = |vcx: &mut VisualTestContext, keys: &str| {
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.simulate_keystrokes(keys);
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                spawner.run_all();
+            }
+            vcx.run_until_parked();
+        };
+        let state = |vcx: &VisualTestContext| {
+            view.read_with(vcx, |this, _| (this.chrome.annotation_count, this.chrome.selection.map(|r| (r.w, r.h))))
+        };
+        let copied = || clipboard.images.lock().expect("the images").len();
+        let holds = |content| *clipboard.contents.lock().expect("the clipboard") = Some(content);
+        let picture = |w: u32| Bitmap::new(w, 10, laqta_domain::PixelFormat::Rgba8, vec![9; w as usize * 40].into()).expect("a picture");
+
+        press(&mut vcx, "secondary-c");
+        assert_eq!(copied(), 1, "the picture is copied");
+        holds(ClipboardContent::Image(picture(20)));
+        press(&mut vcx, "secondary-v");
+        assert_eq!(state(&vcx), (1, Some((20.0, 10.0))));
+        press(&mut vcx, "secondary-c");
+        assert_eq!(copied(), 1, "the mark is copied, not the picture");
+        holds(ClipboardContent::Image(picture(30)));
+        press(&mut vcx, "secondary-v");
+        assert_eq!(state(&vcx), (2, Some((20.0, 10.0))), "the mark comes first");
+
+        let spot = vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.select_tool(Tool::Text, window, cx);
+                let (x, y, z) = this.layout(window);
+                gpui::point(px(x + 100.0 * z), px(y + 100.0 * z))
+            })
+        });
+        vcx.simulate_event(MouseDownEvent { position: spot, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        vcx.simulate_event(MouseUpEvent { position: spot, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        holds(ClipboardContent::Text("two\r\nlines".into()));
+        press(&mut vcx, "secondary-v");
+        press(&mut vcx, "escape");
+        // A box left empty goes with the typing.
+        assert_eq!(state(&vcx).0, 3);
     }
 
     /// A preset whose image can't be read changes nothing: the marks stay marks, and the window says why.

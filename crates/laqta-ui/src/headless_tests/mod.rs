@@ -153,12 +153,16 @@ impl laqta_ports::ShellIntegration for NoShell {
 
 /// `UiServices` built from the port fakes, with `spawner` as the compute pool.
 pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
+    services_with_clipboard(spawner, dir, Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)))
+}
+
+pub(crate) fn services_with_clipboard(spawner: QueuedSpawner, dir: &Path, clipboard: Arc<FakeClipboard>) -> UiServices {
     let spawner: Arc<dyn Spawner> = Arc::new(spawner);
     let shell = Arc::new(FakeShell::default());
     let clock = Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 9).at(12, 0, 0, 0)));
     let ports = Ports {
         screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
+        clipboard,
         shell: shell.clone(),
         clock: clock.clone(),
         spawner: spawner.clone(),

@@ -146,6 +146,18 @@ fn text_box_takes_typing() {
 }
 
 #[test]
+fn pasted_text_keeps_its_lines() {
+    let mut e = editor();
+    e.execute(Command::SetTool(Tool::Text));
+    drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+    e.handle(EditorInput::Text("a\tb\r\n\nc\n".into()));
+    match &e.annotations()[0].kind {
+        AnnotationKind::Text { text, .. } => assert_eq!(text, "ab\n\nc"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn speech_balloon() {
     check(Tool::SpeechBalloon, "speech_balloon", |e| {
         drag(e, (4.0, 4.0), (50.0, 24.0), Mods::default());
