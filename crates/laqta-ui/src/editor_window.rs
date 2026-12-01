@@ -545,14 +545,12 @@ impl EditorWindow {
         let task = cx.background_spawn(async move {
             let target = match (ask, current) {
                 (false, Some(p)) => Some(p),
-                _ => {
-                    let name = format!("Laqta_edit.{ext}");
-                    rfd::AsyncFileDialog::new()
-                        .set_directory(&default_dir)
-                        .set_file_name(name)
-                        .save_file()
-                        .await
-                        .map(|f| f.path().to_path_buf())
+                (_, current) => {
+                    let (folder, name) = match current.as_deref().and_then(|p| Some((p.parent()?, p.file_name()?.to_str()?))) {
+                        Some((folder, name)) => (folder.to_path_buf(), name.to_owned()),
+                        None => (default_dir, format!("Laqta_edit.{ext}")),
+                    };
+                    rfd::AsyncFileDialog::new().set_directory(&folder).set_file_name(name).save_file().await.map(|f| f.path().to_path_buf())
                 }
             };
             match target {
