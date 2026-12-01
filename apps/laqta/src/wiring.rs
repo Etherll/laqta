@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use laqta_app::{App, Dispatched, Ports, UploadSource};
+use laqta_domain::action::ActionCategory;
 use laqta_domain::settings::{AutoCaptureOptions, SETTINGS_VERSION};
 use laqta_domain::{Action, KeyChord, Settings, WorkflowId};
 use laqta_library::{History, SettingsStore};
@@ -716,6 +717,18 @@ fn clamp_limits(s: &mut Settings) {
     e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
 }
 
+/// The toast of an action that could not start.
+fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
+    laqta_ports::Toast {
+        title: format!("{} failed", laqta_ui::i18n::action_label(action)),
+        body: error.to_string(),
+        image: None,
+        path: None,
+        url: None,
+        options,
+    }
+}
+
 /// Saves the settings after `Action::DisableHotkeys` flipped them in memory. False when the save failed: the
 /// caller then registers the shortcuts itself, so the switch still takes effect for this run.
 fn persist_hotkey_toggle(settings: Settings, save: &crate::imports::SaveSettings) -> bool {
@@ -1063,6 +1076,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     let ffmpeg_path = Arc::new(std::sync::RwLock::new(settings.defaults.recording.ffmpeg_path.clone()));
     let model_options: crate::models::SharedModelOptions = Arc::new(std::sync::RwLock::new(settings.models.clone()));
     let system_ocr = platform.os_ocr.as_ref().and(system_ocr_name()).map(str::to_owned);
+    let notifier: Arc<dyn laqta_ports::Notifier> = Arc::new(crate::notifier::AppNotifier { ui: ui.clone() });
     let ports = Ports {
         screen: platform.screen,
         clipboard: platform.clipboard,
@@ -1115,7 +1129,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         watcher: Arc::new(laqta_library::NotifyWatcher::default()),
         uploaders: uploaders.clone(),
         hover: platform.hover,
-        notifier: Arc::new(crate::notifier::AppNotifier { ui: ui.clone() }),
+        notifier: notifier.clone(),
         rng,
         host: stubs::host_info(),
         codecs: laqta_imaging::Codecs::builtin(),
@@ -1207,6 +1221,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             let slot = slot.clone();
             let save_slot = save_slot.clone();
             let blocking = spawner.clone();
+            let notifier = notifier.clone();
             spawner.spawn(Box::pin(async move {
                 match app.dispatch(action, workflow).await {
                     Ok(Dispatched::Exit) => {
@@ -1233,7 +1248,16 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     Err(laqta_ports::AppError::Cancelled) => tracing::debug!(?action, "cancelled"),
                     // A second capture key while the selection screen is open: the open one carries on.
                     Err(laqta_ports::AppError::Busy) => tracing::info!(?action, "a selection is already open; request dropped"),
-                    Err(e) => tracing::warn!(?action, "action failed: {e}"),
+                    Err(e) => {
+                        tracing::warn!(?action, "action failed: {e}");
+                        // The shortcut or the tray has nowhere else to say it. A recording tells its own failures.
+                        if action.category() != ActionCategory::ScreenRecord {
+                            let toast = action_failed(action, &e, app.settings().defaults.general.toast.clone());
+                            if let Err(error) = notifier.toast(toast) {
+                                tracing::warn!(%error, "the failure notice was not shown");
+                            }
+                        }
+                    }
                 }
             }));
         })
