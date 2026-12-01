@@ -49,19 +49,23 @@ impl LinuxScreenStream {
 
     async fn open_wayland(&self, area: PhysRect, show_cursor: bool, fps: u32, audio: &[AudioDevice]) -> Result<RecordingInput, PortError> {
         let area = even_area(area)?;
-        let token = self.restore_token();
-        let mut cast = screencast::start(token.as_deref(), show_cursor).await?;
-        // Saved only once the stream holds the area, so a token for the wrong screen is not kept.
-        let next = cast.restore_token.take();
-        // Connecting to PipeWire blocks (and so does dropping the frames), so it runs off the async worker.
-        let frames = match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, fps)).await {
-            Ok(frames) => frames,
-            Err(StartError::AreaOffStream(message)) => {
-                // The remembered screen is not the one the area is on: ask again next time.
-                self.forget_token();
-                return Err(PortError::Failed(message));
+        let (frames, next) = loop {
+            let token = self.restore_token();
+            let mut cast = screencast::start(token.as_deref(), show_cursor).await?;
+            // Saved only once the stream holds the area, so a token for the wrong screen is not kept.
+            let next = cast.restore_token.take();
+            // Connecting to PipeWire blocks (and so does dropping the frames), so it runs off the async worker.
+            match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, fps)).await {
+                Ok(frames) => break (frames, next),
+                Err(StartError::AreaOffStream(message)) => {
+                    // The remembered screen is not the one the area is on: ask, unless the user just chose it.
+                    self.forget_token();
+                    if token.is_none() {
+                        return Err(PortError::Failed(message));
+                    }
+                }
+                Err(StartError::Other(e)) => return Err(e),
             }
-            Err(StartError::Other(e)) => return Err(e),
         };
         if let Some(next) = next {
             self.remember(next);
