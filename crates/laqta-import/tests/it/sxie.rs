@@ -315,6 +315,77 @@ fn a_missing_image_keeps_the_path_it_has() {
     assert_eq!(round_trip(&preset), preset);
 }
 
+/// A package whose one effect draws logo.png, which holds the given pixels.
+fn logo_package(name: &str, pixels: &str) -> Vec<u8> {
+    let config = format!(
+        r#"{{ "Name": "{name}", "Effects": [
+            {{ "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true }}
+        ] }}"#
+    );
+    package(&[("Config.json", config.as_str()), ("logo.png", pixels)])
+}
+
+#[test]
+fn same_named_images_from_two_packages_both_survive() {
+    let assets = tempfile::tempdir().unwrap();
+    let first = import_sxie(&logo_package("Logo", "first"), assets.path()).unwrap();
+    let second = import_sxie(&logo_package("Logo", "second"), assets.path()).unwrap();
+
+    let (first_path, second_path) = (image_path(&first.effects[0].effect), image_path(&second.effects[0].effect));
+    assert_eq!(std::fs::read(&first_path).unwrap(), b"first");
+    assert_eq!(std::fs::read(&second_path).unwrap(), b"second");
+    assert_ne!(first_path, second_path);
+    assert_eq!(std::fs::read_dir(assets.path().join("Logo")).unwrap().count(), 2);
+}
+
+#[test]
+fn importing_the_same_package_twice_keeps_one_file() {
+    let assets = tempfile::tempdir().unwrap();
+    let bytes = logo_package("Logo", "pixels");
+    let first = import_sxie(&bytes, assets.path()).unwrap();
+    let second = import_sxie(&bytes, assets.path()).unwrap();
+
+    assert_eq!(image_path(&first.effects[0].effect), image_path(&second.effects[0].effect));
+    assert_eq!(std::fs::read_dir(assets.path().join("Logo")).unwrap().count(), 1);
+}
+
+#[test]
+fn two_effects_using_one_image_share_its_file() {
+    let config = r#"{ "Name": "Twice", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true }
+    ] }"#;
+    let assets = tempfile::tempdir().unwrap();
+    let preset = import_sxie(&package(&[("Config.json", config), ("logo.png", "pixels")]), assets.path()).unwrap();
+
+    assert_eq!(image_path(&preset.effects[0].effect), image_path(&preset.effects[1].effect));
+    assert_eq!(std::fs::read_dir(assets.path().join("Twice")).unwrap().count(), 1);
+}
+
+/// A package whose one effect draws big.png, which is `size` zero bytes long. Deflated, so the zip stays small.
+fn big_image_package(size: usize) -> Vec<u8> {
+    let config = r#"{ "Name": "Big", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "big.png", "Enabled": true }
+    ] }"#;
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("Config.json", SimpleFileOptions::default()).unwrap();
+    writer.write_all(config.as_bytes()).unwrap();
+    writer.start_file("big.png", SimpleFileOptions::default()).unwrap();
+    writer.write_all(&vec![0_u8; size]).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn images_up_to_the_size_cap_import_and_one_byte_more_is_refused() {
+    // The cap on the images of one package: MOST_EXTRACTED in sxie.rs.
+    const CAP: usize = 100_000_000;
+    let assets = tempfile::tempdir().unwrap();
+
+    let preset = import_sxie(&big_image_package(CAP), assets.path()).unwrap();
+    assert_eq!(std::fs::metadata(image_path(&preset.effects[0].effect)).unwrap().len(), CAP as u64);
+    assert!(matches!(import_sxie(&big_image_package(CAP + 1), assets.path()), Err(ImportError::Invalid(_))));
+}
+
 /// A zip archive holding the given entries.
 fn package(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

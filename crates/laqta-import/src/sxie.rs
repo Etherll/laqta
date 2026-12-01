@@ -1,6 +1,7 @@
 //! `.sxie` image-effect packages: a zip whose `Config.json` is ShareX's `ImageEffectPreset`, next to the
 //! image files some effects use. `import_sxie` extracts those, and `write_sxie` packs them.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,25 +23,32 @@ const TOO_LARGE: &str = "the images in the .sxie package are too large";
 
 /// Reads a `.sxie` package, with the image files its effects use extracted to a folder in `assets`.
 pub fn import_sxie(bytes: &[u8], assets: &Path) -> Result<Preset, ImportError> {
-    let (mut preset, warnings, mut archive) = read(bytes)?;
+    let (mut preset, warnings, mut archive, config_size) = read(bytes)?;
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
     let folder = assets.join(folder_name(&preset.name));
+    // The file each image name was given, so two effects that use one image share it.
+    let mut placed: HashMap<String, PathBuf> = HashMap::new();
     for path in preset.effects.iter_mut().filter_map(|item| effects::asset_path_mut(&mut item.effect)) {
         let name = basename(path).to_owned();
         if !is_image(&name) || name.contains(':') {
             continue;
         }
-        if archive.decompressed_size().is_none_or(|size| size > u128::from(MOST_EXTRACTED)) {
+        // The cap counts the images only, not the Config.json that the same archive holds.
+        let images = archive.decompressed_size().and_then(|size| size.checked_sub(config_size));
+        if images.is_none_or(|size| size > u128::from(MOST_EXTRACTED)) {
             return Err(ImportError::Invalid(TOO_LARGE.to_owned()));
         }
+        let key = name.to_ascii_lowercase();
+        if let Some(to) = placed.get(&key) {
+            *path = to.to_string_lossy().into_owned();
+            continue;
+        }
         let Some(image) = entry_bytes(&mut archive, &name, PACKAGE)? else { continue };
-        let to = folder.join(&name);
-        std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(&to, image))
-            .map_err(|source| ImportError::Io { what: to.display().to_string(), source })?;
+        let to = place_image(&folder, &name, &image)?;
         *path = to.to_string_lossy().into_owned();
+        placed.insert(key, to);
     }
     Ok(preset)
 }
@@ -58,7 +66,7 @@ pub fn parse_sxie(bytes: &[u8]) -> Result<Preset, ImportError> {
 /// Reads a `.sxie` package and also returns what was skipped: effects with no Laqta equivalent, and
 /// image files the effects use that sit inside the package (they are not extracted).
 pub fn parse_sxie_with_warnings(bytes: &[u8]) -> Result<(Preset, Vec<String>), ImportError> {
-    let (preset, mut warnings, archive) = read(bytes)?;
+    let (preset, mut warnings, archive, _) = read(bytes)?;
     let packaged: Vec<String> = archive.file_names().filter_map(|name| name.ok().map(|name| name.into_owned())).collect();
     for item in &preset.effects {
         if let Some(path) = effects::asset_path(&item.effect) {
@@ -73,7 +81,7 @@ pub fn parse_sxie_with_warnings(bytes: &[u8]) -> Result<(Preset, Vec<String>), I
 
 type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
-fn read(bytes: &[u8]) -> Result<(Preset, Vec<String>, Archive<'_>), ImportError> {
+fn read(bytes: &[u8]) -> Result<(Preset, Vec<String>, Archive<'_>, u128), ImportError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|source| ImportError::Zip { what: PACKAGE.to_owned(), source })?;
     let config = entry(&mut archive, "Config.json", PACKAGE)?
         .ok_or_else(|| ImportError::Invalid("the .sxie package has no Config.json".to_owned()))?;
@@ -81,7 +89,8 @@ fn read(bytes: &[u8]) -> Result<(Preset, Vec<String>, Archive<'_>), ImportError>
     let mut warnings = Vec::new();
     let preset = preset_from_value(&value, &mut warnings)
         .ok_or_else(|| ImportError::Invalid("Config.json is not an image effect preset".to_owned()))?;
-    Ok((preset, warnings, archive))
+    // The text is the entry's bytes as they are, so its length is the entry's uncompressed size.
+    Ok((preset, warnings, archive, config.len() as u128))
 }
 
 /// Writes a preset as a `.sxie` package. The image files its effects use that exist on disk are packed
@@ -153,17 +162,44 @@ fn is_image(file: &str) -> bool {
 /// without case, because `entry_bytes` finds an entry without regard to case.
 fn unused_name<'a>(taken: impl Iterator<Item = &'a str>, file: &str) -> String {
     let taken: Vec<String> = taken.map(str::to_ascii_lowercase).collect();
+    let mut number = 1;
+    loop {
+        let name = numbered(file, number);
+        if !taken.contains(&name.to_ascii_lowercase()) {
+            return name;
+        }
+        number += 1;
+    }
+}
+
+/// `file` for the first number, then `stem_2.ext`, `stem_3.ext`, …
+fn numbered(file: &str, number: u32) -> String {
+    if number == 1 {
+        return file.to_owned();
+    }
     let path = Path::new(file);
     let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
-    let mut name = file.to_owned();
-    for number in 2.. {
-        if !taken.contains(&name.to_ascii_lowercase()) {
-            break;
+    format!("{stem}_{number}{ext}")
+}
+
+/// Writes one image of a package into the folder as `file`, or as the first numbered name that is free or
+/// already holds the same bytes, which are then not written again. Returns the image's path.
+fn place_image(folder: &Path, file: &str, image: &[u8]) -> Result<PathBuf, ImportError> {
+    let mut number = 1;
+    loop {
+        let to = folder.join(numbered(file, number));
+        if !to.exists() {
+            std::fs::create_dir_all(folder)
+                .and_then(|()| std::fs::write(&to, image))
+                .map_err(|source| ImportError::Io { what: to.display().to_string(), source })?;
+            return Ok(to);
         }
-        name = format!("{stem}_{number}{ext}");
+        if std::fs::read(&to).is_ok_and(|existing| existing == image) {
+            return Ok(to);
+        }
+        number += 1;
     }
-    name
 }
 
 /// A preset from ShareX's `ImageEffectPreset` JSON. Unknown effects are pushed to `warnings`. `None` when
