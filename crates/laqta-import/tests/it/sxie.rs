@@ -250,6 +250,71 @@ fn written_packages_hold_a_config_json_with_sharex_type_names() {
     assert!(text.contains(r#""$type":"Sepia""#) || text.contains(r#""$type": "Sepia""#), "{text}");
 }
 
+fn image_effect(path: &std::path::Path) -> Effect {
+    Effect::Draw(Draw::Image {
+        path: path.to_string_lossy().into_owned(),
+        placement: Placement::TopRight,
+        offset: (1, 2),
+        size_mode: SizeMode::Percentage(50.5),
+        opacity: 1.0,
+    })
+}
+
+fn image_path(effect: &Effect) -> String {
+    match effect {
+        Effect::Draw(Draw::Image { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_preset_without_images_packs_only_config_json() {
+    let preset = Preset { name: "Sepia".into(), effects: items(vec![Effect::Adjust(Adjust::Sepia { value: 50.0 })]) };
+    let archive = zip::ZipArchive::new(Cursor::new(write_sxie(&preset).unwrap())).unwrap();
+    assert_eq!(archive.len(), 1);
+}
+
+#[test]
+fn written_packages_carry_the_images_their_effects_use() {
+    let source = tempfile::tempdir().unwrap();
+    let logo = source.path().join("logo.png");
+    std::fs::write(&logo, b"logo pixels").unwrap();
+    let preset = Preset { name: "Logo".into(), effects: items(vec![image_effect(&logo)]) };
+
+    let bytes = write_sxie(&preset).unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    let imported = import_sxie(&bytes, assets.path()).unwrap();
+
+    let path = image_path(&imported.effects[0].effect);
+    assert_eq!(std::fs::read(&path).unwrap(), b"logo pixels");
+    assert!(std::path::Path::new(&path).starts_with(assets.path()));
+}
+
+#[test]
+fn same_named_images_from_two_folders_both_survive() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::write(first.path().join("dot.png"), b"first").unwrap();
+    std::fs::write(second.path().join("dot.png"), b"second").unwrap();
+    let preset = Preset {
+        name: "Dots".into(),
+        effects: items(vec![image_effect(&first.path().join("dot.png")), image_effect(&second.path().join("dot.png"))]),
+    };
+
+    let bytes = write_sxie(&preset).unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    let imported = import_sxie(&bytes, assets.path()).unwrap();
+
+    let contents: Vec<Vec<u8>> = imported.effects.iter().map(|item| std::fs::read(image_path(&item.effect)).unwrap()).collect();
+    assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
+}
+
+#[test]
+fn a_missing_image_keeps_the_path_it_has() {
+    let preset = Preset { name: "Gone".into(), effects: items(vec![image_effect(std::path::Path::new("/nonexistent/gone.png"))]) };
+    assert_eq!(round_trip(&preset), preset);
+}
+
 /// A zip archive holding the given entries.
 fn package(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

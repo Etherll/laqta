@@ -1,8 +1,8 @@
 //! `.sxie` image-effect packages: a zip whose `Config.json` is ShareX's `ImageEffectPreset`, next to the
-//! image files some effects use. `import_sxie` extracts those; they are never packed.
+//! image files some effects use. `import_sxie` extracts those, and `write_sxie` packs them.
 
 use std::io::{Cursor, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use laqta_domain::effects::{EffectItem, Preset};
 use serde_json::{Map, Value};
@@ -18,6 +18,7 @@ const PACKAGE: &str = "the .sxie package";
 /// What ShareX extracts from a package (`FileHelpers.IsImageFile`), and no more of it than this.
 const IMAGES: [&str; 10] = ["png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "tif", "tiff", "webp"];
 const MOST_EXTRACTED: u64 = 100_000_000;
+const TOO_LARGE: &str = "the images in the .sxie package are too large";
 
 /// Reads a `.sxie` package, with the image files its effects use extracted to a folder in `assets`.
 pub fn import_sxie(bytes: &[u8], assets: &Path) -> Result<Preset, ImportError> {
@@ -25,16 +26,14 @@ pub fn import_sxie(bytes: &[u8], assets: &Path) -> Result<Preset, ImportError> {
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
-    let plain = |c: char| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' };
-    let folder = assets.join(preset.name.chars().map(plain).collect::<String>().trim());
+    let folder = assets.join(folder_name(&preset.name));
     for path in preset.effects.iter_mut().filter_map(|item| effects::asset_path_mut(&mut item.effect)) {
         let name = basename(path).to_owned();
-        let is_image = Path::new(&name).extension().is_some_and(|ext| IMAGES.iter().any(|image| ext.eq_ignore_ascii_case(image)));
-        if !is_image || name.contains(':') {
+        if !is_image(&name) || name.contains(':') {
             continue;
         }
         if archive.decompressed_size().is_none_or(|size| size > u128::from(MOST_EXTRACTED)) {
-            return Err(ImportError::Invalid("the images in the .sxie package are too large".to_owned()));
+            return Err(ImportError::Invalid(TOO_LARGE.to_owned()));
         }
         let Some(image) = entry_bytes(&mut archive, &name, PACKAGE)? else { continue };
         let to = folder.join(&name);
@@ -85,18 +84,86 @@ fn read(bytes: &[u8]) -> Result<(Preset, Vec<String>, Archive<'_>), ImportError>
     Ok((preset, warnings, archive))
 }
 
-/// Writes a preset as a `.sxie` package. Effects that have no confirmed ShareX class are refused, not
-/// written under a guessed name, because ShareX cannot load a package with an unknown class.
+/// Writes a preset as a `.sxie` package. The image files its effects use that exist on disk are packed
+/// in a folder named after the preset, and the effects point at them the way ShareX does. Effects that have
+/// no confirmed ShareX class are refused, not written under a guessed name, because ShareX cannot load a
+/// package with an unknown class.
 pub fn write_sxie(preset: &Preset) -> Result<Vec<u8>, ImportError> {
-    let config = serde_json::to_string_pretty(&preset_to_value(preset)?)
+    let folder = folder_name(&preset.name);
+    let mut package = preset.clone();
+    // Each packed image: the file it comes from, its name in the package, and its bytes.
+    let mut images: Vec<(PathBuf, String, Vec<u8>)> = Vec::new();
+    let mut total = 0;
+    for item in &mut package.effects {
+        let Some(path) = effects::asset_path_mut(&mut item.effect) else { continue };
+        let source = PathBuf::from(path.as_str());
+        if !is_image(basename(path.as_str())) || !source.is_file() {
+            continue;
+        }
+        let index = match images.iter().position(|(known, _, _)| *known == source) {
+            Some(index) => index,
+            None => {
+                total += std::fs::metadata(&source).map_or(0, |meta| meta.len());
+                if total > MOST_EXTRACTED {
+                    return Err(ImportError::Invalid(TOO_LARGE.to_owned()));
+                }
+                let bytes =
+                    std::fs::read(&source).map_err(|error| ImportError::Io { what: source.display().to_string(), source: error })?;
+                let name = unused_name(images.iter().map(|(_, name, _)| name.as_str()), basename(path.as_str()));
+                images.push((source, name, bytes));
+                images.len() - 1
+            }
+        };
+        *path = format!("%ShareXImageEffects%\\{}", package_path(&folder, &images[index].1).replace('/', "\\"));
+    }
+    let config = serde_json::to_string_pretty(&preset_to_value(&package)?)
         .map_err(|source| ImportError::Json { file: "Config.json".to_owned(), source })?;
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer
         .start_file("Config.json", SimpleFileOptions::default())
         .map_err(|source| ImportError::Zip { what: PACKAGE.to_owned(), source })?;
     writer.write_all(config.as_bytes()).map_err(|source| ImportError::Io { what: PACKAGE.to_owned(), source })?;
+    for (_, name, bytes) in &images {
+        writer
+            .start_file(package_path(&folder, name), SimpleFileOptions::default())
+            .map_err(|source| ImportError::Zip { what: PACKAGE.to_owned(), source })?;
+        writer.write_all(bytes).map_err(|source| ImportError::Io { what: PACKAGE.to_owned(), source })?;
+    }
     let cursor = writer.finish().map_err(|source| ImportError::Zip { what: PACKAGE.to_owned(), source })?;
     Ok(cursor.into_inner())
+}
+
+/// The folder a package's images sit in, named after the preset: `Logo: ../mine` → `Logo_ ___mine`.
+fn folder_name(preset: &str) -> String {
+    let plain = |c: char| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' };
+    preset.chars().map(plain).collect::<String>().trim().to_owned()
+}
+
+/// An image's place in the package: `<folder>/<file>`, or just `<file>` when the preset name leaves no folder.
+fn package_path(folder: &str, file: &str) -> String {
+    if folder.is_empty() { file.to_owned() } else { format!("{folder}/{file}") }
+}
+
+/// Whether a file name has one of ShareX's image extensions.
+fn is_image(file: &str) -> bool {
+    Path::new(file).extension().is_some_and(|ext| IMAGES.iter().any(|image| ext.eq_ignore_ascii_case(image)))
+}
+
+/// `file`, or the first of `stem_2.ext`, `stem_3.ext`, … that no packed image has taken. Names are compared
+/// without case, because `entry_bytes` finds an entry without regard to case.
+fn unused_name<'a>(taken: impl Iterator<Item = &'a str>, file: &str) -> String {
+    let taken: Vec<String> = taken.map(str::to_ascii_lowercase).collect();
+    let path = Path::new(file);
+    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
+    let mut name = file.to_owned();
+    for number in 2.. {
+        if !taken.contains(&name.to_ascii_lowercase()) {
+            break;
+        }
+        name = format!("{stem}_{number}{ext}");
+    }
+    name
 }
 
 /// A preset from ShareX's `ImageEffectPreset` JSON. Unknown effects are pushed to `warnings`. `None` when
