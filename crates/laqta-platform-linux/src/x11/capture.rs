@@ -5,6 +5,7 @@ use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
+use x11rb::protocol::ErrorKind;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
@@ -123,7 +124,14 @@ pub(crate) fn capture_window_bitmap(handle: u64, show_cursor: bool) -> Result<Bi
     if bpp != 32 {
         return Err(PortError::Unsupported(format!("x11: window depth {depth} with {bpp} bpp")));
     }
-    let reply = conn.get_image(ImageFormat::Z_PIXMAP, window, 0, 0, width, height, !0).map_err(fail)?.reply().map_err(fail)?;
+    let reply = match conn.get_image(ImageFormat::Z_PIXMAP, window, 0, 0, width, height, !0).map_err(fail)?.reply() {
+        Ok(reply) => reply,
+        // With no compositor, a window partly off the screen has no pixels of its own there.
+        Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Match => {
+            return Err(PortError::Unsupported("x11: the window is partly off the screen".into()));
+        }
+        Err(e) => return Err(fail(e)),
+    };
     let mut pixels = reply.data;
     if pixels.len() != usize::from(width) * usize::from(height) * 4 {
         return Err(fail(format!("unexpected image size {} for {width}x{height}", pixels.len())));
