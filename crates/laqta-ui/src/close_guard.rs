@@ -1,4 +1,4 @@
-//! Asks before a window with unsaved edits closes (the editor and the photo editor).
+//! Asks before a window with unsaved edits closes (the editors and Image effects).
 
 use std::cell::RefCell;
 use std::collections::HashMap;

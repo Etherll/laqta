@@ -228,6 +228,7 @@ impl EffectsWindow {
             }
         })
         .detach();
+        crate::close_guard::install(Self::close_guard, window, cx);
         let saved = (presets.clone(), settings.defaults.effect_preset.clone());
         let mut this = EffectsWindow {
             after_capture: settings.defaults.effect_preset.clone(),
@@ -456,6 +457,21 @@ impl EffectsWindow {
             }
         })
         .detach();
+    }
+
+    fn close_guard() -> crate::close_guard::Guard<Self> {
+        crate::close_guard::Guard {
+            dirty: |this| this.dirty(),
+            message: |_| "Save changes to the presets?",
+            detail: |_| "Your changes are lost if you don't save them.",
+            keep: |_| "Save",
+            on_keep: |this, window, cx| {
+                this.save(cx);
+                if !this.dirty() {
+                    crate::close_guard::close(window.window_handle(), cx);
+                }
+            },
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -1195,7 +1211,7 @@ impl Render for EffectsWindow {
             .border_t_1()
             .border_color(t.border)
             .child(status)
-            .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, _| w.remove_window(), cx))
+            .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, cx| crate::close_guard::request_close(w, cx), cx))
             .child(widgets::pill("save", "Save presets", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx));
 
         crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar).child(crate::chrome::TitleBar::new().title("Image effects")).child(
@@ -1211,5 +1227,46 @@ impl Render for EffectsWindow {
                     .child(footer),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(cx: &mut TestAppContext) -> (QueuedSpawner, Entity<EffectsWindow>, VisualTestContext, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        install(cx, services(spawner.clone(), dir.path()));
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let effects = cx.new(|cx| EffectsWindow::new(None, None, window, cx));
+                view = Some(effects.clone());
+                cx.new(|cx| Root::new(effects, window, cx))
+            })
+            .unwrap()
+        });
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        (spawner, view.unwrap(), vcx, dir)
+    }
+
+    #[gpui::test]
+    fn closing_asks_about_unsaved_presets(cx: &mut TestAppContext) {
+        let (_spawner, view, mut vcx, _dir) = open(cx);
+        assert!(vcx.simulate_close(), "nothing to lose");
+        view.update(&mut vcx, |this, _| this.preset().name = "Mine".into());
+        assert!(!vcx.simulate_close());
+        vcx.run_until_parked();
+        assert!(vcx.has_pending_prompt());
+        vcx.simulate_prompt_answer("Save");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |this, _| !this.dirty()));
+        assert!(vcx.windows().is_empty(), "saved, so it closes");
     }
 }
