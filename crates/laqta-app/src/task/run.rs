@@ -97,7 +97,7 @@ pub(super) struct Job {
     pub(super) save_error: Option<String>,
     /// The image went on the clipboard, so the toast may say so.
     pub(super) copied: AtomicBool,
-    /// What a text step looked for and did not find. The toast says so when it has no file to name.
+    /// What a text step looked for and did not find. The toast says so.
     pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
 }
 
@@ -830,15 +830,16 @@ impl Job {
     fn toast(&self, saved: Option<&SavedFile>, preview: Option<Bitmap>, url: Option<String>) -> Step {
         self.checkpoint()?;
         let not_found = self.not_found.lock().unwrap_or_else(PoisonError::into_inner).join(". ");
+        let with_not_found = |body: String| if not_found.is_empty() { body } else { format!("{not_found}. {body}") };
         let (title, body, path) = match saved {
             Some(saved) if preview.is_none() && is_recording(&saved.path) => {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
             }
-            Some(saved) => ("Screenshot saved", where_saved(&saved.path), Some(saved.path.clone())),
+            Some(saved) => ("Screenshot saved", with_not_found(where_saved(&saved.path)), Some(saved.path.clone())),
             None => match (&self.save_error, &url) {
                 (Some(error), _) => ("Screenshot not saved", error.clone(), None),
-                (None, Some(url)) => ("Screenshot uploaded", url.clone(), None),
-                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found, None),
+                (None, Some(url)) => ("Screenshot uploaded", with_not_found(url.clone()), None),
+                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found.clone(), None),
                 // Pinned, read or printed: each shows its own result.
                 (None, None) => ("Screenshot taken", not_found, None),
             },

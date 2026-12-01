@@ -1340,6 +1340,17 @@ fn nothing_to_read_is_said() {
         let toast = toasts.last().unwrap();
         assert_eq!((toast.title.as_str(), toast.body.as_str()), ("Screenshot copied", "No QR code found. No text found"));
         assert!(rig.tools.texts.lock().unwrap().is_empty());
+        drop(toasts);
+
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::DO_OCR;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        let mut events = rig.app.events();
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        let toast = toasts.last().unwrap();
+        assert_eq!(toast.title, "Screenshot saved");
+        assert!(toast.body.starts_with("No text found. "), "{}", toast.body);
     });
 }
 
