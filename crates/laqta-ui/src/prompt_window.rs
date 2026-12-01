@@ -81,6 +81,7 @@ struct PromptWindow {
     kind: PromptKind,
     input: Option<Entity<InputState>>,
     reply: Option<Reply>,
+    focus: gpui::FocusHandle,
 }
 
 impl PromptWindow {
@@ -100,6 +101,10 @@ impl PromptWindow {
             }
             _ => None,
         };
+        let focus = cx.focus_handle();
+        if input.is_none() {
+            focus.focus(window, cx);
+        }
         // The caller was dropped (a recording stopped while it asked): nobody is left to answer.
         if reply.is_some() {
             cx.spawn_in(window, async move |this, cx| {
@@ -113,7 +118,7 @@ impl PromptWindow {
             .detach();
         }
         // Closing the window without answering drops this view, which cancels (see Drop).
-        PromptWindow { title, kind, input, reply }
+        PromptWindow { title, kind, input, reply, focus }
     }
 
     fn answer_text(&mut self, window: &mut Window, cx: &App) {
@@ -343,7 +348,7 @@ impl Render for PromptWindow {
                     ));
             }
         }
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(self.title.clone()).flat())
             .child(body)
             .child(footer)
