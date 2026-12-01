@@ -59,7 +59,7 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Body,
-    /// Overall timeout in seconds (0 = the client default, 120 s).
+    /// Overall timeout in seconds (0 = the client default: 120 s, and more for a large body).
     pub timeout_secs: u64,
     /// The largest response body read into memory; a bigger one fails the request. `None` reads any
     /// size (downloads, images); set it for small answers from addresses the user typed.

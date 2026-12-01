@@ -34,6 +34,9 @@ impl SharedRegistry {
     }
 }
 
+/// A download's size isn't known before it starts, and a video takes more than the usual two minutes.
+const DOWNLOAD_TIMEOUT_SECS: u64 = 60 * 60;
+
 /// `https://x.y/a/b.png?q=1` → `b.png`; empty → `download`.
 pub fn file_name_from_url(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
@@ -64,9 +67,9 @@ impl Uploaders for SharedRegistry {
     fn download(&self, url: &str) -> BoxFuture<'_, Result<Downloaded, UploadError>> {
         let url = url.to_string();
         Box::pin(async move {
-            let resp = laqta_http::send(laqta_http::Request::new(laqta_http::Method::Get, url.clone()))
-                .await
-                .map_err(|e| UploadError::Network(e.to_string()))?;
+            let mut request = laqta_http::Request::new(laqta_http::Method::Get, url.clone());
+            request.timeout_secs = DOWNLOAD_TIMEOUT_SECS;
+            let resp = laqta_http::send(request).await.map_err(|e| UploadError::Network(e.to_string()))?;
             if !(200..300).contains(&resp.status) {
                 return Err(UploadError::Server { status: resp.status, body: resp.text() });
             }

@@ -193,7 +193,7 @@ fn release_if_idle(shared: &Arc<Shared>) -> bool {
 fn build_client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .user_agent(concat!("Laqta/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(120))
+        .timeout(crate::client::DEFAULT_TIMEOUT)
         .connect_timeout(Duration::from_secs(30))
         .build()
 }
