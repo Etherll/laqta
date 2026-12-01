@@ -502,8 +502,14 @@ impl AnnotationKind {
     /// Whether `p` hits the annotation, with `tolerance` pixels of slack.
     pub fn hit(&self, p: PointF, tolerance: f32) -> bool {
         match self {
-            AnnotationKind::Line { start, end, .. } | AnnotationKind::Arrow { start, end, .. } => {
-                segment_distance(p, *start, *end) <= tolerance
+            AnnotationKind::Line { start, end, curve } | AnnotationKind::Arrow { start, end, curve } => {
+                let c = curve.unwrap_or(PointF::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0));
+                let at = |i: u8| {
+                    let (t, u) = (f32::from(i) / 16.0, 1.0 - f32::from(i) / 16.0);
+                    let mix = |a: f32, b: f32, z: f32| u * u * a + 2.0 * u * t * b + t * t * z;
+                    PointF::new(mix(start.x, c.x, end.x), mix(start.y, c.y, end.y))
+                };
+                (0..16).any(|i| segment_distance(p, at(i), at(i + 1)) <= tolerance)
             }
             AnnotationKind::Freehand { points } | AnnotationKind::Highlight { points } => match points.as_slice() {
                 [one] => one.distance(p) <= tolerance,

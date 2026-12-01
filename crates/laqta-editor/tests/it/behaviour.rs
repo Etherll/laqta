@@ -53,6 +53,19 @@ fn undo_back_to_the_saved_image_is_unmodified() {
     });
 }
 
+/// A bent arrow is picked on its curve, not on the straight line between its ends.
+#[test]
+fn a_bent_arrow_is_picked_on_its_curve() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Arrow));
+        drag(&mut e, (4.0, 10.0), (60.0, 10.0), Mods::default());
+        drag(&mut e, (32.0, 10.0), (32.0, 46.0), Mods::default());
+        assert!(e.annotation_at(32.0, 28.0), "halfway to the control point");
+        assert!(!e.annotation_at(32.0, 10.0));
+    });
+}
+
 #[test]
 fn export_matches_view() {
     in_pool(|| {
