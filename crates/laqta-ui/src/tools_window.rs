@@ -442,11 +442,9 @@ impl ToolsWindow {
             Ok(match kind {
                 ToolKind::ColorPicker => Job::Colour(f[0].clone()),
                 ToolKind::ImageViewer => Job::View(need(first, "an image")?),
-                ToolKind::ImageComparer => {
-                    Job::Compare(need(first, "an image")?, need(second, "the second image")?, self.num(0, "Tolerance", cx)?)
-                }
+                ToolKind::ImageComparer => Job::Compare(need(first, "an image")?, need(second, "the second image")?, tolerance(&f[0])?),
                 ToolKind::IconConverter => {
-                    let sizes: Vec<u32> = f[0].split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let sizes = icon_sizes(&f[0])?;
                     Job::Icon(need(first, "an image")?, sizes)
                 }
                 ToolKind::ImageCombiner => {
@@ -553,6 +551,16 @@ impl ToolsWindow {
         })
         .detach();
     }
+}
+
+/// The sizes in an icon converter's field, such as "16, 32".
+fn icon_sizes(text: &str) -> Result<Vec<u32>, String> {
+    let parse = |size: &str| size.parse().map_err(|_| format!("\"{size}\" is not a size"));
+    text.split(',').map(str::trim).filter(|size| !size.is_empty()).map(parse).collect()
+}
+
+fn tolerance(text: &str) -> Result<u8, String> {
+    text.parse().map_err(|_| "Tolerance must be a whole number from 0 to 255".to_owned())
 }
 
 enum Job {
@@ -1048,6 +1056,14 @@ mod tests {
 
     use super::*;
     use crate::headless_tests::{QueuedSpawner, install, services};
+
+    #[test]
+    fn a_bad_size_or_tolerance_is_named() {
+        assert_eq!(icon_sizes("16, 32,"), Ok(vec![16, 32]));
+        assert_eq!(icon_sizes("16, 48x48"), Err("\"48x48\" is not a size".into()));
+        assert_eq!(tolerance("255"), Ok(255));
+        assert!(tolerance("300").is_err_and(|e| e.contains("0 to 255")));
+    }
 
     /// `-HashCheck file` opens the hash checker on the file and hashes it straight away.
     #[gpui::test]
