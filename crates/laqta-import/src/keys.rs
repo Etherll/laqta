@@ -23,6 +23,15 @@ const WINFORMS_NAMES: &[(&str, Key)] = &[
     ("OemOpenBrackets", Key::BracketLeft),
     ("OemCloseBrackets", Key::BracketRight),
     ("Oemtilde", Key::Backquote),
+    // WinForms has two names for each of these, and either can be in the file.
+    ("Oem1", Key::Semicolon),
+    ("Oem2", Key::Slash),
+    ("Oem3", Key::Backquote),
+    ("Oem4", Key::BracketLeft),
+    ("Oem5", Key::Backslash),
+    ("Oem6", Key::BracketRight),
+    ("Oem7", Key::Quote),
+    ("Oem102", Key::Backslash),
     ("Add", Key::NumpadAdd),
     ("Subtract", Key::NumpadSubtract),
     ("Multiply", Key::NumpadMultiply),
@@ -127,6 +136,14 @@ mod tests {
         for (text, key) in cases {
             assert_eq!(chord(text, false).unwrap(), Some(KeyChord::new(Modifiers::empty(), key)), "{text}");
         }
+    }
+
+    #[test]
+    fn both_winforms_names_of_a_symbol_key_are_known() {
+        for (word, number) in [("OemSemicolon", "Oem1"), ("OemPipe", "Oem5"), ("OemCloseBrackets", "Oem6"), ("OemQuotes", "Oem7")] {
+            assert_eq!(chord(word, false), chord(number, false), "{number}");
+        }
+        assert_eq!(chord("Oem1, Control", false).unwrap(), Some(KeyChord::new(Modifiers::CTRL, Key::Semicolon)));
     }
 
     #[test]
