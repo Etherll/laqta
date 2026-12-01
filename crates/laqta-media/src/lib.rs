@@ -12,7 +12,7 @@ mod process;
 mod recover;
 
 pub use download::{can_download_ffmpeg, download_ffmpeg};
-pub use locate::{FfmpegPaths, find_ffmpeg};
+pub use locate::{FfmpegPaths, find_ffmpeg, leads_to_ffmpeg};
 pub use media::FfmpegMedia;
 pub use process::FfmpegRecorder;
 pub use recover::recover;

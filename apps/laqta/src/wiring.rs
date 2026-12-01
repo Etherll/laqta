@@ -753,6 +753,18 @@ fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_d
     }
 }
 
+/// The toast of a saved FFmpeg path that is passed over.
+fn ffmpeg_not_used(path: &str, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
+    laqta_ports::Toast {
+        title: "That FFmpeg isn't used".to_owned(),
+        body: format!("There is no ffmpeg with an ffprobe beside it at {path}. Laqta uses another one."),
+        image: None,
+        path: None,
+        url: None,
+        options,
+    }
+}
+
 /// Saves the settings after `Action::DisableHotkeys` flipped them in memory. False when the save failed: the
 /// caller then registers the shortcuts itself, so the switch still takes effect for this run.
 fn persist_hotkey_toggle(settings: Settings, save: &crate::imports::SaveSettings) -> bool {
@@ -1352,6 +1364,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let installed = own_file().is_some_and(|file| installed_copy(&args, &file));
         let autostart = platform.autostart.clone();
         let run_as_admin = run_as_admin.clone();
+        let notifier = notifier.clone();
         Arc::new(move |s: Settings| {
             // A value no process could read the same way is refused before anything is written or applied.
             // A problem the saved settings already have is not this save's (a theme click, the shortcuts
@@ -1374,8 +1387,12 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             if let Ok(mut c) = cloud_options.write() {
                 *c = s.cloud.clone();
             }
-            if let Ok(mut p) = ffmpeg_path.write() {
+            let mut new_ffmpeg = None;
+            if let Ok(mut p) = ffmpeg_path.write()
+                && *p != s.defaults.recording.ffmpeg_path
+            {
                 p.clone_from(&s.defaults.recording.ffmpeg_path);
+                new_ffmpeg = Some(p.clone()).filter(|path| !path.trim().is_empty());
             }
             app.set_settings(s.clone());
             // Keyring reads and the hotkey portal can each take seconds; the caller (often the UI
@@ -1384,9 +1401,16 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             let (uploaders, host_deps, accounts) = (uploaders.clone(), host_deps.clone(), accounts.clone());
             let blocking = spawner.clone();
             let autostart = autostart.clone();
+            let notifier = notifier.clone();
             spawner.spawn(Box::pin(async move {
                 blocking
                     .run_blocking(Box::new(move || {
+                        if let Some(path) = new_ffmpeg.filter(|path| !laqta_media::leads_to_ffmpeg(path)) {
+                            let toast = ffmpeg_not_used(&path, app_b.settings().defaults.general.toast.clone());
+                            if let Err(error) = notifier.toast(toast) {
+                                tracing::warn!(%error, "the FFmpeg notice was not shown");
+                            }
+                        }
                         // Only Windows has an elevated kind of entry. It is a process call, so it stays off the UI thread.
                         // Serialized, and from the latest settings: two quick saves that flip it back and forth
                         // must leave the entry of the last one, whichever thread runs first.
