@@ -26,6 +26,7 @@ use laqta_photo::{
 use smallvec::SmallVec;
 
 use crate::assets::IconName;
+use crate::presenters::editor_toolbar::{redo_reason, undo_reason};
 use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
 use crate::presenters::photo_interaction::PhotoInteraction;
 use crate::presenters::render_gate::ComputeFn;
@@ -1283,8 +1284,24 @@ impl Render for PhotoWindow {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(widgets::icon_button("undo", IconName::Undo2, "Undo", false, cx.listener(|this, _, _, cx| this.undo(cx)), cx))
-                    .child(widgets::icon_button("redo", IconName::Redo2, "Redo", false, cx.listener(|this, _, _, cx| this.redo(cx)), cx)),
+                    .child(widgets::icon_button_with(
+                        "undo",
+                        IconName::Undo2,
+                        "Undo",
+                        false,
+                        undo_reason(self.interaction.view().can_undo).map_err(SharedString::from),
+                        cx.listener(|this, _, _, cx| this.undo(cx)),
+                        cx,
+                    ))
+                    .child(widgets::icon_button_with(
+                        "redo",
+                        IconName::Redo2,
+                        "Redo",
+                        false,
+                        redo_reason(self.interaction.view().can_redo).map_err(SharedString::from),
+                        cx.listener(|this, _, _, cx| this.redo(cx)),
+                        cx,
+                    )),
             )
             .child(widgets::divider_v(cx))
             .child(
