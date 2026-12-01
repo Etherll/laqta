@@ -32,6 +32,8 @@ pub struct CustomUploader {
 impl CustomUploader {
     /// Parses a `.sxcu` file. ShareX 12 files are migrated to the current syntax on the way.
     pub fn parse(json: &str) -> Result<CustomUploader, SxcuError> {
+        // Windows editors put a byte order mark in front.
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
         let raw: Raw = serde_json::from_str(json).map_err(|e| SxcuError::Json(e.to_string()))?;
         raw.into_uploader()
     }
