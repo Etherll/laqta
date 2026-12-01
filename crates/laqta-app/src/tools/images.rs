@@ -254,13 +254,8 @@ fn output_format(ports: &Ports, source: &[u8]) -> ImageFormat {
 
 /// The format an output file name asks for.
 fn format_for_path(path: &Path) -> Result<ImageFormat, AppError> {
-    let extension = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let format = match extension.as_str() {
-        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-        "tif" | "tiff" => Some(ImageFormat::Tiff),
-        _ => ImageFormat::ALL.into_iter().find(|format| format.extension() == extension),
-    };
-    format.ok_or_else(|| AppError::Unsupported(format!("no image format for {}", path.display())))
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    ImageFormat::from_extension(&extension).ok_or_else(|| AppError::Unsupported(format!("no image format for {}", path.display())))
 }
 
 fn options(format: ImageFormat, jpeg_quality: u8) -> EncodeOptions {

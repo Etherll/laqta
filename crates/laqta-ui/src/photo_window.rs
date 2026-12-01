@@ -605,8 +605,7 @@ impl PhotoWindow {
 
     fn save(&mut self, ask: bool, handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         let services = cx.global::<UiState>().services.clone();
-        let format = services.app.settings().defaults.image.format;
-        let opts = laqta_imaging::EncodeOptions { format, jpeg_quality: 90 };
+        let image_settings = services.app.settings().defaults.image.clone();
         // The flatten takes its turn in the edit queue, so the file holds every edit made before Save.
         let (flat, flattened) = futures_channel::oneshot::channel();
         self.edit(
@@ -623,12 +622,11 @@ impl PhotoWindow {
             let _ = rev_tx.send(revision);
             Some(bitmap)
         });
-        let encoded = crate::presenters::output::encode(self.compute.clone(), services.codecs.clone(), flattened, opts);
+        let pool = self.compute.clone();
         let dir = services.app.settings().screenshots_dir.clone();
         let current = self.path.clone();
-        let ext = format.extension();
+        let ext = image_settings.format.extension();
         let task = cx.background_spawn(async move {
-            let bytes = encoded.await?;
             let target = match (ask, current) {
                 (false, Some(p)) => Some(p),
                 _ => rfd::AsyncFileDialog::new()
@@ -639,7 +637,11 @@ impl PhotoWindow {
                     .map(|f| f.path().to_path_buf()),
             };
             match target {
-                Some(p) => crate::presenters::output::write_file(&p, &bytes).map(|()| Some(p)),
+                Some(p) => {
+                    let opts = crate::presenters::output::options_for(&p, &image_settings);
+                    let bytes = crate::presenters::output::encode(pool, services.codecs.clone(), flattened, opts).await?;
+                    crate::presenters::output::write_file(&p, &bytes).map(|()| Some(p))
+                }
                 None => Ok(None),
             }
         });

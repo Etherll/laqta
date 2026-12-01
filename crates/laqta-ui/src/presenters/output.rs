@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use laqta_domain::Bitmap;
+use laqta_domain::workflow::ImageSettings;
+use laqta_domain::{Bitmap, ImageFormat};
 use laqta_imaging::{Codecs, EncodeOptions};
 use laqta_ports::BoxFuture;
 
@@ -25,6 +26,14 @@ pub async fn encode(
         Some(Err(e)) => Err(e.to_string()),
         None => Err("Couldn't encode the image.".to_owned()),
     }
+}
+
+/// How an image saved as `path` is encoded: in the format the file's name asks for, or in the
+/// default format when the name asks for none Laqta writes.
+pub fn options_for(path: &Path, image: &ImageSettings) -> EncodeOptions {
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let format = ImageFormat::from_extension(&extension).unwrap_or(image.format);
+    EncodeOptions { format, jpeg_quality: image.jpeg_quality }
 }
 
 /// Writes `bytes` to `path`, creating its folder. Blocks: call it from a background executor.
@@ -85,6 +94,18 @@ mod tests {
         let path = tmp.path().join("a/b/c.bin");
         write_file(&path, b"xy").unwrap();
         assert_eq!(read_file(&path).unwrap(), b"xy");
+    }
+
+    #[test]
+    fn a_saved_image_is_encoded_as_its_file_name_says() {
+        let image = ImageSettings { jpeg_quality: 70, ..ImageSettings::default() };
+        assert_eq!(image.format, ImageFormat::Png);
+        let of = |name: &str| options_for(Path::new(name), &image);
+        assert_eq!(of("a/photo.JPEG"), EncodeOptions { format: ImageFormat::Jpeg, jpeg_quality: 70 });
+        assert_eq!(of("shot.tiff").format, ImageFormat::Tiff);
+        assert_eq!(of("shot.webp").format, ImageFormat::WebP);
+        assert_eq!(of("shot").format, ImageFormat::Png);
+        assert_eq!(of("shot.v2").format, ImageFormat::Png);
     }
 
     #[test]

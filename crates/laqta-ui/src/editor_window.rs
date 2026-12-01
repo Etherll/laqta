@@ -529,15 +529,15 @@ impl EditorWindow {
             self.chrome.modified = false;
         }
         let handle = window.window_handle();
-        let settings = cx.global::<UiState>().services.app.settings();
-        let format = settings.defaults.image.format;
-        let ext = format.extension();
+        let services = cx.global::<UiState>().services.clone();
+        let settings = services.app.settings();
+        let image_settings = settings.defaults.image.clone();
+        let ext = image_settings.format.extension();
         let image = self.image(snapshot, window, cx);
-        let encoded = self.encoded(format, image, cx);
+        let pool = self.compute.clone();
         let default_dir = settings.screenshots_dir.clone();
         let current = self.path.clone();
         let task = cx.background_spawn(async move {
-            let bytes = encoded.await?;
             let target = match (ask, current) {
                 (false, Some(p)) => Some(p),
                 _ => {
@@ -551,7 +551,11 @@ impl EditorWindow {
                 }
             };
             match target {
-                Some(p) => output::write_file(&p, &bytes).map(|()| Some(p)),
+                Some(p) => {
+                    let opts = output::options_for(&p, &image_settings);
+                    let bytes = output::encode(pool, services.codecs.clone(), image, opts).await?;
+                    output::write_file(&p, &bytes).map(|()| Some(p))
+                }
                 None => Ok(None),
             }
         });
