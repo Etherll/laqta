@@ -142,7 +142,12 @@ fn main() -> ExitCode {
             }));
             if forward.is_empty() {
                 println!("Laqta is already running");
-                return ExitCode::SUCCESS;
+                // Starting it again from the desktop asks for the window, as clicking the tray icon does. A
+                // sign-in start (`-silent`) asks for nothing.
+                if args.silent || args.autoclose {
+                    return ExitCode::SUCCESS;
+                }
+                forward.push(laqta_ipc::Request::Action(laqta_domain::Action::OpenMainWindow));
             }
             for request in &forward {
                 if let Err(e) = client.send_request(request) {
