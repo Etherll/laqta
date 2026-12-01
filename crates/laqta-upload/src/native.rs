@@ -59,6 +59,57 @@ impl Destination for Prefixed {
     }
 }
 
+/// A destination whose folder and link the user wrote with name tokens ("shots/%y/%mo"), read at each upload.
+struct Dated {
+    folder: String,
+    link: String,
+    rng: Arc<dyn Rng>,
+    /// The destination for a folder and a link.
+    make: Box<dyn Fn(String, String) -> Arc<dyn Destination> + Send + Sync>,
+    inner: Arc<dyn Destination>,
+}
+
+impl Dated {
+    fn read(&self) -> (String, String) {
+        // The link has the folder's own tokens at its end. Reading them once gives both the same time, and
+        // leaves alone the `%20` a link may have elsewhere.
+        let at = crate::remote::literal_folder(&self.folder).len();
+        let (head, tokens) = (&self.folder[..at], self.folder[at..].trim_end_matches('/'));
+        let today = crate::sxcu::names::expand_one(tokens, self.rng.as_ref());
+        (format!("{head}{today}"), self.link.replace(tokens, &today))
+    }
+}
+
+/// The destination `make` gives for the account's folder and link.
+fn dated(
+    deps: &HostDeps,
+    account: &HostAccount,
+    make: impl Fn(String, String) -> Arc<dyn Destination> + Send + Sync + 'static,
+) -> Arc<dyn Destination> {
+    let (folder, link) = (account.get("directory").to_owned(), account.get("url_base").to_owned());
+    let inner = make(folder.clone(), link.clone());
+    if !folder.contains('%') {
+        return inner;
+    }
+    Arc::new(Dated { folder, link, rng: deps.csprng.clone(), make: Box::new(make), inner })
+}
+
+impl Destination for Dated {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn upload(&self, request: UploadRequest, progress: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+        let (folder, link) = self.read();
+        let today = (self.make)(folder, link);
+        Box::pin(async move { today.upload(request, progress).await })
+    }
+}
+
 /// `inner`, under the account's path prefix.
 fn prefixed(deps: &HostDeps, account: &HostAccount, inner: Arc<dyn Destination>) -> Arc<dyn Destination> {
     Arc::new(Prefixed { prefix: account.get("path_prefix").into(), rng: deps.csprng.clone(), inner })
@@ -162,12 +213,15 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     host: a.get("host").into(),
                     port: port(a, 21),
                     username: a.get("username").into(),
-                    directory: a.get("directory").into(),
-                    url_base: a.get("url_base").into(),
+                    directory: String::new(),
+                    url_base: String::new(),
                     passive: true,
                     tls,
                 };
-                out.destinations.push(Arc::new(ftp::Ftp::new(cfg, deps.secrets.clone())));
+                let secrets = deps.secrets.clone();
+                out.destinations.push(dated(deps, a, move |directory, url_base| {
+                    Arc::new(ftp::Ftp::new(ftp::FtpConfig { directory, url_base, ..cfg.clone() }, secrets.clone()))
+                }));
             }
             #[cfg(feature = "host-sftp")]
             HostKind::Sftp => {
@@ -181,10 +235,13 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     port: port(a, 22),
                     username: a.get("username").into(),
                     key_path: (!key.is_empty()).then(|| key.into()),
-                    directory: a.get("directory").into(),
-                    url_base: a.get("url_base").into(),
+                    directory: String::new(),
+                    url_base: String::new(),
                 };
-                out.destinations.push(Arc::new(sftp::Sftp::new(cfg, deps.secrets.clone())));
+                let secrets = deps.secrets.clone();
+                out.destinations.push(dated(deps, a, move |directory, url_base| {
+                    Arc::new(sftp::Sftp::new(sftp::SftpConfig { directory, url_base, ..cfg.clone() }, secrets.clone()))
+                }));
             }
             #[cfg(feature = "host-shared-folder")]
             HostKind::SharedFolder => {
@@ -329,4 +386,57 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use laqta_ports::fakes::{CountingRng, FakeSecretStore, FakeShell};
+
+    use super::*;
+
+    struct Named(String);
+
+    impl Destination for Named {
+        fn id(&self) -> &str {
+            "named"
+        }
+        fn name(&self) -> &str {
+            &self.0
+        }
+        fn upload(&self, _: UploadRequest, _: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+            Box::pin(async { Ok(UploadResult { url: Some(self.0.clone()), ..UploadResult::default() }) })
+        }
+    }
+
+    fn uploaded_to(directory: &str, url_base: &str) -> String {
+        let deps = HostDeps {
+            secrets: Arc::new(FakeSecretStore::default()),
+            shell: Arc::new(FakeShell::default()),
+            csprng: Arc::new(CountingRng::default()),
+            now_unix: Arc::new(|| 0),
+        };
+        let mut account = HostAccount::new(HostKind::Ftp);
+        account.values.insert("directory".into(), directory.into());
+        account.values.insert("url_base".into(), url_base.into());
+        let host = dated(&deps, &account, |folder, link| Arc::new(Named(format!("{folder} {link}"))));
+        let request = UploadRequest {
+            file_name: "a.png".into(),
+            kind: laqta_ports::UploadKind::Image,
+            data: laqta_ports::UploadData::Bytes(Vec::new()),
+            mime: "image/png".into(),
+        };
+        futures_lite::future::block_on(host.upload(request, Arc::new(|_, _| {}))).unwrap().url.unwrap()
+    }
+
+    #[test]
+    fn a_folder_with_tokens_and_its_link_are_read_at_each_upload() {
+        let year = jiff::Zoned::now().year();
+        assert_eq!(
+            uploaded_to("/www/shots/in %y/", "https://x.test/My%20shots/in %y"),
+            format!("/www/shots/in {year} https://x.test/My%20shots/in {year}")
+        );
+        assert_eq!(uploaded_to("%y", "https://x.test/%d0%9f"), format!("{year} https://x.test/%d0%9f"));
+        assert_eq!(uploaded_to("/www/shots", "https://x.test/%y"), "/www/shots https://x.test/%y");
+    }
 }

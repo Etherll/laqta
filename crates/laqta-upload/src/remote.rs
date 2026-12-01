@@ -70,8 +70,7 @@ fn start_or(path: String, start: &str) -> String {
 }
 
 /// The part of a prefix before its first name token, up to the last `/`: "shots/%y/" starts at "shots/".
-#[cfg(feature = "host-s3")]
-fn literal_folder(prefix: &str) -> &str {
+pub(crate) fn literal_folder(prefix: &str) -> &str {
     match prefix.find('%') {
         Some(token) => prefix[..token].rfind('/').map_or("", |slash| &prefix[..=slash]),
         None => prefix,
@@ -175,7 +174,7 @@ fn ftp_config(account: &HostAccount) -> crate::hosts::ftp::FtpConfig {
         host: account.get("host").into(),
         port: account.get("port").trim().parse().unwrap_or(21),
         username: account.get("username").into(),
-        directory: account.get("directory").into(),
+        directory: literal_folder(account.get("directory")).into(),
         url_base: String::new(),
         passive: true,
         tls,
@@ -190,7 +189,7 @@ fn sftp_config(account: &HostAccount) -> crate::hosts::sftp::SftpConfig {
         port: account.get("port").trim().parse().unwrap_or(22),
         username: account.get("username").into(),
         key_path: (!key.is_empty()).then(|| PathBuf::from(key)),
-        directory: account.get("directory").into(),
+        directory: literal_folder(account.get("directory")).into(),
         url_base: String::new(),
     }
 }
