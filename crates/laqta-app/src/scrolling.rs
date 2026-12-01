@@ -1,7 +1,8 @@
 //! Scrolling capture: select a region, then capture it, scroll the window under it through
 //! `InputSynth`, and stitch each frame with `laqta_imaging::stitch` until the page stops moving.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use laqta_domain::geometry::PhysRect;
@@ -23,12 +24,41 @@ const MANUAL_END_UNCHANGED: u32 = 6;
 /// The same before the page has moved at all: the user is still reading the notice and reaching for the page.
 const MANUAL_START_UNCHANGED: u32 = 34;
 
+/// The scrolling capture a second press can stop. The slot is free again when it ends, however it ends.
+struct Running<'a> {
+    app: &'a App,
+    stop: Arc<AtomicBool>,
+}
+
+impl<'a> Running<'a> {
+    fn new(app: &'a App) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        *app.scrolling.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&stop));
+        Running { app, stop }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.app.scrolling.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 impl App {
     pub(crate) async fn scrolling_capture(
         self: &Arc<Self>,
         ts: TaskSettings,
         _workflow: Option<WorkflowId>,
     ) -> Result<Dispatched, AppError> {
+        // A second press ends the running one, which keeps what it has, as it does for a recording.
+        if let Some(running) = self.scrolling.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            running.store(true, Ordering::SeqCst);
+            return Ok(Dispatched::Done);
+        }
         let frames = self.frames(&ts).await?;
         let sel = region::pick(&self.ports, frames, &ts.capture.region).await?;
         let rect = sel.rects.iter().copied().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no region selected".to_owned()))?;
@@ -42,6 +72,7 @@ impl App {
         // The wheel and keys go to the window under the middle of the region.
         let (x, y) = (rect.x.saturating_add_unsigned(rect.width / 2), rect.y.saturating_add_unsigned(rect.height / 2));
 
+        let running = Running::new(self);
         self.pause(scrolling.start_delay_ms).await;
         let first = self.capture_rect(rect, request).await?;
         let options =
@@ -54,7 +85,7 @@ impl App {
         let mut unchanged = 0;
         let mut manual = false;
         let mut moved = false;
-        while taken < max_frames {
+        while taken < max_frames && !running.stopped() {
             if !manual {
                 match self.ports.input.scroll(x, y, scrolling.method, scrolling.scroll_amount) {
                     Ok(()) => {}
@@ -106,6 +137,7 @@ impl App {
             }
         }
 
+        drop(running);
         let image = self.on_compute(move || stitcher.result()).await?;
         // Same job as `App::submit` for a region capture, so the after-capture tasks run.
         let info = sel

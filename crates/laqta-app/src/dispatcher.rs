@@ -129,6 +129,8 @@ pub struct App {
     pub(crate) last_recording_area: std::sync::Mutex<Option<PhysRect>>,
     /// The running auto capture's stop flag.
     pub(crate) auto_capture: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// The running scrolling capture's stop flag.
+    pub(crate) scrolling: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Live watch-folder handles, each with its folder's settings; replaced by `start_watch_folders`.
     pub(crate) watches: std::sync::Mutex<Vec<(laqta_domain::settings::WatchFolder, laqta_ports::WatchHandle)>>,
     /// What the borderless and top-most toggles switched on.
@@ -164,6 +166,7 @@ impl App {
             finishing_recordings: 0.into(),
             last_recording_area: std::sync::Mutex::new(None),
             auto_capture: std::sync::Mutex::new(None),
+            scrolling: std::sync::Mutex::new(None),
             watches: std::sync::Mutex::new(Vec::new()),
             window_toggles: Default::default(),
             history: std::sync::OnceLock::new(),

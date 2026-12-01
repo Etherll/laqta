@@ -111,6 +111,41 @@ impl InputSynth for NoInput {
     }
 }
 
+/// Presses the shortcut again during the third scroll.
+#[derive(Default)]
+struct PressAgain {
+    app: std::sync::OnceLock<std::sync::Weak<App>>,
+    calls: Mutex<u32>,
+}
+
+impl InputSynth for PressAgain {
+    fn scroll(&self, _x: i32, _y: i32, _method: ScrollMethod, _amount: u32) -> Result<(), PortError> {
+        *self.calls.lock().unwrap() += 1;
+        if *self.calls.lock().unwrap() == 3 {
+            let app = self.app.get().and_then(std::sync::Weak::upgrade).unwrap();
+            assert_eq!(block_on(app.dispatch(Action::ScrollingCapture, None)).unwrap(), Dispatched::Done);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_second_press_ends_it_with_what_it_has() {
+    let tmp = TempDir::new().unwrap();
+    let input = Arc::new(PressAgain::default());
+    let h = harness(tmp.path(), Page::new(60, 5), input.clone(), |_| {});
+    input.app.set(Arc::downgrade(&h.app)).unwrap();
+
+    assert!(matches!(scroll(&h, drag_region()), Ok(Dispatched::Task(_))));
+
+    let (width, height, pixels) = saved(tmp.path());
+    assert_eq!((width, height), (REGION.width, REGION.height + 3 * 5));
+    assert!(pixels == page_rows(0, height));
+    assert_eq!(*input.calls.lock().unwrap(), 3);
+    // The next press starts one again.
+    assert!(matches!(scroll(&h, drag_region()), Ok(Dispatched::Task(_))));
+}
+
 struct H {
     app: Arc<App>,
     overlay: Arc<FakeOverlay>,
