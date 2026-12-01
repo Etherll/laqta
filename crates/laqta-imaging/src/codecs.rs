@@ -19,7 +19,8 @@ pub enum CodecError {
     Unknown,
     #[error("encode: {0}")]
     Encode(String),
-    /// The image has a side longer than the format holds: 65535 pixels for JPEG and GIF, 16384 for WebP.
+    /// The image is larger than its format holds (a side over 65535 pixels for JPEG and GIF, 16384 for WebP) or than
+    /// the decoders accept (`MAX_PIXELS`).
     #[error("{width}x{height} is too large for the format")]
     TooLarge { width: u32, height: u32 },
     #[error("decode: {0}")]
@@ -138,6 +139,17 @@ fn decode_builtin(f: ImageFormat, bytes: &[u8]) -> Result<Bitmap, CodecError> {
     }
 }
 
+/// The most pixels a decoder accepts: 16384 x 16384, what the old JPEG limit allowed.
+const MAX_PIXELS: u64 = 1 << 28;
+
+/// Refuses a `width` x `height` picture over `MAX_PIXELS` before any buffer is sized for it.
+fn check_pixels(width: u32, height: u32) -> Result<(), CodecError> {
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(CodecError::TooLarge { width, height });
+    }
+    Ok(())
+}
+
 /// GIF palette speed: 10 is the crate's suggested balance of speed and quality.
 const GIF_SPEED: i32 = 10;
 
@@ -158,12 +170,14 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
-    // The decoder's own limit is 16384 pixels, under what the encoder above writes.
+    // The format allows sides up to u16::MAX; `check_pixels` bounds the area before any pixel is decoded.
     let side = usize::from(u16::MAX);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(side).set_max_height(side);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), options);
-    let pixels = decoder.decode().map_err(dec_err)?;
+    decoder.decode_headers().map_err(dec_err)?;
     let info = decoder.info().ok_or_else(|| CodecError::Decode("jpeg headers missing".into()))?;
+    check_pixels(u32::from(info.width), u32::from(info.height))?;
+    let pixels = decoder.decode().map_err(dec_err)?;
     upright(bitmap(u32::from(info.width), u32::from(info.height), pixels)?, exif_orientation(bytes))
 }
 
@@ -220,18 +234,20 @@ fn decode_gif(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     if screen_w == 0 || screen_h == 0 {
         return Err(CodecError::Decode("gif logical screen is empty".into()));
     }
-    let frame = decoder.read_next_frame().map_err(dec_err)?.ok_or_else(|| CodecError::Decode("gif has no frames".into()))?;
+    check_pixels(screen_w as u32, screen_h as u32)?;
+    // The frame's size is read before its pixels, so an oversized frame is refused before its buffer exists.
+    let frame = decoder.next_frame_info().map_err(dec_err)?.ok_or_else(|| CodecError::Decode("gif has no frames".into()))?;
     let (left, top) = (usize::from(frame.left), usize::from(frame.top));
     let (frame_w, frame_h) = (usize::from(frame.width), usize::from(frame.height));
-    if frame.buffer.len() != frame_w * frame_h * 4 {
-        return Err(CodecError::Decode("gif frame is not RGBA".into()));
-    }
+    check_pixels(frame_w as u32, frame_h as u32)?;
+    let mut frame_rgba = vec![0u8; decoder.buffer_size()];
+    decoder.read_into_buffer(&mut frame_rgba).map_err(dec_err)?;
 
     let mut canvas = vec![0u8; screen_w * screen_h * 4];
     if left < screen_w && top < screen_h {
         let cols = frame_w.min(screen_w - left);
         for y in 0..frame_h.min(screen_h - top) {
-            let src = &frame.buffer[y * frame_w * 4..y * frame_w * 4 + cols * 4];
+            let src = &frame_rgba[y * frame_w * 4..y * frame_w * 4 + cols * 4];
             let start = ((top + y) * screen_w + left) * 4;
             canvas[start..start + cols * 4].copy_from_slice(src);
         }
@@ -292,6 +308,7 @@ fn encode_webp(img: &Bitmap) -> Result<Vec<u8>, CodecError> {
 fn decode_webp(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     let mut decoder = ::image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(dec_err)?;
     let (w, h) = decoder.dimensions();
+    check_pixels(w, h)?;
     let has_alpha = decoder.has_alpha();
     let size = decoder.output_buffer_size().ok_or_else(|| CodecError::Decode("webp size overflows".into()))?;
     let mut buf = vec![0u8; size];
@@ -304,6 +321,7 @@ fn decode_png(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     let mut decoder = ::png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(::png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(dec_err)?;
+    check_pixels(reader.info().width, reader.info().height)?;
     let size = reader.output_buffer_size().ok_or_else(|| CodecError::Decode("png size overflows".into()))?;
     let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(dec_err)?;
@@ -482,6 +500,57 @@ mod tests {
                 assert!(matches!(error, CodecError::TooLarge { width: 1, height: 65_536 }), "{format:?}: {error}");
             }
             assert!(Codecs::builtin().encode(&tall, &opts(ImageFormat::Png)).is_ok());
+        });
+    }
+
+    /// CRC-32, as PNG chunks use it.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn headers_claiming_too_many_pixels_are_refused_before_decoding() {
+        pool().install(|| {
+            // JPEG: after the SOF0 marker come its length and precision, then height and width, 16 bits each.
+            let mut jpeg = encode(&gradient(), ImageFormat::Jpeg);
+            let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+            jpeg[sof + 5..sof + 9].fill(0xFF);
+            let error = Codecs::builtin().decode(&jpeg).unwrap_err();
+            assert!(matches!(error, CodecError::TooLarge { width: 65_535, height: 65_535 }), "jpeg: {error}");
+
+            // GIF: a 65535 x 65535 logical screen, then a 1 x 1 frame.
+            let screen_too_big =
+                [&b"GIF89a\xff\xff\xff\xff\x80\x00\x00"[..], &[0, 0, 0, 255, 255, 255], &[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0], &[2, 0, 0x3b]]
+                    .concat();
+            let error = Codecs::builtin().decode(&screen_too_big).unwrap_err();
+            assert!(matches!(error, CodecError::TooLarge { width: 65_535, height: 65_535 }), "gif screen: {error}");
+
+            // GIF: a 1 x 1 logical screen, then a 65535 x 65535 frame.
+            let frame_too_big = [
+                &b"GIF89a\x01\x00\x01\x00\x80\x00\x00"[..],
+                &[0, 0, 0, 255, 255, 255],
+                &[0x2c, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0],
+                &[2, 0, 0x3b],
+            ]
+            .concat();
+            let error = Codecs::builtin().decode(&frame_too_big).unwrap_err();
+            assert!(matches!(error, CodecError::TooLarge { width: 65_535, height: 65_535 }), "gif frame: {error}");
+
+            // PNG: IHDR is the first chunk, width and height 32 bits each after its 8-byte header; the CRC covers the chunk.
+            let mut png = encode(&one_pixel([0, 0, 0, 255]), ImageFormat::Png);
+            png[16..20].copy_from_slice(&65_535u32.to_be_bytes());
+            png[20..24].copy_from_slice(&65_535u32.to_be_bytes());
+            let crc = crc32(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.to_be_bytes());
+            let error = Codecs::builtin().decode(&png).unwrap_err();
+            assert!(matches!(error, CodecError::TooLarge { width: 65_535, height: 65_535 }), "png: {error}");
         });
     }
 
