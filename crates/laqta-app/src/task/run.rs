@@ -47,7 +47,8 @@ pub(super) async fn capture(
 ) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
-    let mut job = Job { cx, id, settings, info, stop, file: None, upload_sound: Default::default(), save_error: None };
+    let mut job =
+        Job { cx, id, settings, info, stop, file: None, upload_sound: Default::default(), save_error: None, copied: Default::default() };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
     // failure that the caller reports (ADR 020), but the file still goes first.
@@ -80,6 +81,8 @@ pub(super) struct Job {
     pub(super) upload_sound: std::sync::atomic::AtomicBool,
     /// Why the save failed, when it did. The toast reports it, since there is no saved file to name.
     pub(super) save_error: Option<String>,
+    /// The image went on the clipboard, so the toast may say so.
+    pub(super) copied: AtomicBool,
 }
 
 impl Job {
@@ -585,7 +588,10 @@ impl Job {
         self.checkpoint()?;
         let image = image.clone();
         match self.clipboard(move |clipboard| clipboard.set_image(&image)).await {
-            Ok(()) => self.emit(TaskEvent::Copied { id: self.id }),
+            Ok(()) => {
+                self.copied.store(true, Ordering::Relaxed);
+                self.emit(TaskEvent::Copied { id: self.id });
+            }
             Err(error) => self.emit(TaskEvent::CopyFailed { id: self.id, reason: error.to_string() }),
         }
         Ok(())
@@ -786,9 +792,12 @@ impl Job {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
             }
             Some(saved) => ("Screenshot saved", where_saved(&saved.path), Some(saved.path.clone())),
-            None => match &self.save_error {
-                Some(error) => ("Screenshot not saved", error.clone(), None),
-                None => ("Screenshot copied", String::new(), None),
+            None => match (&self.save_error, &url) {
+                (Some(error), _) => ("Screenshot not saved", error.clone(), None),
+                (None, Some(url)) => ("Screenshot uploaded", url.clone(), None),
+                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", String::new(), None),
+                // Pinned, read or printed: each shows its own result.
+                (None, None) => ("Screenshot taken", String::new(), None),
             },
         };
         let toast = Toast { title: title.to_owned(), body, image: preview, path, url, options: self.settings.general.toast.clone() };
