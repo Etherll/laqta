@@ -20,8 +20,10 @@ use crate::gpu_image::render_image;
 
 pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     let Some(render) = render_image(&image) else { return };
-    // Physical pixels shown at 1:1 on a scale-1 display; HiDPI displays show them at logical size.
-    let (w, h) = (image.width().max(16) as f32, image.height().max(16) as f32);
+    let pixels = (image.width().max(16) as f32, image.height().max(16) as f32);
+    // `PinView` fits the window again when its display has another scale.
+    let scale = crate::recording_bar::open_scale(cx);
+    let (w, h) = (pixels.0 / scale, pixels.1 / scale);
     let options = WindowOptions {
         window_bounds: Some(crate::chrome::centered(w, window_height(h), cx)),
         titlebar: None,
@@ -33,8 +35,9 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
         app_id: Some("laqta-pin".into()),
         ..Default::default()
     };
-    match crate::popup::open(options, cx, |_, cx| cx.new(|cx| PinView { image: render, base: (w, h), zoom: 1.0, focus: cx.focus_handle() }))
-    {
+    match crate::popup::open(options, cx, |_, cx| {
+        cx.new(|cx| PinView { image: render, pixels, scale, zoom: 1.0, focus: cx.focus_handle() })
+    }) {
         Ok(handle) => {
             cx.default_global::<Pins>().0.push(handle.into());
         }
@@ -57,15 +60,33 @@ pub(crate) fn close_all(cx: &mut App) {
 
 struct PinView {
     image: Arc<RenderImage>,
-    base: (f32, f32),
+    pixels: (f32, f32),
+    /// The scale of the display the window was last sized for.
+    scale: f32,
     zoom: f32,
     focus: FocusHandle,
+}
+
+impl PinView {
+    /// The image's size in logical pixels: one image pixel on one screen pixel, times the zoom.
+    fn shown(&self) -> (f32, f32) {
+        (self.pixels.0 / self.scale * self.zoom, self.pixels.1 / self.scale * self.zoom)
+    }
+
+    fn fit(&self, window: &mut Window) {
+        let (w, h) = self.shown();
+        window.resize(size(px(w), px(window_height(h))));
+    }
 }
 
 impl Render for PinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.focus(&self.focus, cx);
-        let (w, h) = (self.base.0 * self.zoom, self.base.1 * self.zoom);
+        if self.scale != window.scale_factor() {
+            self.scale = window.scale_factor();
+            cx.defer_in(window, |this, window, _| this.fit(window));
+        }
+        let (w, h) = self.shown();
         div()
             .id("pin")
             .track_focus(&self.focus)
@@ -94,7 +115,7 @@ impl Render for PinView {
                 let next = (this.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.1, 8.0);
                 if (next - this.zoom).abs() > f32::EPSILON {
                     this.zoom = next;
-                    window.resize(size(px(this.base.0 * next), px(window_height(this.base.1 * next))));
+                    this.fit(window);
                     cx.notify();
                 }
             }))
