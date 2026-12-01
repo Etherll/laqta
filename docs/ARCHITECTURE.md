@@ -544,8 +544,12 @@ emits a `StepFailed` warning event ("recording area") so the UI can tell the use
 overlaps the area, the refusal stands and the recording fails.
 
 The recording bar, its border and the countdown are left out of the video through the native-window
-hook (`NativeWindow::ExcludeFromCapture`, `WDA_EXCLUDEFROMCAPTURE` on Windows; other platforms
-answer false).
+hook (`NativeWindow::ExcludeFromCapture`, `WDA_EXCLUDEFROMCAPTURE` on Windows, a KWin
+script setting `excludeFromCapture` on KWin 6.6 or later), and on macOS by the stream's filter.
+`UiServices::excludes_from_capture` says whether that works on the running system. Where it does not
+(X11, other Wayland compositors, Windows before 10 2004, Remote Desktop), the bar goes outside the
+area: beside it, else on a screen the area does not touch. When there is no room, the bar is in the
+video, or hidden if `hide_bar_in_video` is set. GNOME on Wayland has no layer-shell, so no bar opens.
 
 ---
 

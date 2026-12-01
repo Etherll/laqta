@@ -307,8 +307,8 @@ impl ToolHost for UiHandle {
     }
 }
 
-/// What `UiServices::native_window` does to a window. All but `CoverScreen` are Windows behaviour and
-/// `CoverScreen` is macOS behaviour; a platform answers false to what it does not need.
+/// What `UiServices::native_window` does to a window. `CoverScreen` is macOS behaviour,
+/// `ExcludeFromCapture` is for Windows and KDE Plasma, and the rest are Windows behaviour; a platform answers false to what it does not need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeWindow {
     /// A borderless popup keeps only what it paints: no outline or shadow drawn by the OS.
@@ -337,6 +337,14 @@ pub enum NativeWindow {
 
 /// `UiServices::native_window`: true when the platform did what was asked.
 pub type NativeWindowHook = Arc<dyn Fn(&gpui::Window, NativeWindow) -> bool + Send + Sync>;
+
+/// `UiServices::excludes_from_capture`: whether the system keeps the recording windows out of a
+/// recording now (by `NativeWindow::ExcludeFromCapture`, or on macOS by the stream itself). Where it
+/// does not, the bar is placed outside the recorded area.
+pub type ExcludesFromCaptureHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// `UiServices::wayland_outputs`: the compositor's outputs, read fresh. A quick round trip.
+pub type WaylandOutputsHook = Arc<dyn Fn() -> Vec<crate::presenters::monitor_placement::WaylandOutput> + Send + Sync>;
 
 /// `UiServices::logical_rect`: a rect in the ports' physical pixels as `[x, y, width, height]` in
 /// the desktop's logical pixels. Windows and X11 need none: there a rect divided by its display's
@@ -478,6 +486,10 @@ pub struct UiServices {
     /// Asks the platform to do something to a window that GPUI has no call for. It returns
     /// false where the platform needs nothing done, or can't do it.
     pub native_window: NativeWindowHook,
+    /// Whether a recording leaves the recording windows out.
+    pub excludes_from_capture: ExcludesFromCaptureHook,
+    /// The outputs' real layout on Wayland, for placing a window off an area. `None` elsewhere.
+    pub wayland_outputs: Option<WaylandOutputsHook>,
     /// Maps a physical rect to logical desktop pixels where dividing by the scale is not enough.
     pub logical_rect: Option<LogicalRectHook>,
     /// Privacy permissions for the onboarding window. `None` where the OS has none to grant.

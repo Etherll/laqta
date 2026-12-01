@@ -934,12 +934,12 @@ fn the_countdown_is_closed_before_the_stream_opens() {
 }
 
 #[test]
-fn recording_started_carries_the_border_setting_of_the_task() {
+fn recording_started_carries_the_border_and_bar_settings_of_the_task() {
     in_pool(|| {
-        let border_of = |seen: &[TaskEvent]| {
+        let border_and_hide = |seen: &[TaskEvent]| {
             seen.iter()
                 .find_map(|e| match e {
-                    TaskEvent::RecordingStarted { show_border, .. } => Some(*show_border),
+                    TaskEvent::RecordingStarted { show_border, hide_bar_in_video, .. } => Some((*show_border, *hide_bar_in_video)),
                     _ => None,
                 })
                 .expect("the recording started")
@@ -949,9 +949,10 @@ fn recording_started_carries_the_border_setting_of_the_task() {
             let mut h = harness(tmp.path(), |s| {
                 custom_region(s);
                 s.defaults.recording.show_border = show;
+                s.defaults.recording.hide_bar_in_video = !show;
             });
             start(&h, Action::ScreenRecorderCustomRegion).unwrap();
-            assert_eq!(border_of(&events(&mut h)), show, "the default setting");
+            assert_eq!(border_and_hide(&events(&mut h)), (show, !show), "the default settings");
         }
 
         // A workflow's own recording section wins over the defaults.
@@ -962,7 +963,7 @@ fn recording_started_carries_the_border_setting_of_the_task() {
             hotkey: None,
             enabled: true,
             patch: TaskSettingsPatch {
-                recording: Some(RecordingSettings { show_border: false, ..RecordingSettings::default() }),
+                recording: Some(RecordingSettings { show_border: false, hide_bar_in_video: true, ..RecordingSettings::default() }),
                 ..TaskSettingsPatch::default()
             },
         };
@@ -972,7 +973,7 @@ fn recording_started_carries_the_border_setting_of_the_task() {
             s.workflows.push(workflow);
         });
         block_on(h.app.dispatch(Action::ScreenRecorderCustomRegion, Some(WorkflowId(7)))).unwrap();
-        assert!(!border_of(&events(&mut h)), "the workflow turns the border off");
+        assert_eq!(border_and_hide(&events(&mut h)), (false, true), "the workflow turns the border off and hides the bar");
     });
 }
 

@@ -428,7 +428,7 @@ impl Session {
         // The pointer highlight is one of our windows and belongs in the video, so it has to exist
         // before the windows are listed.
         let highlight = crate::disc::prepare();
-        let content = shareable_content()?.0;
+        let content = content_with_own_app()?;
         let filter = content_filter(&content, display_id, highlight)?;
         let config = configuration(region, show_cursor, fps, system_audio);
         let shared = Arc::new(Shared::new(region.pixels));
@@ -550,6 +550,30 @@ fn shareable_content() -> Result<Handoff<Retained<SCShareableContent>>, PortErro
         Ok(Err((code, text))) => Err(sck_error(code, &text, "list the screens")),
         Err(_) => Err(PortError::Failed("ScreenCaptureKit did not list the screens in time".into())),
     }
+}
+
+/// How long, and how far apart, the shareable list is asked for this app.
+const OWN_APP_WAIT: Duration = Duration::from_secs(1);
+const OWN_APP_PAUSE: Duration = Duration::from_millis(50);
+
+/// The shareable content once this app is in it. ScreenCaptureKit lists an app only once it has a
+/// window, and the recording bar, often the only one, opens while the stream starts: a filter made
+/// before that would leave nothing out. A list without the app is used in the end.
+fn content_with_own_app() -> Result<Retained<SCShareableContent>, PortError> {
+    let pid = i32::try_from(std::process::id()).ok();
+    let mut content = shareable_content()?.0;
+    let started = std::time::Instant::now();
+    while started.elapsed() < OWN_APP_WAIT {
+        // SAFETY: property reads on the live content object and its apps.
+        if unsafe { content.applications().to_vec() }.iter().any(|app| Some(unsafe { app.processID() }) == pid) {
+            break;
+        }
+        std::thread::sleep(OWN_APP_PAUSE);
+        // A listing that fails now leaves the one there is.
+        let Ok(next) = shareable_content() else { break };
+        content = next.0;
+    }
+    Ok(content)
 }
 
 /// The whole display without this process's windows, so the recording bar and border stay out of

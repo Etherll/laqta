@@ -18,7 +18,7 @@ use super::layout::to_physical;
 
 /// How long one query may take, script load to callback.
 const BUDGET: Duration = Duration::from_secs(2);
-const KWIN: &str = "org.kde.KWin";
+pub(super) const KWIN: &str = "org.kde.KWin";
 const CALLBACK_PATH: &str = "/laqta/kwin";
 const CALLBACK_IFACE: &str = "org.laqta.KWin";
 const CALLBACK_MEMBER: &str = "windows";
@@ -58,7 +58,7 @@ pub fn is_kde(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|desktops| desktops.split(':').any(|d| d.eq_ignore_ascii_case("KDE")))
 }
 
-fn fail(e: impl std::fmt::Display) -> PortError {
+pub(super) fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("KWin: {e}"))
 }
 
@@ -81,7 +81,7 @@ async fn query() -> Result<String, PortError> {
     .await
 }
 
-async fn within<T>(budget: Duration, work: impl std::future::Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
+pub(super) async fn within<T>(budget: Duration, work: impl std::future::Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
     future::or(work, async {
         async_io::Timer::after(budget).await;
         Err(fail("no answer in time"))
@@ -90,7 +90,7 @@ async fn within<T>(budget: Duration, work: impl std::future::Future<Output = Res
 }
 
 /// A new file only this user can read, so nothing else can swap the script KWin runs.
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(super) fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
@@ -132,7 +132,7 @@ fn script(name: &str) -> String {
 }
 
 /// KWin reads the script from a file: the runtime dir, else the temp dir.
-fn script_dir() -> PathBuf {
+pub(super) fn script_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
 }
 

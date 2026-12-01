@@ -435,6 +435,9 @@ pub struct RecordingSettings {
     /// Stop automatically after this many seconds (0 = off).
     pub fixed_duration_secs: u32,
     pub show_border: bool,
+    /// No recording bar where it would be in the video: the area leaves no room for it, and the
+    /// system cannot leave a window out of a recording.
+    pub hide_bar_in_video: bool,
     /// Extra FFmpeg arguments added before the output (power users).
     pub custom_args: String,
     /// Path to FFmpeg; empty = PATH or the downloaded copy.
@@ -516,6 +519,7 @@ impl Default for RecordingSettings {
             countdown_secs: 0,
             fixed_duration_secs: 0,
             show_border: true,
+            hide_bar_in_video: false,
             custom_args: String::new(),
             ffmpeg_path: String::new(),
             highlight_mouse: false,

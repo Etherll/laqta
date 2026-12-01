@@ -215,6 +215,8 @@ pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
         analyzer_models: Arc::new(|_, _| Box::pin(async { Err("no network in tests".into()) })),
         prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
         native_window: Arc::new(|_, _| false),
+        excludes_from_capture: Arc::new(|| false),
+        wayland_outputs: None,
         logical_rect: None,
         permissions: None,
         autostart: Arc::new(NoShell),
