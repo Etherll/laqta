@@ -117,6 +117,7 @@ fn slot(object: &Object, key: &str, current: &str, file: &str, selections: &Sele
         return current.to_owned();
     };
     match jobs::destination(key, name) {
+        Some(Destination::Id("ftp")) if selections.sftp => "sftp".to_owned(),
         Some(Destination::Id(id)) => id.to_owned(),
         Some(Destination::SameAsFile) => file.to_owned(),
         Some(Destination::Custom(kind)) => match selections.get(kind) {

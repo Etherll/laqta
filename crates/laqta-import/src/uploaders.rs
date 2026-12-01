@@ -15,6 +15,8 @@ pub(crate) struct Selections {
     file: Option<String>,
     url_shortener: Option<String>,
     url_sharer: Option<String>,
+    /// The FTP account ShareX uploads with is an SFTP one, which is a kind of its own in Laqta.
+    pub(crate) sftp: bool,
 }
 
 impl Selections {
@@ -61,6 +63,7 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         file: selected(root, "File", &names),
         url_shortener: selected(root, "URLShortener", &names),
         url_sharer: selected(root, "URLSharingService", &names),
+        sftp: false,
     };
 
     if json::text(root, "ImgurAccountType").is_some_and(|kind| kind.eq_ignore_ascii_case("User")) {
@@ -161,6 +164,9 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
         let name = json::text(object, "Name").unwrap_or("(unnamed)");
         let protocol = json::text(object, "Protocol").unwrap_or("FTP");
         let kind = if protocol.eq_ignore_ascii_case("SFTP") { HostKind::Sftp } else { HostKind::Ftp };
+        if !ftp_taken && !sftp_taken {
+            out.selections.sftp = kind == HostKind::Sftp;
+        }
         let taken = if kind == HostKind::Sftp { &mut sftp_taken } else { &mut ftp_taken };
         if std::mem::replace(taken, true) {
             warnings.push(format!("FTP account `{name}` skipped: Laqta keeps one {} account", kind.label()));

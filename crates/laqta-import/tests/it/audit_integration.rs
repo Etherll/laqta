@@ -38,6 +38,22 @@ fn audit_bug_ftp_selected_account_ignored() {
     assert_eq!(ftp.values.get("host").map(String::as_str), Some("used.example"), "warnings: {:?}", r.warnings);
 }
 
+/// The account an FTP destination uses can be an SFTP one, which Laqta keeps apart.
+#[test]
+fn imported_accounts_stay_the_destinations() {
+    let destination = |accounts: &str, file: &str| {
+        let app = format!(r#"{{"DefaultTaskSettings": {{"FileDestination": "{file}"}}}}"#);
+        import(&[("UploadersConfig.json", accounts), ("ApplicationConfig.json", &app)]).settings.defaults.upload.file_destination
+    };
+    let ftp = r#"{"FTPSelectedFile": 1, "FTPAccountList": [
+        {"Name": "a", "Protocol": "FTP", "Host": "a.example"}, {"Name": "b", "Protocol": "SFTP", "Host": "b.example"}]}"#;
+    assert_eq!(destination(ftp, "FTP"), "sftp");
+    assert_eq!(destination(&ftp.replace("File\": 1", "File\": 0"), "FTP"), "ftp");
+    for (name, id) in [("OwnCloud", "nextcloud"), ("AzureStorage", "azure-blob"), ("BackblazeB2", "backblaze-b2"), ("Email", "email")] {
+        assert_eq!(destination("{}", name), id);
+    }
+}
+
 /// `CustomDomain` only applies when `UseCustomCNAME` is on.
 #[test]
 fn audit_bug_s3_custom_domain_ignores_switch() {
