@@ -782,8 +782,22 @@ impl EditorWindow {
                 self.emoji_open = !self.emoji_open;
                 cx.notify();
             }
+            Tool::Cursor => self.pick_cursor(window, cx),
             _ => self.select_tool(t, window, cx),
         }
+    }
+
+    /// Gives the Cursor tool its pointer: the picture the last image or emoji left is not one.
+    fn pick_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn = crate::presenters::render_gate::compute(&self.compute, output::pointer);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(pointer) = drawn.await.flatten() else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.command(Command::SetToolImage(pointer), window, cx);
+                this.select_tool(Tool::Cursor, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Switches tools on the UI thread when the engine is free: `SetTool` only changes engine state,

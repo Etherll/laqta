@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use laqta_domain::effects::{Draw, Effect};
 use laqta_domain::workflow::ImageSettings;
-use laqta_domain::{Bitmap, ImageFormat};
+use laqta_domain::{Bitmap, ImageFormat, PixelFormat};
 use laqta_imaging::{Codecs, EncodeOptions};
 use laqta_ports::BoxFuture;
 
@@ -26,6 +27,14 @@ pub async fn encode(
         Some(Err(e)) => Err(e.to_string()),
         None => Err("Couldn't encode the image.".to_owned()),
     }
+}
+
+/// The mouse pointer the Cursor tool places, its tip in the top left corner. Draws, so call it on the compute pool.
+pub fn pointer() -> Option<Bitmap> {
+    let (width, height) = (24, 32);
+    let clear = Bitmap::new(width, height, PixelFormat::Rgba8, vec![0; (width * height * 4) as usize].into()).ok()?;
+    let effect = Effect::Draw(Draw::FakeCursor { x: 1, y: 1, size: 28, shadow: false });
+    laqta_imaging::effects::apply(&clear, &effect, &laqta_imaging::effects::EffectContext::none()).ok()
 }
 
 /// How an image saved as `path` is encoded: in the format the file's name asks for, or in the
@@ -87,6 +96,16 @@ pub fn write_temp(dir: &Path, stem: &str, ext: &str, bytes: &[u8], now: SystemTi
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointer_is_drawn_on_a_clear_picture() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pointer = pool.install(pointer).unwrap();
+        let alpha: Vec<u8> = pointer.pixels().chunks(4).map(|px| px[3]).collect();
+        assert!(alpha[0] > 0 || alpha[25] > 0, "the tip is in the corner");
+        assert_eq!(alpha[23], 0, "nothing is right of it");
+        assert!(pointer.pixels().chunks(4).any(|px| px == [255; 4]), "white inside");
+    }
 
     #[test]
     fn write_file_creates_the_folder() {
