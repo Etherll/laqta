@@ -86,6 +86,7 @@ const BLENDS: [BlendMode; 16] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
+    Move,
     Brush,
     Eraser,
     /// Alt-click sets the source; then paint.
@@ -98,9 +99,10 @@ enum Tool {
     Wand,
 }
 
-/// The tool rail, in groups: painting, retouching, selecting. Each tool has an icon and a name for
+/// The tool rail, in groups: moving, painting, retouching, selecting. Each tool has an icon and a name for
 /// its tooltip.
-const TOOLS: [&[(Tool, IconName, &str)]; 3] = [
+const TOOLS: [&[(Tool, IconName, &str)]; 4] = [
+    &[(Tool::Move, IconName::MousePointer2, "Move the layer")],
     &[
         (Tool::Brush, IconName::PenLine, "Brush"),
         (Tool::Eraser, IconName::Eraser, "Eraser"),
@@ -501,6 +503,7 @@ impl PhotoWindow {
         let points = match self.tool {
             Tool::Bucket | Tool::Wand => return None,
             Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal => self.drag.clone(),
+            Tool::Move => vec![a, b],
             Tool::Lasso => self.drag.iter().copied().chain([a]).collect(),
             Tool::SelectRect => vec![a, (b.0, a.1), b, (a.0, b.1), a],
             Tool::SelectEllipse => {
@@ -529,6 +532,22 @@ impl PhotoWindow {
         let tol: u8 = self.val(&self.tolerance, cx).parse().unwrap_or(32);
         let rect = |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
         let cmd = match self.tool {
+            Tool::Move => {
+                let Some(layer) = layer else {
+                    self.say("Select a layer to move.".into(), cx);
+                    return cx.notify();
+                };
+                let by = ((last.0 - first.0).round() as i32, (last.1 - first.1).round() as i32);
+                if by != (0, 0) {
+                    // Read when its turn comes: an edit before it may move the layer too.
+                    let moved = move |e: &mut PhotoEditor| {
+                        let at = e.document().layer(layer).map_or((0, 0), |l| l.offset);
+                        e.execute(Command::SetOffset { layer, offset: (at.0 + by.0, at.1 + by.1) }).map_err(|e| e.to_string())
+                    };
+                    self.edit(moved, cx);
+                }
+                return cx.notify();
+            }
             Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal => {
                 let Some(layer) = layer else {
                     self.say("Select a raster layer to paint on.".into(), cx);
@@ -545,11 +564,22 @@ impl PhotoWindow {
                     self.say("Alt-click to set the source first.".into(), cx);
                     return cx.notify();
                 }
-                Command::Paint { layer, path, brush, tool }
+                let paint = move |e: &mut PhotoEditor| {
+                    let (x, y) = e.document().origin(layer).unwrap_or_default();
+                    let path = path.into_iter().map(|p| (p.0 - x as f32, p.1 - y as f32)).collect();
+                    e.execute(Command::Paint { layer, path, brush, tool }).map_err(|e| e.to_string())
+                };
+                return self.edit(paint, cx);
             }
             Tool::Bucket => {
                 let Some(layer) = layer else { return };
-                Command::FloodFill { layer, x: first.0 as i32, y: first.1 as i32, tolerance: tol, color: brush.color, contiguous: true }
+                let fill = move |e: &mut PhotoEditor| {
+                    let (x, y) = e.document().origin(layer).unwrap_or_default();
+                    let (x, y) = (first.0 as i32 - x, first.1 as i32 - y);
+                    let fill = Command::FloodFill { layer, x, y, tolerance: tol, color: brush.color, contiguous: true };
+                    e.execute(fill).map_err(|e| e.to_string())
+                };
+                return self.edit(fill, cx);
             }
             Tool::SelectRect => {
                 let (x, y, width, height) = rect(first, last);
@@ -1379,6 +1409,30 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-d");
         settle(&spawner, &mut vcx);
         assert!(view.read_with(&vcx, |this, _| this.shade.is_none()));
+    }
+
+    /// The Move tool moves the layer, and what is painted after lands under the pointer.
+    #[gpui::test]
+    fn a_moved_layer_is_painted_where_the_pointer_is(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let mut drag = |tool: Tool, path: &[(f32, f32)]| {
+            view.update(&mut vcx, |this, cx| {
+                this.tool = tool;
+                this.drag = path.to_vec();
+                this.finish_drag(cx);
+            });
+            settle(&spawner, &mut vcx);
+            view.read_with(&vcx, |this, _| this.doc_read(|d| (d.layers[0].offset, d.layers[0].kind.clone())).unwrap())
+        };
+        assert_eq!(drag(Tool::Move, &[(10.0, 10.0), (20.0, 14.0), (40.0, 30.0)]).0, (30, 20));
+        assert_eq!(drag(Tool::Move, &[(0.0, 0.0), (10.0, 0.0)]).0, (40, 20));
+        let (_, LayerKind::Raster(pixels)) = drag(Tool::Bucket, &[(50.0, 25.0)]) else { panic!("a raster layer") };
+        assert_ne!(pixels.pixels()[..3], [255; 3], "the blank layer is filled");
+        let (_, LayerKind::Raster(pixels)) = drag(Tool::Eraser, &[(140.0, 70.0), (141.0, 70.0)]) else { panic!("a raster layer") };
+        let alpha = |x: usize, y: usize| pixels.pixels()[(y * 200 + x) * 4 + 3];
+        assert_eq!((alpha(100, 50), alpha(140, 70)), (0, 255));
     }
 
     /// The usual keys work on the picture, and leave a focused field alone.

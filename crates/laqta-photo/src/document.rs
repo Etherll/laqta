@@ -48,6 +48,11 @@ impl Document {
         list_mut(&mut self.layers, parent)
     }
 
+    /// Where a layer's own pixel (0, 0) lies on the canvas.
+    pub fn origin(&self, id: LayerId) -> Option<(i32, i32)> {
+        self.path_of(id).map(|path| self.origin_of(&path))
+    }
+
     /// The sum of the offsets of every layer on `path`, which places its content on the canvas.
     pub(crate) fn origin_of(&self, path: &[usize]) -> (i32, i32) {
         let mut origin = (0, 0);
