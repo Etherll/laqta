@@ -39,6 +39,12 @@ impl Autostart for LinuxAutostart {
         let path = self.dir.join(FILE_NAME);
         if enabled { write_file(&path, &desktop_entry(&launcher(executable)), 0o644) } else { remove_if_exists(&path) }
     }
+
+    /// Points an entry whose program is gone (a moved or renamed AppImage) at this one: the desktop
+    /// skips it at login, while Settings would still show it as on.
+    fn migrate(&self, executable: &Path) -> Result<(), PortError> {
+        repair_file(&self.dir.join(FILE_NAME), 0o644, |text| with_program(text, &launcher(executable), is_gone)).map(|_| ())
+    }
 }
 
 /// `$var` when it holds an absolute path, else `~/<fallback>`, as the XDG base directory spec says.
@@ -58,10 +64,24 @@ pub(crate) fn launcher(executable: &Path) -> PathBuf {
 }
 
 fn launcher_from(executable: &Path, appimage: Option<OsString>, appdir: Option<OsString>, path_var: Option<OsString>) -> PathBuf {
-    match (appimage.map(PathBuf::from), appdir.map(PathBuf::from)) {
-        (Some(image), Some(dir)) if image.is_absolute() && executable.starts_with(&dir) => image,
-        _ => path_link(executable, &path_var.unwrap_or_default()).unwrap_or_else(|| executable.to_path_buf()),
-    }
+    image_of(executable, appimage, appdir)
+        .or_else(|| path_link(executable, &path_var.unwrap_or_default()))
+        .unwrap_or_else(|| executable.to_path_buf())
+}
+
+/// The `PATH` entry that leads to `executable`, when one does.
+pub(crate) fn path_link_on_path(executable: &Path) -> Option<PathBuf> {
+    path_link(executable, &env::var_os("PATH").unwrap_or_default())
+}
+
+/// The AppImage file whose mount holds `executable`, when it runs from one.
+pub fn appimage(executable: &Path) -> Option<PathBuf> {
+    image_of(executable, env::var_os("APPIMAGE"), env::var_os("APPDIR"))
+}
+
+fn image_of(executable: &Path, appimage: Option<OsString>, appdir: Option<OsString>) -> Option<PathBuf> {
+    let (image, dir) = (PathBuf::from(appimage?), PathBuf::from(appdir?));
+    (image.is_absolute() && executable.starts_with(dir)).then_some(image)
 }
 
 /// The first absolute `PATH` entry whose file of the same name is `executable` itself, possibly
@@ -110,6 +130,78 @@ fn escape_string(text: &str) -> String {
     out
 }
 
+/// Undoes `escape_string`, and `\s` for a space.
+fn unescape_string(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match (ch, if ch == '\\' { chars.next() } else { None }) {
+            ('\\', Some('s')) => text.push(' '),
+            ('\\', Some('n')) => text.push('\n'),
+            ('\\', Some('t')) => text.push('\t'),
+            ('\\', Some('r')) => text.push('\r'),
+            ('\\', Some(other)) => text.push(other),
+            (other, _) => text.push(other),
+        }
+    }
+    text
+}
+
+/// Splits an `Exec` value into its program and the rest, with the escaping `exec_value` adds undone.
+fn split_exec(value: &str) -> (PathBuf, String) {
+    let text = unescape_string(value);
+    let Some(quoted) = text.strip_prefix('"') else {
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        return (PathBuf::from(text[..end].replace("%%", "%")), text[end..].to_owned());
+    };
+    let mut program = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => program.extend(chars.next()),
+            other => program.push(other),
+        }
+    }
+    (PathBuf::from(program.replace("%%", "%")), chars.as_str().to_owned())
+}
+
+/// Whether `program` was moved or removed: its folder is there and it is not, or can't be run. One whose
+/// folder can't be seen either may be on a drive that is not connected now.
+pub(crate) fn is_gone(program: &Path) -> bool {
+    cannot_start(program)
+        && match fs::metadata(program) {
+            Ok(_) => true,
+            Err(e) => e.kind() == io::ErrorKind::NotFound && program.parent().is_some_and(Path::is_dir),
+        }
+}
+
+/// Whether `program` is an absolute path with no executable file behind it. Desktops and the portals
+/// ignore an entry that starts one. A bare name is looked up on the desktop's `PATH`, not ours.
+pub(crate) fn cannot_start(program: &Path) -> bool {
+    program.is_absolute() && !std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Points an entry whose program is `gone` (a moved AppImage, a removed build) at `executable`.
+/// Returns the new text, or `None` when every program it names is there.
+pub(crate) fn with_program(entry: &str, executable: &Path, gone: fn(&Path) -> bool) -> Option<String> {
+    let mut out = String::with_capacity(entry.len());
+    for line in entry.lines() {
+        if line.strip_prefix("TryExec=").is_some_and(|program| gone(Path::new(&unescape_string(program)))) {
+            continue;
+        }
+        match line.strip_prefix("Exec=").map(split_exec) {
+            Some((program, args)) if gone(&program) => {
+                out.push_str("Exec=");
+                out.push_str(&exec_value(executable, &args));
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    (!entry.lines().eq(out.lines())).then_some(out)
+}
+
 /// The entry text. `X-GNOME-Autostart-enabled` is what GNOME's own switch reads.
 fn desktop_entry(executable: &Path) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Laqta\nExec={}\nX-GNOME-Autostart-enabled=true\n", exec_value(executable, " -silent"))
@@ -128,6 +220,20 @@ pub(crate) fn write_file(path: &Path, contents: &str, mode: u32) -> Result<(), P
     }
     fs::write(path, contents).map_err(|e| io_error(path, e))?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| io_error(path, e))
+}
+
+/// Rewrites the file at `path` with what `fix` makes of it. Returns whether it changed; a missing
+/// file, and one `fix` has nothing for, stay as they are.
+pub(crate) fn repair_file(path: &Path, mode: u32, fix: impl FnOnce(&str) -> Option<String>) -> Result<bool, PortError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_error(path, e)),
+    };
+    let Some(fixed) = fix(&text) else { return Ok(false) };
+    write_file(path, &fixed, mode)?;
+    tracing::info!("repaired {}: the program it started is gone", path.display());
+    Ok(true)
 }
 
 /// Removes `path`. A missing file is not an error.
@@ -159,7 +265,7 @@ mod tests {
 
     use laqta_ports::Autostart;
 
-    use super::{LinuxAutostart, exec_value, is_hidden, launcher_from};
+    use super::{LinuxAutostart, cannot_start, desktop_entry, exec_value, is_hidden, launcher_from, with_program, write_file};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("laqta-{}-{name}", std::process::id()));
@@ -181,6 +287,42 @@ mod tests {
         autostart.set_enabled(false, exe).expect("disable");
         autostart.set_enabled(false, exe).expect("disable again");
         assert!(!autostart.is_enabled().expect("read"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A moved AppImage leaves an entry that starts nothing: the next start of Laqta repairs it.
+    #[test]
+    fn an_entry_whose_program_is_gone_is_repaired_and_others_are_kept() {
+        let dir = scratch("autostart-repair");
+        let autostart = LinuxAutostart { dir: dir.join("autostart") };
+        let (path, program) = (dir.join("autostart").join("laqta.desktop"), dir.join("laqta"));
+        autostart.migrate(&program).expect("nothing to repair");
+        assert!(!path.exists(), "an entry that is off stays off");
+        write_file(&program, "", 0o755).expect("program");
+        // Its folder is not there either: a drive that is not connected, so the entry waits for it.
+        let away = dir.join("drive").join("laqta");
+        autostart.set_enabled(true, &away).expect("enable");
+        autostart.migrate(&program).expect("keep");
+        assert_eq!(fs::read_to_string(&path).expect("entry"), desktop_entry(&away));
+
+        autostart.set_enabled(true, &dir.join("gone")).expect("enable");
+        autostart.migrate(&program).expect("repair");
+        assert_eq!(fs::read_to_string(&path).expect("entry"), desktop_entry(&program));
+        let other = dir.join("other").join("laqta");
+        write_file(&other, "", 0o755).expect("other");
+        autostart.migrate(&other).expect("keep");
+        assert_eq!(fs::read_to_string(&path).expect("entry"), desktop_entry(&program), "a working entry is left alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_try_exec_that_exists_is_kept_through_its_escaping() {
+        let dir = scratch("autostart-try-exec");
+        let program = dir.join("my app").join("laqta");
+        write_file(&program, "", 0o755).expect("program");
+        let escaped = program.display().to_string().replace(' ', r"\s");
+        assert_eq!(with_program(&format!("[Desktop Entry]\nTryExec={escaped}\n"), &program, cannot_start), None);
+        assert_eq!(with_program("[Desktop Entry]\nTryExec=/gone/laqta\n", &program, cannot_start).as_deref(), Some("[Desktop Entry]\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 

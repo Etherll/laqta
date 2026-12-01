@@ -65,8 +65,11 @@ pub type HotkeyCallback = Arc<dyn Fn(KeyChord) + Send + Sync>;
 pub type AssignedCallback = Arc<dyn Fn(Vec<(KeyChord, String)>) + Send + Sync>;
 
 /// Called when the desktop turns down chords that `register` reported as registered (a
-/// GlobalShortcuts bind that fails or is cancelled after its dialog).
+/// GlobalShortcuts bind that fails or is cancelled after its dialog, or a portal that goes away for good).
 pub type RejectedCallback = Arc<dyn Fn(Rejection) + Send + Sync>;
+
+/// Called when a session that `register` did not report is up (see `HotkeyRegistrar::serves`).
+pub type RestoredCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Chords the desktop turned down after `register` reported them registered, and why.
 pub struct Rejection {
@@ -133,6 +136,13 @@ pub trait HotkeyRegistrar: Send + Sync {
     /// it made again on its own (the keyboard hook was turned off or lost) could not take; only those
     /// chords are inactive then. Call before `register`.
     fn on_rejected(&self, _rejected: RejectedCallback) {}
+    /// True while a session for exactly `bindings` is up that `register` did not report: it came up
+    /// after `register` gave up waiting, or again after a rejection.
+    fn serves(&self, _bindings: &[(KeyChord, Action)]) -> bool {
+        false
+    }
+    /// Called when such a session has come up. Call before `register`.
+    fn on_restored(&self, _restored: RestoredCallback) {}
     /// Reports the key combinations pressed while the returned recording lives, for the keys a
     /// window can't see on this platform (Windows: Print Screen, Pause, Scroll Lock and media
     /// keys). The keys still reach the system as usual.
