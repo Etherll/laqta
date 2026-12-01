@@ -32,6 +32,9 @@ async fn prepare(
         Some(e) => rt.is_installed(e),
         None => rt.model_path(id).is_file(), // a custom model
     };
+    if entry.is_none() && !model_ok {
+        return Err(PortError::Failed("the chosen custom model's file is gone; choose another model in Settings → AI features".into()));
+    }
     if !lib_ok || !model_ok {
         let mb = (if lib_ok { 0 } else { ort.size_bytes } + entry.filter(|_| !model_ok).map_or(0, |e| e.size_bytes)) / 1_000_000;
         let ok = prompt.confirm(what, &format!("{what} needs ONNX Runtime and its model (about {mb} MB). Download them now?")).await?;
@@ -156,5 +159,29 @@ impl Inpainter for LocalInpainter {
             self.ready.ran();
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use laqta_ports::fakes::{FakeNotifier, FakePrompt};
+
+    #[test]
+    fn a_custom_model_whose_file_is_gone_is_not_offered_as_a_download() {
+        if laqta_ml::install::ort_for_host().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakePrompt::default());
+        let prompt: Arc<dyn Prompt> = fake.clone();
+        let notifier: Arc<dyn Notifier> = Arc::new(FakeNotifier::default());
+        let options = SharedModelOptions::default();
+        let prepared =
+            futures_lite::future::block_on(prepare(dir.path(), &options, &prompt, &notifier, "custom-gone", "Background removal"));
+        assert!(matches!(&prepared, Err(PortError::Failed(why)) if why.contains("file is gone")));
+        assert!(fake.shown.lock().unwrap().is_empty(), "no download is offered");
     }
 }
