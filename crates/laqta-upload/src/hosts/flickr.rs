@@ -161,7 +161,7 @@ impl Flickr {
     /// The three-legged sign-in: request token, the browser, then the access token.
     async fn sign_in(&self, consumer_secret: &str) -> Result<Token, UploadError> {
         let endpoints = &self.config.endpoints;
-        let (port, redirect) = laqta_http::loopback_once(String::new()).await.map_err(http_error)?;
+        let (port, redirect) = laqta_http::loopback_once(crate::oauth::BROWSER_PAGE.to_owned()).await.map_err(http_error)?;
         let callback = format!("http://127.0.0.1:{port}/callback");
 
         let oauth = self.oauth_params(None, &[("oauth_callback", callback)]);

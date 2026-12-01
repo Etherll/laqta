@@ -58,6 +58,11 @@ impl Token {
     }
 }
 
+/// What the browser shows once it comes back from the service. It is sent before the answer is checked, so it
+/// doesn't say that the sign-in worked.
+pub(crate) const BROWSER_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+<title>Laqta</title><p style=\"font-family:system-ui;margin:3rem\">Back to Laqta. You can close this tab.</p>";
+
 /// The token endpoint's reply. `refresh_token` is optional on refresh, so the old one is kept then.
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -179,8 +184,7 @@ impl OAuth {
     async fn sign_in(&self) -> Result<Token, UploadError> {
         let verifier = random_token(&*self.rng, 32);
         let state = random_token(&*self.rng, 16);
-        // An empty reply page: the copy the browser shows after sign-in belongs to the UI.
-        let (port, redirect) = laqta_http::loopback_once(String::new()).await.map_err(http_error)?;
+        let (port, redirect) = laqta_http::loopback_once(BROWSER_PAGE.to_owned()).await.map_err(http_error)?;
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         let auth_url = authorize_url(&self.config, &redirect_uri, &state, &pkce_challenge(&verifier))?;
         self.shell.open_url(&auth_url).map_err(port_error)?;
