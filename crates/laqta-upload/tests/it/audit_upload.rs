@@ -147,6 +147,22 @@ fn name_tokens_in_a_data_body_are_expanded() {
     assert_eq!(String::from_utf8(data).unwrap(), format!(r#"{{"year":"{year}","text":"at %y"}}"#), "the input stays as it is");
 }
 
+/// ShareX puts `https://` before a request URL without a scheme.
+#[test]
+fn a_request_url_without_a_scheme_is_https() {
+    for (written, sent) in [
+        ("example.test/api", "https://example.test/api"),
+        ("example.test/api?back=http://b", "https://example.test/api?back=http://b"),
+        ("HTTP://example.test/api", "HTTP://example.test/api"),
+    ] {
+        assert_eq!(build(&json!({ "RequestURL": written }).to_string(), None).unwrap().url, sent);
+    }
+    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+    let file =
+        json!({ "DestinationType": "ImageUploader", "RequestURL": "example.test/api", "Body": "MultipartFormData", "FileFormName": "f" });
+    assert_eq!(registry.add_custom(&file.to_string()).unwrap(), "custom:example.test");
+}
+
 /// ShareX omits `Name` from a `.sxcu` file when it equals the request URL's host name, and the
 /// host name then serves as the display name. Such files are common; Laqta refuses them.
 #[test]

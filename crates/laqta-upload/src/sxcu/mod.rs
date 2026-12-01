@@ -64,11 +64,17 @@ impl From<SxcuError> for UploadError {
     }
 }
 
+/// `url`, with `https://` when it names no scheme, as ShareX reads a request URL.
+pub(crate) fn with_scheme(url: String) -> String {
+    let scheme = url.split_once("://").is_some_and(|(scheme, _)| scheme.chars().all(|c| c.is_ascii_alphanumeric()));
+    if url.is_empty() || scheme { url } else { format!("https://{url}") }
+}
+
 /// Builds the request for one upload. Templates in the URL, `Parameters`, `Headers`, `Arguments`
 /// and `Data` are evaluated in that order. The response-only functions are errors here.
 pub async fn build_request(u: &CustomUploader, input: &Input<'_>, env: &Env<'_>) -> Result<Request, SxcuError> {
     let ctx = Ctx { input, env, response: None };
-    let url = syntax::render(&ctx, &u.request_url, Escape::Url).await?;
+    let url = with_scheme(syntax::render(&ctx, &u.request_url, Escape::Url).await?);
     let mut request = Request::new(method(u.request_method), url);
     request.query = rendered(&ctx, &names::expand_values(&u.parameters, env.rng)).await?;
     let mut headers = rendered(&ctx, &names::expand_values(&u.headers, env.rng)).await?;

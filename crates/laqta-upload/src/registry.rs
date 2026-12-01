@@ -80,7 +80,7 @@ impl Registry {
         // (`CustomUploaderItem.ToString`).
         let name = match uploader.name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.to_owned(),
-            _ => url::Url::parse(&uploader.request_url)
+            _ => url::Url::parse(&crate::sxcu::with_scheme(uploader.request_url.clone()))
                 .ok()
                 .and_then(|url| url.host_str().map(without_www))
                 .filter(|host| !host.is_empty())
