@@ -1,7 +1,6 @@
 //! Image tools: file wrappers over `laqta-imaging::tools`. Each function reads its inputs on the blocking pool,
 //! does the pixel work on the compute pool, and writes the outputs. Outputs get a new name beside the input or in the
-//! chosen folder, and never overwrite an existing file. An output the caller names exactly (`out_path`) may be
-//! overwritten, but never an input.
+//! chosen folder, and never overwrite an existing file.
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +17,7 @@ use laqta_imaging::tools::watermark::watermark_image;
 use laqta_imaging::{Codecs, EncodeOptions, sniff, thumbnail};
 use laqta_ports::{AppError, MediaInfo};
 
-use super::common::{codec_error, ensure_not_input, file_stem, io_error, read_file, save_named, write_file};
+use super::common::{codec_error, ensure_not_input, file_stem, io_error, read_file, save_at, save_named};
 use crate::Ports;
 use crate::files;
 use crate::task::compute;
@@ -29,8 +28,8 @@ const JPEG_QUALITY: u8 = 90;
 /// Bytes read to tell which format a file is. The longest signature is 12 bytes.
 const SNIFF_BYTES: u64 = 16;
 
-/// Joins `paths` in order into one image written to `out_path`, in the format its extension names. Gaps and
-/// uncovered space take a transparent background, or white for formats without alpha.
+/// Joins `paths` in order into one image written to `out_path`, or to the next free name when it exists, in the format
+/// its extension names. Gaps and uncovered space take a transparent background, or white for formats without alpha.
 pub async fn combine_files(
     ports: &Ports,
     paths: &[PathBuf],
@@ -53,8 +52,7 @@ pub async fn combine_files(
         encode(&codecs, &strip, format, JPEG_QUALITY)
     })
     .await?;
-    write_file(ports, out_path.to_path_buf(), bytes).await?;
-    Ok(out_path.to_path_buf())
+    save_at(ports, out_path, bytes).await
 }
 
 /// Cuts the image at `path` into `rows` by `cols` tiles, saved in `out_dir` as `<stem>_001`, `<stem>_002` and so on, in
@@ -231,7 +229,7 @@ pub async fn compare_files(ports: &Ports, a: &Path, b: &Path, tolerance: u8) -> 
     .await
 }
 
-/// Writes an ICO file to `out_path` with one entry per size in `sizes` (each 1..=256).
+/// Writes an ICO file to `out_path`, or to the next free name when it exists, with one entry per size in `sizes` (each 1..=256).
 pub async fn make_icon(ports: &Ports, path: &Path, sizes: &[u32], out_path: &Path) -> Result<PathBuf, AppError> {
     ensure_not_input(out_path, &[path.to_path_buf()])?;
     let source = read_file(ports, path).await?;
@@ -242,8 +240,7 @@ pub async fn make_icon(ports: &Ports, path: &Path, sizes: &[u32], out_path: &Pat
         encode_ico(&image, &sizes).map_err(codec_error)
     })
     .await?;
-    write_file(ports, out_path.to_path_buf(), bytes).await?;
-    Ok(out_path.to_path_buf())
+    save_at(ports, out_path, bytes).await
 }
 
 /// Copies each JPEG, PNG or WebP file without its metadata, saved as `<stem>_stripped` in the same format.

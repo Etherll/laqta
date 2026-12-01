@@ -454,6 +454,11 @@ fn combine_joins_images_and_refuses_an_input_as_output() {
             let image = decode(&std::fs::read(&out).unwrap());
             assert_eq!((image.width(), image.height()), (7, 4));
 
+            let first = std::fs::read(&out).unwrap();
+            let again = combine_files(&h.ports, &[a.clone(), b.clone()], Orientation::Vertical, Align::Start, 0, &out).await.unwrap();
+            assert_ne!(again, out);
+            assert_eq!(std::fs::read(&out).unwrap(), first, "the first strip stays");
+
             assert!(combine_files(&h.ports, &[a.clone(), b], Orientation::Vertical, Align::Center, 0, &a).await.is_err());
             assert!(combine_files(&h.ports, &[a], Orientation::Vertical, Align::Center, 0, &dir.path().join("out.xyz")).await.is_err());
         })
@@ -596,6 +601,7 @@ fn icon_writes_one_entry_per_size() {
             let sizes: Vec<(u32, u32)> =
                 decode_ico(&std::fs::read(&out).unwrap()).unwrap().iter().map(|i| (i.width(), i.height())).collect();
             assert_eq!(sizes, vec![(16, 16), (32, 32)]);
+            assert_ne!(make_icon(&h.ports, &src, &[16], &out).await.unwrap(), out, "the first icon stays");
             assert!(make_icon(&h.ports, &src, &[16], &src).await.is_err());
         })
     });
