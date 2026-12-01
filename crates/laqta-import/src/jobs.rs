@@ -96,6 +96,21 @@ const DESTINATIONS: &[(&str, Destination)] = &[
     ("Pastebin", Destination::Id("sxcu:pastebin")),
     ("Paste_ee", Destination::Id("sxcu:paste-ee")),
     ("Hastebin", Destination::Id("sxcu:hastebin")),
+    ("Paste2", Destination::Id("sxcu:paste2")),
+    ("Slexy", Destination::Id("sxcu:slexy")),
+    ("Upaste", Destination::Id("sxcu:upaste")),
+    ("OneTimeSecret", Destination::Id("sxcu:onetimesecret")),
+    ("Pastie", Destination::Id("sxcu:pastie")),
+    ("Chevereto", Destination::Id("sxcu:chevereto")),
+    ("Vgyme", Destination::Id("sxcu:vgy-me")),
+    ("Puush", Destination::Id("sxcu:puush")),
+    ("Immich", Destination::Id("sxcu:immich")),
+    ("Lambda", Destination::Id("sxcu:lambda")),
+    ("ImgFish", Destination::Id("sxcu:img-fish")),
+    ("Seafile", Destination::Id("sxcu:seafile")),
+    ("Streamable", Destination::Id("sxcu:streamable")),
+    ("Sul", Destination::Id("sxcu:s-ul")),
+    ("Plik", Destination::Id("sxcu:plik")),
     ("Pomf", Destination::Id("sxcu:pomf")),
     ("Uguu", Destination::Id("sxcu:uguu")),
     ("Transfersh", Destination::Id("sxcu:transfer-sh")),
@@ -105,6 +120,11 @@ const DESTINATIONS: &[(&str, Destination)] = &[
     ("YOURLS", Destination::Id("sxcu:yourls")),
     ("Polr", Destination::Id("sxcu:polr")),
     ("Kutt", Destination::Id("sxcu:kutt")),
+    ("TURL", Destination::Id("sxcu:turl")),
+    ("QRnet", Destination::Id("sxcu:qr-net")),
+    ("VURL", Destination::Id("sxcu:vurl")),
+    ("TwoGP", Destination::Id("sxcu:2-gp")),
+    ("ZeroWidthShortener", Destination::Id("sxcu:zero-width")),
 ];
 
 /// The task a hotkey runs. The name is `HotkeyType`'s, which is also the Laqta variant name except for
@@ -169,6 +189,8 @@ mod tests {
     fn destinations_map_to_registry_ids() {
         assert_eq!(destination("Imgur"), Some(Destination::Id("imgur")));
         assert_eq!(destination("Paste_ee"), Some(Destination::Id("sxcu:paste-ee")));
+        assert_eq!(destination("Vgyme"), Some(Destination::Id("sxcu:vgy-me")));
+        assert_eq!(destination("TwoGP"), Some(Destination::Id("sxcu:2-gp")));
         assert_eq!(destination("CustomImageUploader"), Some(Destination::Custom(CustomKind::Image)));
         assert_eq!(destination("nothing"), None);
     }
