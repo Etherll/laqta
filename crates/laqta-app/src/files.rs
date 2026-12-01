@@ -108,7 +108,8 @@ pub(crate) async fn read(spawner: &dyn Spawner, path: PathBuf) -> io::Result<Vec
 
 /// The files to upload for `paths`. Each folder expands to every file inside it, recursively. Other paths pass
 /// through unchanged, so a missing path still fails in the task that uploads it. Symbolic links to files are kept.
-/// Links to folders found inside a folder are not followed, so a loop cannot run forever.
+/// Links to folders found inside a folder are not followed, so a loop cannot run forever. A subfolder or entry that
+/// cannot be read is skipped; a listed folder that cannot be read is an error.
 pub(crate) async fn files_under(spawner: &dyn Spawner, paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
     blocking(spawner, move || {
         let mut out = Vec::new();
@@ -124,16 +125,28 @@ pub(crate) async fn files_under(spawner: &dyn Spawner, paths: Vec<PathBuf>) -> i
     .await
 }
 
-/// Pushes the files under `dir` onto `out`, depth first. The entries of each folder are sorted by path.
+/// Pushes the files under `dir` onto `out`, depth first. The entries of each folder are sorted by path. An entry or
+/// subfolder that cannot be read is logged and skipped; the error for `dir` itself is returned.
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    let mut entries = std::fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => tracing::warn!(folder = %dir.display(), %error, "upload entry not listed"),
+        }
+    }
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_files(&path, out)?;
-        } else if path.is_file() {
-            out.push(path);
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                if let Err(error) = collect_files(&path, out) {
+                    tracing::warn!(folder = %path.display(), %error, "upload folder not read");
+                }
+            }
+            Ok(_) if path.is_file() => out.push(path),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(file = %path.display(), %error, "upload entry not read"),
         }
     }
     Ok(())
@@ -461,6 +474,30 @@ mod tests {
 
         let listed = block_on(files_under(&spawner, vec![folder.clone()])).unwrap();
         assert_eq!(listed, vec![folder.join("inside.txt"), folder.join("link.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_under_skips_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.zip"), b"a").unwrap();
+        std::fs::write(dir.path().join("c.zip"), b"c").unwrap();
+        let locked = dir.path().join("b-locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("hidden.zip"), b"h").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let spawner = InlineSpawner::default();
+
+        let root_reads_anything = std::fs::read_dir(&locked).is_ok();
+        let listed = block_on(files_under(&spawner, vec![dir.path().to_path_buf()]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root_reads_anything {
+            eprintln!("skipped: this user reads a folder with mode 000");
+            return;
+        }
+        assert_eq!(listed.unwrap(), vec![dir.path().join("a.zip"), dir.path().join("c.zip")]);
     }
 
     #[test]
