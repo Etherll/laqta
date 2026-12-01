@@ -519,6 +519,7 @@ async fn run_request(
             };
             dispatched(app.dispatch_with(action, input, workflow).await)
         }
+        Route::UploadMany(paths) => dispatched(app.dispatch_with(Action::FileUpload, laqta_app::ActionInput::Files(paths), None).await),
         Route::ImportUploader(path) => {
             let added = importer.uploader(&path).map(|id| id.strip_prefix("custom:").unwrap_or(&id).to_owned());
             importer.announce(&path, "Custom uploader added", added)
@@ -1587,7 +1588,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 }))
                 .await;
             let mut pending: std::collections::HashSet<laqta_ports::TaskId> = Default::default();
-            for request in startup {
+            for request in crate::requests::grouped(startup) {
                 match run_request(&app, &importer, request).await {
                     Ok(None) => {
                         let _ = quit_tx.send(());

@@ -136,6 +136,7 @@ fn main() -> ExitCode {
                 args.import_uploaders.iter().chain(&args.import_effects).map(|p| laqta_ipc::Request::Upload(absolute(p))).collect();
             forward.extend(args.requests.iter().map(|r| match r {
                 laqta_ipc::Request::Upload(p) => laqta_ipc::Request::Upload(absolute(p)),
+                laqta_ipc::Request::UploadMany(p) => laqta_ipc::Request::UploadMany(p.iter().map(absolute).collect()),
                 laqta_ipc::Request::ActionFile(a, p) => laqta_ipc::Request::ActionFile(*a, absolute(p)),
                 laqta_ipc::Request::UploadWith { workflow, path } => {
                     laqta_ipc::Request::UploadWith { workflow: workflow.clone(), path: absolute(path) }
@@ -151,13 +152,15 @@ fn main() -> ExitCode {
                 }
                 forward.push(laqta_ipc::Request::Action(laqta_domain::Action::OpenMainWindow));
             }
-            for request in &forward {
+            let mut code = ExitCode::SUCCESS;
+            for request in &requests::grouped(forward) {
+                // One that fails doesn't hold back the rest.
                 if let Err(e) = client.send_request(request) {
                     eprintln!("laqta: {e}");
-                    return ExitCode::from(1);
+                    code = ExitCode::from(1);
                 }
             }
-            return ExitCode::SUCCESS;
+            return code;
         }
         Some(Err(e)) => {
             eprintln!("laqta: cannot claim the single-instance endpoint: {e}");

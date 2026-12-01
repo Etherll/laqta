@@ -128,6 +128,8 @@ pub enum Request {
     Action(Action),
     /// Upload a file (bare paths on the command line, Send To, shell menus).
     Upload(std::path::PathBuf),
+    /// Upload several files sent together, as one upload of many files.
+    UploadMany(Vec<std::path::PathBuf>),
     /// Run a workflow by name (`-workflow`).
     Workflow(String),
     UploadText(String),
@@ -156,6 +158,7 @@ impl Request {
             Request::Action(action) => format!("Action({action:?})"),
             Request::Workflow(name) => format!("Workflow({name:?})"),
             Request::Upload(_) => "Upload".to_owned(),
+            Request::UploadMany(paths) => format!("UploadMany({})", paths.len()),
             Request::UploadText(_) => "UploadText".to_owned(),
             Request::UploadUrl(_) => "UploadUrl".to_owned(),
             Request::ShortenUrl(_) => "ShortenUrl".to_owned(),
@@ -223,6 +226,11 @@ pub(crate) fn encode(request: &Request) -> String {
     match request {
         Request::Action(a) => encode_request(*a),
         Request::Upload(p) => format!("upload {}\n", escape(&p.to_string_lossy())),
+        // A tab separates the paths, as it does the fields below.
+        Request::UploadMany(paths) => {
+            let paths: Vec<String> = paths.iter().map(|path| escape(&path.to_string_lossy())).collect();
+            format!("uploads {}\n", paths.join("\t"))
+        }
         Request::Workflow(n) => format!("workflow {}\n", escape(n)),
         Request::UploadText(t) => format!("text {}\n", escape(t)),
         Request::UploadUrl(u) => format!("url {}\n", escape(u)),
@@ -252,6 +260,7 @@ pub(crate) fn parse(line: &str) -> Result<Request, String> {
     Ok(match verb {
         "action" => Request::Action(parse_action(rest).ok_or_else(|| format!("unknown action {rest}"))?),
         "upload" => Request::Upload(payload.into()),
+        "uploads" => Request::UploadMany(rest.split('\t').map(|path| unescape(path).into()).collect()),
         "workflow" => Request::Workflow(payload),
         "text" => Request::UploadText(payload),
         "url" => Request::UploadUrl(payload),
@@ -313,6 +322,7 @@ mod request_tests {
         for r in [
             Request::Action(Action::PrintScreen),
             Request::Upload("/tmp/a b\\c.png".into()),
+            Request::UploadMany(vec!["/tmp/a b\\c.png".into(), "/tmp/d\te.png".into(), "/tmp/f\ng.png".into()]),
             Request::Workflow("Region to Imgur".into()),
             Request::UploadText("line 1\nline 2\\".into()),
             Request::ActionFile(Action::ImageEditor, "/tmp/a b.png".into()),
