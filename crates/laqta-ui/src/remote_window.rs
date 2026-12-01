@@ -40,6 +40,7 @@ pub(crate) fn open(cx: &mut App) {
 }
 
 struct RemoteWindow {
+    focus: gpui::FocusHandle,
     stores: Vec<(String, Arc<dyn RemoteStorage>)>,
     current: usize,
     /// "" is the account's start folder.
@@ -77,7 +78,10 @@ impl RemoteWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stores = (cx.global::<UiState>().services.remote_storages)();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("New name or folder name"));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = RemoteWindow {
+            focus,
             stores,
             current: 0,
             dir: String::new(),
@@ -265,7 +269,7 @@ impl Render for RemoteWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.stores.is_empty() {
             let dispatch = cx.global::<UiState>().services.dispatch.clone();
-            return crate::chrome::rounded(widgets::page(cx), window)
+            return widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
                 .child(crate::chrome::TitleBar::new().title("Remote storage").flat())
                 .child(
                     widgets::empty_state(
@@ -404,18 +408,20 @@ impl Render for RemoteWindow {
                 );
             list = list.child(row);
         }
-        crate::chrome::rounded(widgets::page(cx), window).child(crate::chrome::TitleBar::new().title("Remote storage").flat()).child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .p(px(12.))
-                .child(accounts)
-                .child(bar)
-                .child(div().flex_1().overflow_y_scrollbar().child(list))
-                .children(self.busy.map(|label| widgets::muted(format!("{label}…"), cx)))
-                .children(self.flash.render(cx.listener(|this, _, _, cx| Flash::dismiss(this, cx)), cx)),
-        )
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Remote storage").flat())
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(accounts)
+                    .child(bar)
+                    .child(div().flex_1().overflow_y_scrollbar().child(list))
+                    .children(self.busy.map(|label| widgets::muted(format!("{label}…"), cx)))
+                    .children(self.flash.render(cx.listener(|this, _, _, cx| Flash::dismiss(this, cx)), cx)),
+            )
     }
 }

@@ -85,6 +85,7 @@ pub(crate) fn open(color: Option<Rgba>, cx: &mut App) {
 }
 
 struct ColorWindow {
+    focus: gpui::FocusHandle,
     color: Rgba,
     input: Entity<InputState>,
     /// The field holds text that isn't a colour.
@@ -117,7 +118,9 @@ impl ColorWindow {
         })
         .detach();
         crate::vanish::restore_on_activation(window, cx).detach();
-        let mut this = ColorWindow { color, input, invalid: false, flash: Flash::default() };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = ColorWindow { focus, color, input, invalid: false, flash: Flash::default() };
         if picked {
             this.flash(format!("Picked {} and copied it", color.to_hex()), cx);
         }
@@ -314,6 +317,8 @@ impl Render for ColorWindow {
                 used.into_any_element()
             }));
 
-        crate::chrome::rounded(widgets::page(cx), window).child(crate::chrome::TitleBar::new().title("Color picker").flat()).child(body)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Color picker").flat())
+            .child(body)
     }
 }

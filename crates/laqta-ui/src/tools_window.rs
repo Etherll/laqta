@@ -271,6 +271,7 @@ pub(crate) fn open(kind: ToolKind, files: Vec<PathBuf>, cx: &mut App) {
 }
 
 struct ToolsWindow {
+    focus: gpui::FocusHandle,
     kind: ToolKind,
     files: Vec<PathBuf>,
     second: Option<PathBuf>,
@@ -298,7 +299,10 @@ impl ToolsWindow {
         let fields =
             spec(kind).fields.iter().map(|(_, default)| cx.new(|cx| InputState::new(window, cx).default_value(*default))).collect();
         let given = !files.is_empty();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = ToolsWindow {
+            focus,
             kind,
             files,
             second: None,
@@ -979,7 +983,7 @@ impl Render for ToolsWindow {
             actions.push(action);
         }
         let note = if self.busy { Some(SharedString::from("Working…")) } else { self.note.clone() };
-        let mut page = crate::chrome::rounded(widgets::page(cx), window)
+        let mut page = widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(title(self.kind)).flat())
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(body));
         if !actions.is_empty() {

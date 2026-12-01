@@ -106,6 +106,7 @@ struct FieldUi {
 }
 
 struct EffectsWindow {
+    focus: gpui::FocusHandle,
     /// `TaskSettings.effect_preset`: which preset the after-capture step applies (`*` = random).
     after_capture: String,
     presets: Vec<Preset>,
@@ -237,7 +238,10 @@ impl EffectsWindow {
         .detach();
         crate::close_guard::install(Self::close_guard, window, cx);
         let saved = (presets.clone(), settings.defaults.effect_preset.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = EffectsWindow {
+            focus,
             after_capture: settings.defaults.effect_preset.clone(),
             presets,
             saved,
@@ -1238,19 +1242,21 @@ impl Render for EffectsWindow {
             .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, cx| crate::close_guard::request_close(w, cx), cx))
             .child(widgets::pill("save", "Save presets", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx));
 
-        crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar).child(crate::chrome::TitleBar::new().title("Image effects")).child(
-            div().flex_1().min_h_0().flex().child(sidebar).child(
-                crate::chrome::sheet(window, cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(div().flex_1().min_h_0().flex().child(pane).child(preview))
-                    .child(footer),
-            ),
-        )
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Image effects"))
+            .child(
+                div().flex_1().min_h_0().flex().child(sidebar).child(
+                    crate::chrome::sheet(window, cx)
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_1().min_h_0().flex().child(pane).child(preview))
+                        .child(footer),
+                ),
+            )
     }
 }
 

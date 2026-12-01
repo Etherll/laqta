@@ -30,7 +30,9 @@ pub(crate) fn open(url: String, qr: bool, cx: &mut App) {
     };
     let result = cx.open_window(options, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
-        let view = cx.new(|_| UrlWindow { qr: if qr { qr_image(&url) } else { None }, wants_qr: qr, url, open_failed: false });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let view = cx.new(|_| UrlWindow { focus, qr: if qr { qr_image(&url) } else { None }, wants_qr: qr, url, open_failed: false });
         cx.new(|cx| Root::new(view, window, cx))
     });
     if let Err(e) = result {
@@ -39,6 +41,7 @@ pub(crate) fn open(url: String, qr: bool, cx: &mut App) {
 }
 
 struct UrlWindow {
+    focus: gpui::FocusHandle,
     url: String,
     /// The QR code, when one was asked for and could be made.
     qr: Option<Arc<RenderImage>>,
@@ -96,7 +99,7 @@ impl Render for UrlWindow {
             cx,
         );
         let title = if self.wants_qr { "QR code" } else { "Upload finished" };
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(title).flat())
             .child(body)
             .child(footer)
