@@ -24,6 +24,7 @@ use laqta_ports::PortError;
 
 use crate::assets::IconName;
 use crate::chrome;
+use crate::presenters::capture_toolbar;
 use crate::presenters::editor_interaction::{Batch, EditorInteraction, Step, Submitted, Work};
 use crate::presenters::editor_toolbar;
 use crate::presenters::notice::{AiTool, Notice};
@@ -1100,7 +1101,8 @@ impl EditorWindow {
         if controls.color {
             let mut track =
                 div().flex().flex_none().items_center().gap(px(1.)).p(px(3.)).rounded(radius::PILL).bg(cx.theme().foreground.opacity(0.06));
-            let current = if marker { chrome.style.highlight_color } else { chrome.style.border_color };
+            let tool = chrome.style_tool;
+            let current = capture_toolbar::color_of(&chrome.style, tool);
             // The same named inks as the capture toolbar: bright ones for the marker.
             let inks: &'static [crate::presenters::ink::Ink] =
                 if marker { &crate::presenters::ink::MARKER } else { &crate::presenters::ink::INK };
@@ -1112,7 +1114,7 @@ impl EditorWindow {
                         rgba(c),
                         current == c,
                         cx.listener(move |this, _, window, cx| {
-                            this.set_style(|s| if marker { s.highlight_color = c } else { s.border_color = c }, window, cx)
+                            this.set_style(|s| *s = capture_toolbar::with_color(s, tool, c), window, cx)
                         }),
                         cx,
                     )

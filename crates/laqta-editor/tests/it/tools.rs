@@ -11,8 +11,8 @@ fn run(tool: Tool, script: impl FnOnce(&mut Editor) + Send) -> Editor {
     in_pool(|| {
         let mut e = editor();
         let style = Style { border_size: 3.0, shadow: true, ..Style::default() };
-        e.execute(Command::SetStyle(style));
         e.execute(Command::SetTool(tool));
+        e.execute(Command::SetStyle(style));
         script(&mut e);
         e
     })

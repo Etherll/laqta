@@ -285,6 +285,8 @@ pub struct Editor {
     annotations: Vec<Annotation>,
     fonts: Fonts,
     style: Style,
+    /// The styles of the tools not in hand that keep their own (see `swap_style`).
+    styles: Vec<(Tool, Style)>,
     tool: Tool,
     tool_image: Option<Bitmap>,
     selected: Option<u64>,
@@ -318,6 +320,7 @@ impl Editor {
             annotations: Vec::new(),
             fonts,
             style: Style::default(),
+            styles: Vec::new(),
             tool: Tool::Rectangle,
             tool_image: None,
             selected: None,
@@ -524,6 +527,35 @@ impl Editor {
 
     // ---------------------------------------------------------------- commands
 
+    /// Text and balloons keep a style of their own between uses: their colour is the letters', and a box
+    /// that suits a rectangle doesn't suit them.
+    fn swap_style(&mut self, next: Tool) {
+        let own = |tool: Tool| match tool {
+            Tool::Text | Tool::SpeechBalloon => tool,
+            _ => Tool::Select,
+        };
+        let (from, to) = (own(self.tool), own(next));
+        if from == to {
+            return;
+        }
+        let kept = self.styles.iter().find(|(tool, _)| *tool == to).map(|(_, style)| style.clone());
+        let style = kept.unwrap_or_else(|| {
+            let mut style = self.style.clone();
+            style.font = FontStyle::default();
+            match to {
+                Tool::Text => {
+                    style.border_size = 0.0;
+                    style.font.color = self.style.border_color;
+                }
+                // A balloon is white inside until it is filled.
+                _ => style.font.color = Rgba::rgb(0x11, 0x11, 0x11),
+            }
+            style
+        });
+        self.styles.retain(|(tool, _)| *tool != from);
+        self.styles.push((from, std::mem::replace(&mut self.style, style)));
+    }
+
     pub fn execute(&mut self, command: Command) -> EditorOutput {
         let before = self.state();
         self.apply_command(command);
@@ -534,6 +566,7 @@ impl Editor {
         match command {
             Command::SetTool(t) => {
                 self.finish_editing();
+                self.swap_style(t);
                 self.tool = t;
                 self.pending = None;
                 if t != Tool::Select {

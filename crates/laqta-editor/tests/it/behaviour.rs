@@ -228,6 +228,29 @@ fn a_picked_mark_keeps_the_rest_of_its_style() {
     });
 }
 
+/// Text starts in the colour in hand with no box, balloons in letters that show on white, and each keeps
+/// its own style between uses.
+#[test]
+fn text_and_balloons_keep_styles_of_their_own() {
+    in_pool(|| {
+        let mut e = editor();
+        let blue = Rgba::rgb(0, 0, 255);
+        let green = Rgba::rgb(0, 255, 0);
+        e.execute(Command::SetStyle(Style { border_color: blue, border_size: 6.0, ..Style::default() }));
+        e.execute(Command::SetTool(Tool::Text));
+        let mut text = e.chrome().style;
+        assert_eq!((text.font.color, text.border_size), (blue, 0.0));
+        text.font.color = green;
+        e.execute(Command::SetStyle(text));
+        e.execute(Command::SetTool(Tool::SpeechBalloon));
+        assert_ne!(e.chrome().style.font.color, Rgba::WHITE, "a balloon is white inside");
+        e.execute(Command::SetTool(Tool::Rectangle));
+        assert_eq!((e.chrome().style.border_color, e.chrome().style.border_size), (blue, 6.0));
+        e.execute(Command::SetTool(Tool::Text));
+        assert_eq!(e.chrome().style.font.color, green);
+    });
+}
+
 #[test]
 fn copy_paste_and_paste_image() {
     in_pool(|| {

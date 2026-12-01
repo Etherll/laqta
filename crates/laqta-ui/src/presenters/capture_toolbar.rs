@@ -269,18 +269,18 @@ pub fn has_style(tool: Tool) -> bool {
 pub fn color_of(style: &Style, tool: Tool) -> Rgba {
     match tool {
         Tool::Highlight => style.highlight_color,
-        Tool::Text => style.font.color,
+        Tool::Text | Tool::SpeechBalloon => style.font.color,
         _ => style.border_color,
     }
 }
 
-/// `style` with `tool`'s colour set to `color`. Text keeps its box's border colour: the strip
-/// colours the letters.
+/// `style` with `tool`'s colour set to `color`. Text and balloons keep their box's border colour: the
+/// strip colours the letters.
 pub fn with_color(style: &Style, tool: Tool, color: Rgba) -> Style {
     let mut s = style.clone();
     match tool {
         Tool::Highlight => s.highlight_color = color,
-        Tool::Text => s.font.color = color,
+        Tool::Text | Tool::SpeechBalloon => s.font.color = color,
         // A step's numeral sits on its colour: dark on light colours, white on the rest.
         Tool::Step => {
             s.border_color = color;
@@ -427,6 +427,7 @@ mod tests {
         let yellow = ink::MARKER[0].rgba;
         assert_eq!(with_color(&base, Tool::Highlight, yellow).highlight_color, yellow);
         assert_eq!(with_color(&base, Tool::Text, red).font.color, red);
+        assert_eq!(with_color(&base, Tool::SpeechBalloon, red).font.color, red);
         assert_eq!(with_color(&base, Tool::Text, red).border_color, base.border_color, "text keeps its box");
         assert_eq!(color_of(&with_color(&base, Tool::Arrow, ink::INK[5].rgba), Tool::Arrow), ink::INK[5].rgba);
 
