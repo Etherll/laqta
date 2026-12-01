@@ -1,6 +1,8 @@
 //! Imports from ShareX: a configuration folder or `.sxb` backup, a `.sxcu` custom uploader and
 //! a `.sxie` effect preset. Settings go through the same save path as the settings window.
 
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,11 +78,7 @@ impl Importer {
 
     /// SQLite reads a file, so the database from the folder or backup lies beside Laqta's own for the import.
     fn history_db(&self, history: &History, bytes: &[u8]) -> Result<u32, String> {
-        let path = self.uploaders_dir.with_file_name("sharex-history.db");
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-        let report = laqta_library::import_sharex_history_file(history, &path).map_err(|e| e.to_string());
-        let _ = std::fs::remove_file(&path);
-        report.map(|report| report.imported)
+        import_history_db(history, &self.uploaders_dir.with_file_name("sharex-history.db"), bytes)
     }
 
     /// A ShareX folder (with `ApplicationConfig.json` and friends) or a `.sxb` backup.
@@ -130,5 +128,72 @@ impl Importer {
             result.presets.len(),
             if warnings.is_empty() { String::new() } else { format!(" {} items could not be brought over.", warnings.len()) }
         ))
+    }
+}
+
+/// Imports the ShareX database `bytes` into `history` through a file made beside `first`, and removes that file
+/// with its SQLite side files afterwards. The file is new, so a database the user keeps there is never read or changed.
+fn import_history_db(history: &History, first: &Path, bytes: &[u8]) -> Result<u32, String> {
+    let (path, mut file) = create_fresh(first)?;
+    let written = file.write_all(bytes);
+    // Windows cannot remove a file that is still open.
+    drop(file);
+    let result = written
+        .map_err(|e| e.to_string())
+        .and_then(|()| laqta_library::import_sharex_history_file(history, &path).map_err(|e| e.to_string()));
+    for side in std::iter::once(path.clone()).chain(side_files(&path)) {
+        let _ = std::fs::remove_file(side);
+    }
+    result.map(|report| report.imported)
+}
+
+/// Creates an empty file at the first of `first`, `stem-2.ext`, `stem-3.ext`, … that is free. A name is free when
+/// no file of that name and no SQLite side file of it exists, since SQLite would read those as part of the database.
+fn create_fresh(first: &Path) -> Result<(PathBuf, File), String> {
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = first.extension().unwrap_or_default().to_string_lossy().into_owned();
+    for n in 1u32.. {
+        let path = if n == 1 { first.to_path_buf() } else { first.with_file_name(format!("{stem}-{n}.{ext}")) };
+        if side_files(&path).iter().any(|side| side.exists()) {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("no free name for the history database".to_owned())
+}
+
+/// The `-wal` and `-shm` files SQLite keeps beside a database.
+fn side_files(path: &Path) -> [PathBuf; 2] {
+    ["-wal", "-shm"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_history_import_never_touches_the_users_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("sharex-history.db");
+        std::fs::write(&first, b"the user's own database").unwrap();
+        let history = History::open_in_memory().unwrap();
+
+        // An empty JSON list is a history file with no entries.
+        assert_eq!(import_history_db(&history, &first, b"[]").unwrap(), 0);
+
+        assert_eq!(std::fs::read(&first).unwrap(), b"the user's own database");
+        let names: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["sharex-history.db"]);
     }
 }
