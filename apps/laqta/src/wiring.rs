@@ -1408,6 +1408,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         history: history.clone(),
         notifier: notifier.clone(),
         prompt: Arc::new(ui.clone()),
+        tools: Arc::new(ui.clone()),
     };
 
     // IPC: secondary instances and the native-messaging host; replies after the request has run.

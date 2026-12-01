@@ -7,7 +7,7 @@ use std::sync::Arc;
 use laqta_app::App;
 use laqta_domain::Settings;
 use laqta_library::History;
-use laqta_ports::{Notifier, PortError, Prompt, SecretStore, TaskId, Toast};
+use laqta_ports::{Notifier, PortError, Prompt, SecretStore, TaskId, Toast, ToolHost};
 use laqta_upload::uploaders::SharedRegistry;
 
 pub type SaveSettings = Arc<dyn Fn(Settings) -> Result<(), String> + Send + Sync>;
@@ -22,6 +22,7 @@ pub struct Importer {
     pub history: Option<Arc<History>>,
     pub notifier: Arc<dyn Notifier>,
     pub prompt: Arc<dyn Prompt>,
+    pub tools: Arc<dyn ToolHost>,
 }
 
 impl Importer {
@@ -115,10 +116,15 @@ impl Importer {
         for w in &warnings {
             tracing::warn!("ShareX import: {w}");
         }
+        if !warnings.is_empty()
+            && let Err(error) = self.tools.show_text("Not brought over from ShareX", &warnings.join("\n\n"))
+        {
+            tracing::warn!(%error, "the list of what was not imported was not shown");
+        }
         Ok(format!(
             "Imported {workflows} workflows, {uploaders} custom uploaders, {} presets{history}.{}",
             result.presets.len(),
-            if warnings.is_empty() { String::new() } else { format!(" {} items could not be brought over (see the log).", warnings.len()) }
+            if warnings.is_empty() { String::new() } else { format!(" {} items could not be brought over.", warnings.len()) }
         ))
     }
 }
