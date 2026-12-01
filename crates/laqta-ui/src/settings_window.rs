@@ -3389,7 +3389,7 @@ impl SettingsWindow {
             list = list.child(row);
         }
 
-        let add_opts = [
+        let common = [
             Action::RectangleRegion,
             Action::PrintScreen,
             Action::ActiveWindow,
@@ -3406,9 +3406,8 @@ impl SettingsWindow {
             Action::FileUpload,
             Action::OpenMainWindow,
             Action::OpenHistory,
-        ]
-        .into_iter()
-        .map(|action| {
+        ];
+        let mut add = |action: Action| {
             widgets::Choice::new(
                 crate::i18n::action_label(action),
                 false,
@@ -3433,8 +3432,15 @@ impl SettingsWindow {
                     cx.notify();
                 }),
             )
-        })
-        .collect();
+        };
+        let mut add_opts: Vec<_> = common.into_iter().map(&mut add).collect();
+        let mut group = None;
+        for &action in Action::ALL.iter().filter(|action| !common.contains(action)) {
+            if group.replace(action.category()) != Some(action.category()) {
+                add_opts.push(widgets::Choice::new("", false, |_, _, _| {}));
+            }
+            add_opts.push(add(action));
+        }
         page().child(status).child(
             widgets::section("Your shortcuts", cx).child(list).child(div().pt(space::S3).child(widgets::menu_button(
                 "wf-add",
