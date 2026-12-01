@@ -66,6 +66,22 @@ fn a_bent_arrow_is_picked_on_its_curve() {
     });
 }
 
+/// The clone of an area at the right edge is put on its left, not off the canvas.
+#[test]
+fn a_clone_at_the_edge_stays_on_the_canvas() {
+    in_pool(|| {
+        let mut e = editor();
+        let (w, _) = e.canvas_size();
+        let w = w as f32;
+        e.execute(Command::SetTool(Tool::Clone));
+        drag(&mut e, (w - 12.0, 5.0), (w - 2.0, 15.0), Mods::default());
+        match &e.annotations()[0].kind {
+            laqta_editor::AnnotationKind::CloneStamp { dst, .. } => assert_eq!((dst.x, dst.y), (w - 32.0, 5.0)),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
 #[test]
 fn export_matches_view() {
     in_pool(|| {

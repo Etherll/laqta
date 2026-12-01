@@ -1142,7 +1142,16 @@ impl Editor {
             Tool::Pixelate => AnnotationKind::Pixelate { rect: r },
             Tool::Magnify => AnnotationKind::Magnify { rect: r },
             Tool::Spotlight => AnnotationKind::Spotlight { rect: r },
-            Tool::Clone => AnnotationKind::CloneStamp { src: r, dst: PointF::new(r.right() + 10.0, r.y) },
+            Tool::Clone => {
+                // Beside the source, where the canvas has room for it.
+                let (right, left) = (r.right() + 10.0, r.x - 10.0 - r.w);
+                let x = match right + r.w > self.base.w as f32 {
+                    true if left >= 0.0 => left,
+                    true => (self.base.w as f32 - r.w).max(0.0),
+                    false => right,
+                };
+                AnnotationKind::CloneStamp { src: r, dst: PointF::new(x, r.y) }
+            }
             _ => return None,
         })
     }
