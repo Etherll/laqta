@@ -18,7 +18,7 @@ use gpui_component::{ActiveTheme as _, Icon, Root, Sizable as _};
 use laqta_domain::color::Rgba;
 use laqta_domain::{Bitmap, PixelFormat};
 use laqta_photo::{
-    BlendMode, Brush, BrushTool, Command, Direction, Fill, FrameLayer, Layer, LayerId, LayerKind, LayerStyle, PhotoEditor, SelectOp,
+    BlendMode, Brush, BrushTool, Command, Direction, Fill, FrameLayer, Layer, LayerId, LayerKind, LayerStyle, Mask, PhotoEditor, SelectOp,
     SelectShape, Shadow, Shape, ShapeKind, StrokePosition, TextLayer, inpaint_fallback,
 };
 use smallvec::SmallVec;
@@ -172,6 +172,13 @@ fn to_render_image(b: &Bitmap) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(SmallVec::<[image::Frame; 1]>::from_elem(image::Frame::new(buffer), 1))))
 }
 
+/// Darkens what `selection` leaves out, as the region overlay does.
+fn shade_outside(selection: &Mask) -> Option<Arc<RenderImage>> {
+    let bytes = selection.data().iter().flat_map(|&v| [0, 0, 0, (255 - v) / 2]).collect();
+    let buffer = image::RgbaImage::from_raw(selection.width(), selection.height(), bytes)?;
+    Some(Arc::new(RenderImage::new(SmallVec::<[image::Frame; 1]>::from_elem(image::Frame::new(buffer), 1))))
+}
+
 fn parse_hex(s: &str) -> Option<Rgba> {
     let h = s.trim().trim_start_matches('#');
     if h.len() != 6 {
@@ -180,6 +187,9 @@ fn parse_hex(s: &str) -> Option<Rgba> {
     let v = u32::from_str_radix(h, 16).ok()?;
     Some(Rgba::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
+
+/// A stroke or shape under way: its points and width in document pixels, and its colour.
+type Outline = (Vec<(f32, f32)>, f32, gpui::Hsla);
 
 /// One queued engine edit: runs under the engine lock on the compute pool.
 type Edit = Box<dyn FnOnce(&mut PhotoEditor) -> Result<(), String> + Send>;
@@ -194,6 +204,8 @@ struct PhotoWindow {
     /// The render gate asked for a render while a command held the engine.
     render_deferred: bool,
     picture: Option<Arc<RenderImage>>,
+    /// A shade over what is not selected, at the document's size.
+    shade: Option<Arc<RenderImage>>,
     /// Where the canvas area was laid out last frame, in window coordinates (the same space as
     /// mouse events). The window can sit inside a frame inset, so this is measured, not derived.
     canvas_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
@@ -271,6 +283,7 @@ impl PhotoWindow {
             queue: std::collections::VecDeque::new(),
             render_deferred: false,
             picture: None,
+            shade: None,
             canvas_bounds: Default::default(),
             size,
             path,
@@ -356,6 +369,7 @@ impl PhotoWindow {
             return;
         }
         let render = self.interaction.render();
+        let selection = self.doc_read(|d| d.selection.clone()).flatten();
         let compute = self.compute.clone();
         cx.spawn(async move |this, cx| {
             let bitmap = render.await;
@@ -364,8 +378,13 @@ impl PhotoWindow {
                 Some(b) => crate::presenters::render_gate::compute(&compute, move || to_render_image(&b)).await.flatten(),
                 None => None,
             };
+            let shade = match selection {
+                Some(mask) => crate::presenters::render_gate::compute(&compute, move || shade_outside(&mask)).await.flatten(),
+                None => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if let (Some(p), Some(size)) = (picture, size) {
+                    this.shade = shade;
                     this.picture = Some(p);
                     this.size = size;
                 }
@@ -470,6 +489,35 @@ impl PhotoWindow {
                 x > TOOLS_W && y > head(window) && x < f32::from(vp.width) - PANEL_W && y < f32::from(vp.height) - FOOT_H
             }
         }
+    }
+
+    /// What the pointer is drawing, before its release does it.
+    fn drag_outline(&self, info: gpui::Hsla, cx: &App) -> Option<Outline> {
+        let (&a, &b) = (self.drag.first()?, self.drag.last()?);
+        if self.drag.len() < 2 {
+            return None;
+        }
+        let brush = self.brush(cx);
+        let points = match self.tool {
+            Tool::Bucket | Tool::Wand => return None,
+            Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal => self.drag.clone(),
+            Tool::Lasso => self.drag.iter().copied().chain([a]).collect(),
+            Tool::SelectRect => vec![a, (b.0, a.1), b, (a.0, b.1), a],
+            Tool::SelectEllipse => {
+                let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let (rx, ry) = ((a.0 - b.0) / 2.0, (a.1 - b.1) / 2.0);
+                (0..=64).map(|i| (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (cx + rx * c, cy + ry * s)).collect()
+            }
+        };
+        Some(match self.tool {
+            Tool::Brush => {
+                let c = brush.color;
+                let color = gpui::Rgba { r: c.r as f32 / 255.0, g: c.g as f32 / 255.0, b: c.b as f32 / 255.0, a: brush.opacity };
+                (points, brush.size, color.into())
+            }
+            Tool::Eraser | Tool::Clone | Tool::Heal => (points, brush.size, info.opacity(0.4)),
+            _ => (points, 0.0, info),
+        })
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
@@ -1207,6 +1255,25 @@ impl Render for PhotoWindow {
                     }],
                 ));
         }
+        if let Some(shade) = &self.shade {
+            canvas = canvas.child(img(shade.clone()).absolute().left(px(ox - bx)).top(px(oy - by)).w(px(w as f32 * z)).h(px(h as f32 * z)));
+        }
+        if let Some((points, width, color)) = self.drag_outline(x.info, cx) {
+            let outline = gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let mut path = gpui::PathBuilder::stroke(px((width * z).max(1.5)));
+                    for (i, (px_x, px_y)) in points.into_iter().enumerate() {
+                        let at = gpui::point(px(ox + px_x * z), px(oy + px_y * z));
+                        if i == 0 { path.move_to(at) } else { path.line_to(at) }
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            );
+            canvas = canvas.child(outline.absolute().size_full());
+        }
         crate::chrome::rounded(div(), window)
             .id("laqta-photo")
             .track_focus(&self.focus)
@@ -1246,10 +1313,11 @@ impl Render for PhotoWindow {
                     this.drag = vec![p];
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if !this.drag.is_empty() {
                     let p = this.to_doc(ev.position, window);
                     this.drag.push(p);
+                    cx.notify();
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
@@ -1291,6 +1359,26 @@ mod tests {
             spawner.run_all();
         }
         vcx.run_until_parked();
+    }
+
+    /// A selection shades the rest of the picture, and the drag that makes it is outlined.
+    #[gpui::test]
+    fn a_selection_is_seen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        view.update(&mut vcx, |this, cx| {
+            this.tool = Tool::SelectRect;
+            this.drag = vec![(10.0, 20.0), (30.0, 40.0)];
+            let (points, _, _) = this.drag_outline(gpui::black(), cx).unwrap();
+            assert_eq!(points, [(10.0, 20.0), (30.0, 20.0), (30.0, 40.0), (10.0, 40.0), (10.0, 20.0)]);
+            this.finish_drag(cx);
+        });
+        settle(&spawner, &mut vcx);
+        assert!(view.read_with(&vcx, |this, _| this.shade.is_some()));
+        vcx.simulate_keystrokes("ctrl-d");
+        settle(&spawner, &mut vcx);
+        assert!(view.read_with(&vcx, |this, _| this.shade.is_none()));
     }
 
     /// The usual keys work on the picture, and leave a focused field alone.
