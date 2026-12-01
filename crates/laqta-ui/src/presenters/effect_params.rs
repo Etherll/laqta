@@ -320,6 +320,11 @@ pub fn unit(field: &Field) -> Option<&'static str> {
     }
 }
 
+/// Whether the field is the path of an image the effect draws.
+pub fn is_image_path(field: &Field) -> bool {
+    matches!(field.kind, FieldKind::Text(_)) && field.path == [Key::Name("path".into())]
+}
+
 /// The name the window shows. Some effects keep ShareX's identifiers ("BackgroundImage"); those
 /// read as words here.
 pub fn display_name(effect: &Effect) -> String {

@@ -31,6 +31,7 @@ const PANE_W: f32 = 404.0;
 const PREVIEW_MIN_W: f32 = 300.0;
 /// The settings column inside a row: wide enough for a number stepper or a dropdown.
 const CONTROL_W: f32 = 176.0;
+const IMAGE_FILES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"];
 /// The header band every column shares, so their titles line up.
 const HEADER_H: f32 = 56.0;
 
@@ -376,6 +377,26 @@ impl EffectsWindow {
         cx.notify();
     }
 
+    /// Asks for the image an effect draws.
+    fn browse_image(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.fields.get(idx).and_then(|ui| ui.input.clone()) else { return };
+        let task = cx.background_spawn(async move {
+            let file = rfd::AsyncFileDialog::new().add_filter("Images", &IMAGE_FILES).pick_file().await;
+            file.map(|f| f.path().to_string_lossy().into_owned())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another effect may be on screen by now.
+                if this.fields.get(idx).is_some_and(|ui| ui.input.as_ref() == Some(&input)) {
+                    input.update(cx, |input, cx| input.set_value(path.clone(), window, cx));
+                    this.set_field(idx, FieldValue::Text(path), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_json(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.selected_effect else { return };
         let text = self.params.read(cx).value().to_string();
@@ -463,10 +484,7 @@ impl EffectsWindow {
     fn open_sample(&mut self, cx: &mut Context<Self>) {
         let app = cx.global::<UiState>().services.app.clone();
         let task = cx.background_spawn(async move {
-            let f = rfd::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
-                .pick_file()
-                .await?;
+            let f = rfd::AsyncFileDialog::new().add_filter("Images", &IMAGE_FILES).pick_file().await?;
             let path = f.path().to_path_buf();
             Some(app.decode_file(path.clone()).await.map(|image| (image, path)))
         });
@@ -1069,6 +1087,21 @@ impl EffectsWindow {
                     .prefix(div().size(px(16.)).rounded(radius::PILL).bg(swatch_color).border_1().border_color(t.foreground.opacity(0.25)))
                     .into_any_element()
             }
+            (FieldKind::Text(_), Some(input)) if params::is_image_path(&ui.field) => div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(space::S1)
+                .child(div().flex_1().min_w_0().child(Input::new(input).small().w_full()))
+                .child(widgets::icon_button(
+                    SharedString::from(format!("field-browse-{idx}")),
+                    IconName::FolderOpen,
+                    "Choose an image…",
+                    false,
+                    cx.listener(move |this, _, window, cx| this.browse_image(idx, window, cx)),
+                    cx,
+                ))
+                .into_any_element(),
             (FieldKind::Text(_), Some(input)) => Input::new(input).small().w_full().into_any_element(),
             (FieldKind::Toggle(on), _) => Switch::new(("field-switch", idx))
                 .checked(*on)
