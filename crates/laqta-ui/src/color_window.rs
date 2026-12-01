@@ -174,10 +174,9 @@ fn swatch(
         .border_1()
         .border_color(ring.opacity(0.12))
         .when(current, |d| d.border_2().border_color(ring))
-        .cursor_pointer()
         .hover(|s| s.opacity(0.85))
         .tooltip(move |window, cx| Tooltip::new(hex.clone()).build(window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .map(|el| widgets::clickable(el, cx.listener(move |this, _, window, cx| on_click(this, window, cx)), cx))
 }
 
 impl Render for ColorWindow {
@@ -246,8 +245,11 @@ impl Render for ColorWindow {
                     .items_center()
                     .gap(space::S3)
                     .when(i > 0, |d| d.border_t_1().border_color(x.ring))
+                    .tab_index(0)
                     .cursor_pointer()
                     .hover(|s| s.bg(x.wash))
+                    // A row has a border on one side only, so there is none to make a focus ring of.
+                    .focus_visible(|s| s.bg(x.wash))
                     .child(
                         div()
                             .w(px(64.))
