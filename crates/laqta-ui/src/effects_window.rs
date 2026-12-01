@@ -459,20 +459,25 @@ impl EffectsWindow {
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
-            let bytes = crate::presenters::output::read_file(f.path()).ok()?;
             let name = f.file_name();
-            codecs.decode(&bytes).ok().map(|b| (b, name))
+            let decoded = crate::presenters::output::read_file(f.path()).map_err(|e| e.to_string());
+            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())).map(|image| (image, name)))
         });
         cx.spawn(async move |this, cx| {
-            if let Some((bmp, name)) = task.await {
-                let _ = this.update(cx, |this, cx| {
+            let Some(opened) = task.await else { return };
+            let _ = this.update(cx, |this, cx| match opened {
+                Ok((bmp, name)) => {
                     this.original = crate::toast::render_image(&bmp);
                     this.sample = bmp;
                     this.sample_name = name;
                     this.render_preview(cx);
                     cx.notify();
-                });
-            }
+                }
+                Err(e) => {
+                    let failure = crate::presenters::notice::Notice::failure_text("Couldn't open the image", &e);
+                    crate::flash::Flash::notice(this, failure, cx);
+                }
+            });
         })
         .detach();
     }

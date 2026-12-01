@@ -707,17 +707,22 @@ impl EditorWindow {
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
-            let bytes = output::read_file(f.path()).ok()?;
-            codecs.decode(&bytes).ok()
+            let decoded = output::read_file(f.path()).map_err(|e| e.to_string());
+            Some(decoded.and_then(|bytes| codecs.decode(&bytes).map_err(|e| e.to_string())))
         });
         let _ = window;
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(bmp) = task.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+            let Some(decoded) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match decoded {
+                Ok(bmp) => {
                     this.command(Command::SetToolImage(bmp), window, cx);
                     this.command(Command::SetTool(Tool::Image), window, cx);
-                });
-            }
+                }
+                Err(e) => {
+                    this.message = Some(Notice::failure_text("Couldn't open the image", &e));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
