@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     laqta_platform_windows::attach_parent_console();
     // The Windows installer (Velopack) runs the app with `--veloapp-install`, `--veloapp-updated`,
     // `--veloapp-obsolete` or `--veloapp-uninstall` and expects it to exit at once.
-    if let Some(hook) = std::env::args().nth(1).filter(|a| a.starts_with("--veloapp-")) {
+    if let Some(hook) = arguments().next().filter(|a| a.starts_with("--veloapp-")) {
         // On uninstall, remove the sign-in entry, the Explorer menu items and the browser host
         // registration, which all point at files the installer is about to delete.
         #[cfg(windows)]
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
         let _ = hook;
         return ExitCode::SUCCESS;
     }
-    let args = match cli::parse(std::env::args().skip(1)) {
+    let args = match cli::parse(arguments()) {
         Ok(cli::Command::Version) => {
             println!("laqta {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -115,7 +115,7 @@ fn main() -> ExitCode {
     if !opens_files && matches!(claim, None | Some(Ok(laqta_ipc::Claim::Primary(_)))) && should_run_as_admin(&args) {
         // Let go of the endpoint first, so the elevated copy can claim it.
         drop(claim.take());
-        let mut forward = without_startup_delay(std::env::args().skip(1).collect());
+        let mut forward = without_startup_delay(arguments().collect());
         // Marks the elevated copy, so a copy that still reads as not elevated can't prompt again and again.
         forward.push("-Elevated".to_owned());
         match laqta_platform_windows::elevation::relaunch_elevated(&forward) {
@@ -188,6 +188,11 @@ fn should_run_as_admin(args: &cli::Args) -> bool {
         return false;
     }
     wiring::load_settings(&laqta_library::SettingsStore::new(wiring::data_dir(args))).run_as_admin
+}
+
+/// The arguments. Bytes that aren't text are replaced: such a file isn't found, but Laqta starts.
+pub(crate) fn arguments() -> impl Iterator<Item = String> {
+    std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned())
 }
 
 /// The command line without `-StartupDelay <seconds>`: this copy already waited, and the elevated

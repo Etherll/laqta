@@ -940,7 +940,7 @@ fn sync_autostart_kind(autostart: &dyn laqta_ports::Autostart, run_as_admin: boo
 /// The new copy waits for this one to let go of the single-instance pipe.
 #[cfg(windows)]
 fn restart_elevated(quit_tx: &mpsc::Sender<()>) {
-    let mut args = crate::without_startup_delay(std::env::args().skip(1).collect());
+    let mut args = crate::without_startup_delay(crate::arguments().collect());
     args.push("-Elevated".to_owned());
     match laqta_platform_windows::elevation::relaunch_elevated_now(&args) {
         Ok(true) => {
