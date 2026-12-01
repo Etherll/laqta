@@ -3177,14 +3177,15 @@ impl SettingsWindow {
                 None => base.border_dashed().child(div().text_size(text::SMALL).text_color(t.muted_foreground).child("Set shortcut")),
             }
         };
-        chip.on_click(cx.listener(move |this, _, window, cx| {
+        let record = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
             this.recording = Some(i);
             this.rec_error = None;
             window.focus(&this.rec_focus, cx);
             this.sync_key_hook(window, cx);
             cx.notify();
-        }))
-        .into_any_element()
+        });
+        // Its keys are what it records, so the recording chip is no button.
+        if recording { chip.on_click(record).into_any_element() } else { widgets::clickable(chip, record, cx).into_any_element() }
     }
 
     fn workflows_page(&self, cx: &mut Context<Self>) -> gpui::Div {
