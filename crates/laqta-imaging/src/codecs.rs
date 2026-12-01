@@ -164,7 +164,39 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), options);
     let pixels = decoder.decode().map_err(dec_err)?;
     let info = decoder.info().ok_or_else(|| CodecError::Decode("jpeg headers missing".into()))?;
-    bitmap(u32::from(info.width), u32::from(info.height), pixels)
+    upright(bitmap(u32::from(info.width), u32::from(info.height), pixels)?, exif_orientation(bytes))
+}
+
+/// The EXIF orientation of a JPEG, 1 to 8: how a camera held sideways says which way is up. 1 (as stored) without one.
+fn exif_orientation(bytes: &[u8]) -> u32 {
+    let Ok(data) = exif::Reader::new().read_from_container(&mut Cursor::new(bytes)) else { return 1 };
+    data.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|field| field.value.get_uint(0)).unwrap_or(1)
+}
+
+/// `img` (RGBA) turned and mirrored the way its EXIF `orientation` says it is shown.
+fn upright(img: Bitmap, orientation: u32) -> Result<Bitmap, CodecError> {
+    if !(2..=8).contains(&orientation) {
+        return Ok(img);
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (out_w, out_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let source = img.pixels().as_chunks::<4>().0;
+    let mut pixels = Vec::with_capacity(source.len() * 4);
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let (from_x, from_y) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            };
+            pixels.extend_from_slice(&source[from_y * w + from_x]);
+        }
+    }
+    bitmap(out_w as u32, out_h as u32, pixels)
 }
 
 /// Single frame: the first frame is composited onto a transparent logical screen.
@@ -468,6 +500,47 @@ mod tests {
         pool().install(|| {
             let out = Codecs::builtin().decode(&encode(&tall, ImageFormat::Jpeg)).unwrap();
             assert_eq!((out.width(), out.height()), (8, 20_000));
+        });
+    }
+
+    /// Corners of a 3x2 picture: red, green / blue, white.
+    #[test]
+    fn exif_orientation_turns_the_picture_upright() {
+        let cell = |r: u8, g: u8, b: u8| [r, g, b, 255];
+        let (red, green, blue, white, grey) = (cell(255, 0, 0), cell(0, 255, 0), cell(0, 0, 255), cell(255, 255, 255), cell(9, 9, 9));
+        let stored = [red, grey, green, blue, grey, white].concat();
+        let corners = |orientation: u32| {
+            let img = Bitmap::new(3, 2, PixelFormat::Rgba8, stored.clone().into()).unwrap();
+            let out = upright(img, orientation).unwrap();
+            let (w, h) = (out.width() as usize, out.height() as usize);
+            let px = out.pixels().as_chunks::<4>().0;
+            ((w, h), [px[0], px[w - 1], px[(h - 1) * w], px[h * w - 1]])
+        };
+        assert_eq!(corners(1), ((3, 2), [red, green, blue, white]));
+        assert_eq!(corners(2), ((3, 2), [green, red, white, blue]));
+        assert_eq!(corners(3), ((3, 2), [white, blue, green, red]));
+        assert_eq!(corners(4), ((3, 2), [blue, white, red, green]));
+        assert_eq!(corners(5), ((2, 3), [red, blue, green, white]));
+        assert_eq!(corners(6), ((2, 3), [blue, red, white, green]), "6: turned a quarter clockwise");
+        assert_eq!(corners(7), ((2, 3), [white, green, blue, red]));
+        assert_eq!(corners(8), ((2, 3), [green, white, red, blue]), "8: turned a quarter the other way");
+        assert_eq!(corners(0), corners(1));
+    }
+
+    #[test]
+    fn a_jpeg_with_an_orientation_is_decoded_upright() {
+        pool().install(|| {
+            let wide = Bitmap::new(16, 8, PixelFormat::Rgba8, vec![200; 4 * 16 * 8].into()).unwrap();
+            let jpeg = encode(&wide, ImageFormat::Jpeg);
+            // After SOI: an APP1 segment whose only EXIF field is Orientation = 6.
+            let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+            let mut turned = jpeg[..2].to_vec();
+            turned.extend_from_slice(&[0xff, 0xe1]);
+            turned.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+            turned.append(&mut exif);
+            turned.extend_from_slice(&jpeg[2..]);
+            let out = Codecs::builtin().decode(&turned).unwrap();
+            assert_eq!((out.width(), out.height()), (8, 16));
         });
     }
 
