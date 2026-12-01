@@ -19,6 +19,8 @@ pub struct TaskRow {
     pub path: Option<PathBuf>,
     pub url: Option<String>,
     pub error: Option<String>,
+    /// Its upload is being sent.
+    pub uploading: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +122,7 @@ impl TaskList {
                         path: None,
                         url: None,
                         error: None,
+                        uploading: false,
                     },
                 );
                 self.rows.truncate(MAX_ROWS);
@@ -141,6 +144,7 @@ impl TaskList {
             TaskEvent::StatusChanged { status, .. } => {
                 row.status = *status;
                 let settled = matches!(status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Stopped);
+                row.uploading &= !settled;
                 if (row.detail.is_empty() || settled) && (row.error.is_none() || *status != TaskStatus::Failed) {
                     row.detail = status_label(*status).to_string();
                 }
@@ -156,7 +160,10 @@ impl TaskList {
                 row.error = Some(error.to_string());
                 row.detail = error.to_string();
             }
-            TaskEvent::UploadStarted { destination, .. } => row.detail = format!("Uploading to {destination}"),
+            TaskEvent::UploadStarted { destination, .. } => {
+                row.uploading = true;
+                row.detail = format!("Uploading to {destination}");
+            }
             TaskEvent::Progress { sent, total, .. } => {
                 row.detail = match total {
                     Some(t) if *t > 0 => format!("Uploading {}%", sent * 100 / t),
@@ -165,6 +172,7 @@ impl TaskList {
             }
             TaskEvent::UploadRetry { attempt, reason, .. } => row.detail = format!("Retry {attempt}: {reason}"),
             TaskEvent::Uploaded { url, .. } => {
+                row.uploading = false;
                 row.detail = url.clone();
                 row.url = Some(url.clone());
             }
@@ -316,9 +324,12 @@ mod tests {
     fn upload_progress() {
         let mut list = TaskList::default();
         let id = TaskId(9);
+        list.apply(&TaskEvent::UploadStarted { id, destination: "imgur".into() });
         list.apply(&TaskEvent::Progress { id, sent: 50, total: Some(200) });
         assert_eq!(list.rows()[0].detail, "Uploading 25%");
+        assert!(list.rows()[0].uploading);
         list.apply(&TaskEvent::Uploaded { id, url: "https://x/y".into(), thumbnail_url: None, deletion_url: None, path: None });
+        assert!(!list.rows()[0].uploading, "nothing is left to stop");
         assert_eq!(list.rows()[0].url.as_deref(), Some("https://x/y"));
     }
 

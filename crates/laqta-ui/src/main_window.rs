@@ -559,6 +559,19 @@ impl MainWindow {
                     .py(space::S3)
                     .child(text_col)
                     .child(widgets::badge(label, tone(r.status), cx))
+                    .when(r.uploading, |d| {
+                        let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
+                        d.child(widgets::icon_button(
+                            SharedString::from(format!("task-stop-{i}")),
+                            IconName::CircleStop,
+                            "Stop upload",
+                            false,
+                            move |_, _, _| {
+                                app.stop(id);
+                            },
+                            cx,
+                        ))
+                    })
                     .when(settled(r.status), |d| {
                         // A failed or stopped task stays until it is dismissed, so its reason can be read.
                         let (tasks, id) = (self.tasks.clone(), r.id);
