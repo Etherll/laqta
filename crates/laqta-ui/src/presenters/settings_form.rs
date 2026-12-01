@@ -11,7 +11,7 @@ use laqta_domain::settings::{AutoCaptureOptions, limits};
 use laqta_domain::workflow::BeautifySettings;
 
 use crate::presenters::settings_numbers::{NumberError, parse_bounded, parse_bounded_or};
-use crate::presenters::settings_reset::{InputTexts, shadow_percent};
+use crate::presenters::settings_reset::{InputTexts, megabytes, shadow_percent};
 
 /// A field the settings window refuses: its name and what is wrong with its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +115,12 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     }
     s.auto_capture.count = whole(&texts.auto_count, "Auto-capture count")?;
     d.upload.clipboard_format = texts.clipboard_format.clone();
+    let mb = u64::from(bounded(&texts.large_file, "Ask before uploading more than", limits::LARGE_FILE_MB, 0)?);
+    let stored = d.upload.large_file_warning_bytes;
+    // The field shows whole megabytes: a stored size it rounds to the same number stays as it was.
+    if mb == 0 || stored == 0 || megabytes(stored) != mb {
+        d.upload.large_file_warning_bytes = mb * 1024 * 1024;
+    }
     d.upload.retries = bounded(&texts.retries, "Retries", limits::RETRIES, 2)?;
     Ok(())
 }
@@ -201,6 +207,7 @@ mod tests {
         d.general.toast.duration_ms = 5000;
         d.upload.clipboard_format = "png".into();
         d.upload.retries = 3;
+        d.upload.large_file_warning_bytes = 20 * 1024 * 1024;
         let r = &mut d.recording;
         r.fps = 60;
         r.gif_fps = 10;
@@ -235,7 +242,7 @@ mod tests {
     type Slot = fn(&mut InputTexts) -> &mut String;
 
     /// Each bounded field: its name in the message, the text it takes, and its bounds.
-    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 16] {
+    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 17] {
         [
             ("JPEG quality", |t| &mut t.jpeg_quality, limits::JPEG_QUALITY),
             ("Notification time", |t| &mut t.toast_ms, limits::TOAST_DURATION_MS),
@@ -253,6 +260,7 @@ mod tests {
                 (AutoCaptureOptions::MIN_INTERVAL_MS / 1000, AutoCaptureOptions::MAX_INTERVAL_MS / 1000),
             ),
             ("Retries", |t| &mut t.retries, limits::RETRIES),
+            ("Ask before uploading more than", |t| &mut t.large_file, limits::LARGE_FILE_MB),
             ("Padding", |t| &mut t.beautify[0], limits::BEAUTIFY_PADDING),
             ("Corner radius", |t| &mut t.beautify[3], limits::BEAUTIFY_CORNERS),
             ("Shadow size", |t| &mut t.beautify[4], limits::BEAUTIFY_SHADOW),
@@ -358,11 +366,13 @@ mod tests {
         s.defaults.recording.quality = Quality::Bitrate(8000);
         s.auto_capture.interval_ms = 1500;
         s.defaults.image.auto_jpeg_above_bytes = Some(1500);
+        s.defaults.upload.large_file_warning_bytes = 5000;
         let mut back = s.clone();
         apply(&InputTexts::of(&s), &mut back).unwrap();
         assert_eq!(back.defaults.recording.quality, Quality::Bitrate(8000));
         assert_eq!(back.auto_capture.interval_ms, 1500);
         assert_eq!(back.defaults.image.auto_jpeg_above_bytes, Some(1500));
+        assert_eq!(back.defaults.upload.large_file_warning_bytes, 5000);
     }
 
     #[test]

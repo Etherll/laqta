@@ -101,6 +101,8 @@ pub mod limits {
     pub const BEAUTIFY_CORNERS: (u32, u32) = (0, 500);
     pub const BEAUTIFY_SHADOW: (u32, u32) = (0, 200);
     pub const BEAUTIFY_SHADOW_PERCENT: (u32, u32) = (0, 100);
+    /// Size of a file that is asked about before it is uploaded, in megabytes (0: never).
+    pub const LARGE_FILE_MB: (u32, u32) = (0, 1_000_000);
     /// Scrolling capture: fixed rows at the top or bottom, in pixels.
     pub const IGNORE_ROWS: (u32, u32) = (0, 10_000);
 }

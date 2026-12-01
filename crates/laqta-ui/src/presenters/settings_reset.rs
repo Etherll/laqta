@@ -238,6 +238,8 @@ pub struct InputTexts {
     pub sound_error: String,
     pub clipboard_format: String,
     pub retries: String,
+    /// Megabytes; empty when no file is asked about.
+    pub large_file: String,
     pub rec_fps: String,
     pub rec_gif_fps: String,
     pub rec_gif_max_width: String,
@@ -265,6 +267,11 @@ pub struct InputTexts {
 
 fn path_text(p: &Option<std::path::PathBuf>) -> String {
     p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// Bytes as the whole megabytes a field shows, at least one.
+pub fn megabytes(bytes: u64) -> u64 {
+    (bytes / (1024 * 1024)).max(1)
 }
 
 /// A shadow's opacity as the whole percent its field shows.
@@ -295,6 +302,10 @@ impl InputTexts {
             sound_error: path_text(&d.general.custom_error_sound),
             clipboard_format: d.upload.clipboard_format.clone(),
             retries: d.upload.retries.to_string(),
+            large_file: match d.upload.large_file_warning_bytes {
+                0 => String::new(),
+                bytes => megabytes(bytes).to_string(),
+            },
             beautify: [
                 d.beautify.padding.to_string(),
                 d.beautify.background.to_hex(),

@@ -151,6 +151,7 @@ struct SettingsWindow {
     workflows: Vec<WorkflowInputs>,
     clipboard_format: Entity<InputState>,
     retries: Entity<InputState>,
+    large_file: Entity<InputState>,
     hosts: Vec<Vec<(&'static str, bool, Entity<InputState>)>>,
     rec: RecordingInputs,
     auto_interval: Entity<InputState>,
@@ -270,7 +271,7 @@ impl SettingsWindow {
         let (delay, toast_ms, custom_region, window_title) =
             (input(&x.delay), input(&x.toast_ms), input(&x.custom_region), input(&x.window_title));
         let (sound_capture, sound_task, sound_error) = (input(&x.sound_capture), input(&x.sound_task), input(&x.sound_error));
-        let (clipboard_format, retries) = (input(&x.clipboard_format), input(&x.retries));
+        let (clipboard_format, retries, large_file) = (input(&x.clipboard_format), input(&x.retries), input(&x.large_file));
         let rec = RecordingInputs {
             fps: input(&x.rec_fps),
             gif_fps: input(&x.rec_gif_fps),
@@ -312,6 +313,7 @@ impl SettingsWindow {
             workflows: Vec::new(),
             clipboard_format,
             retries,
+            large_file,
             hosts: Vec::new(),
             update: None,
             focus: cx.focus_handle(),
@@ -461,6 +463,7 @@ impl SettingsWindow {
             sound_error: v(&self.sound_error),
             clipboard_format: v(&self.clipboard_format),
             retries: v(&self.retries),
+            large_file: v(&self.large_file),
             rec_fps: v(&self.rec.fps),
             rec_gif_fps: v(&self.rec.gif_fps),
             rec_gif_max_width: v(&self.rec.gif_max_width),
@@ -1281,6 +1284,14 @@ impl SettingsWindow {
                         None,
                         |s| s.defaults.general.play_sound_after_task,
                         |this, v| this.draft.defaults.general.play_sound_after_task = v,
+                        cx,
+                    ))
+                    .child(self.sw(
+                        "snd-upload",
+                        "Play a sound after an upload",
+                        None,
+                        |s| s.defaults.general.play_sound_after_upload,
+                        |this, v| this.draft.defaults.general.play_sound_after_upload = v,
                         cx,
                     ))
                     .child(self.path_row(
@@ -2660,6 +2671,15 @@ impl SettingsWindow {
                 Slot::Number,
                 &self.retries,
                 |d| &d.retries,
+                cx,
+            ))
+            .child(self.input_row(
+                "large-file-reset",
+                "Ask before uploading more than",
+                Some("Megabytes. Leave empty to never ask."),
+                Slot::Number,
+                &self.large_file,
+                |d| &d.large_file,
                 cx,
             ));
         let mut accounts = widgets::section("Accounts", cx);
