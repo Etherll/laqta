@@ -2066,13 +2066,7 @@ impl SettingsWindow {
                     ))
                     .child(widgets::action_row(
                         if running { "Timed capture is running" } else { "Timed capture is off" },
-                        Some(if running && cfg!(target_os = "macos") {
-                            "Stop it here, from the menu bar or with its shortcut."
-                        } else if running {
-                            "Stop it here, from the tray or with its shortcut."
-                        } else {
-                            "Start saves these settings first."
-                        }),
+                        Some(if running { "Stop it here or with its shortcut." } else { "Start saves these settings first." }),
                         toggle,
                         cx,
                     )),
