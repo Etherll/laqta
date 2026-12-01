@@ -571,7 +571,13 @@ impl App {
             Action::UploadUrl => {
                 let answer = match input {
                     ActionInput::Url(url) => url,
-                    _ => self.ports.prompt.ask_text("URL to upload", "").await.map_err(AppError::from)?,
+                    _ => {
+                        let copied = match self.clipboard_get().await {
+                            Ok(Some(ClipboardContent::Text(text))) => as_url(&text).map(str::to_owned),
+                            _ => None,
+                        };
+                        self.ports.prompt.ask_text("URL to upload", &copied.unwrap_or_default()).await.map_err(AppError::from)?
+                    }
                 };
                 let url = as_url(&answer).ok_or_else(not_a_url)?.to_owned();
                 Ok(self.upload(UploadSource::Url(url), ts))

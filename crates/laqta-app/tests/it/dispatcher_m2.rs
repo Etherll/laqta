@@ -185,6 +185,19 @@ fn the_content_viewer_uploads_only_what_is_agreed_to() {
 }
 
 #[test]
+fn upload_url_starts_from_a_copied_link() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    *h.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text(" https://example.com/a.txt ".to_owned()));
+    *h.uploaders.download.lock().unwrap() = Some((b"body".to_vec(), "a.txt".to_owned(), "text/plain".to_owned()));
+    let text = destination(&h, "sxcu:paste-ee", vec![Ok(uploaded("https://paste.example/4"))]);
+
+    // The fake prompt answers with the text it starts with.
+    assert_eq!(run(&h, Action::UploadUrl).unwrap(), Dispatched::Task(TaskId(1)));
+    assert_eq!(text.requests.lock().unwrap()[0].file_name, "a.txt");
+}
+
+#[test]
 fn clipboard_upload_of_a_url_downloads_and_uploads_it() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());
