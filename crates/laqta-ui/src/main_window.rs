@@ -378,7 +378,7 @@ const CAPTURES: [CaptureCard; 8] = [
         id: "cap-monitor",
         glyph: IconName::SquareDashedMousePointer,
         title: "Monitor",
-        hint: "Under the cursor",
+        hint: "The active window's screen",
         action: Action::ActiveMonitor,
     },
     CaptureCard {
