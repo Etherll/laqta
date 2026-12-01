@@ -171,8 +171,13 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
             account.values.insert("port".to_owned(), (port as u32).to_string());
         }
         set(&mut account, "username", json::text(object, "Username"));
-        set(&mut account, "directory", json::text(object, "SubFolderPath"));
-        set(&mut account, "url_base", json::text(object, "HttpHomePath"));
+        let folder = json::text(object, "SubFolderPath").map(|path| path.replace("%host", account.get("host")));
+        let link = ftp_link(object, account.get("host"), folder.as_deref().unwrap_or(""));
+        if json::flag(object, "HttpHomePathNoExtension") == Some(true) || link.contains('?') {
+            warnings.push(format!("the links of FTP account `{name}` are made another way in Laqta; check its URL base"));
+        }
+        set(&mut account, "directory", folder.as_deref());
+        set(&mut account, "url_base", Some(&link));
         if kind == HostKind::Sftp {
             set(&mut account, "key_path", json::text(object, "Keypath").or_else(|| json::text(object, "KeyPath")));
             let passphrase = json::text(object, "Passphrase")
@@ -190,6 +195,20 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
         }
         out.hosts.push(account);
     }
+}
+
+/// What ShareX's links of an FTP account start with (`FTPAccount.GetUriPath`).
+fn ftp_link(object: &Object, host: &str, folder: &str) -> String {
+    let home = json::text(object, "HttpHomePath").map(|path| path.replace("%host", host)).filter(|path| !path.is_empty());
+    let home = home.unwrap_or_else(|| host.strip_prefix("ftp.").unwrap_or(host).to_owned());
+    // A whole link is no home path in ShareX; it says what is wanted all the same.
+    if home.is_empty() || home.contains("://") {
+        return home;
+    }
+    let scheme = json::text(object, "BrowserProtocol").unwrap_or("http").to_ascii_lowercase();
+    let folder = if json::flag(object, "HttpHomePathAutoAddSubFolderPath") == Some(false) { "" } else { folder.trim_matches('/') };
+    let slash = if folder.is_empty() { "" } else { "/" };
+    format!("{scheme}://{}{slash}{folder}", home.trim_end_matches('/'))
 }
 
 fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {

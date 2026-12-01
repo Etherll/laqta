@@ -290,6 +290,29 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     assert_eq!(result.secrets, [("laqta/sftp/key_passphrase".to_owned(), "open sesame".to_owned())]);
 }
 
+/// ShareX's links: `FTPAccount.GetUriPath`.
+#[test]
+fn an_ftp_accounts_links_start_as_in_sharex() {
+    let link = |account: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let json = format!(r#"{{"FTPAccountList": [{{"Name": "A", "Host": "ftp.example.test", {account}}}]}}"#);
+        std::fs::write(dir.path().join("UploadersConfig.json"), json).unwrap();
+        let hosts = import_dir(dir.path(), base()).unwrap().settings.hosts;
+        let ftp = hosts.iter().find(|host| host.kind == HostKind::Ftp).unwrap();
+        (ftp.get("url_base").to_owned(), ftp.get("directory").to_owned())
+    };
+    let folder = "/shots/%y/".to_owned();
+    assert_eq!(link(r#""SubFolderPath": "/shots/%y/""#), ("http://example.test/shots/%y".to_owned(), folder.clone()));
+    assert_eq!(
+        link(r#""SubFolderPath": "/shots/%y/", "HttpHomePath": "%host/files/", "BrowserProtocol": "https""#),
+        ("https://ftp.example.test/files/shots/%y".to_owned(), folder.clone())
+    );
+    assert_eq!(
+        link(r#""SubFolderPath": "/shots/%y/", "HttpHomePath": "cdn.test", "HttpHomePathAutoAddSubFolderPath": false"#),
+        ("http://cdn.test".to_owned(), folder)
+    );
+}
+
 /// ShareX leaves out a name that equals the host.
 #[test]
 fn a_custom_uploader_without_a_name_takes_its_hosts() {
