@@ -880,7 +880,9 @@ fn map_audio(a: &mut Argv, first: usize, count: usize, stdin_fed: bool) {
         _ => {
             let labels: String = (first..first + count).map(|index| format!("[{index}:a]")).collect();
             let shortest = if stdin_fed { ":duration=shortest" } else { "" };
-            a.flag(&["-filter_complex"]).push(format!("{labels}amix=inputs={count}{shortest}[aout]")).flag(&["-map", "[aout]"]);
+            // By itself amix halves two sources. The limiter keeps their loud moments together from clipping.
+            let mix = format!("{labels}amix=inputs={count}{shortest}:normalize=0,alimiter=limit=0.97:level=0[aout]");
+            a.flag(&["-filter_complex"]).push(mix).flag(&["-map", "[aout]"]);
         }
     }
 }
@@ -1600,7 +1602,10 @@ mod tests {
             &x11_target(),
             &[device("a", "A"), device("b", "B")],
         );
-        assert!(seq(&plain, &["-filter_complex", "[1:a][2:a]amix=inputs=2[aout]", "-map", "[aout]"]));
+        assert!(seq(
+            &plain,
+            &["-filter_complex", "[1:a][2:a]amix=inputs=2:normalize=0,alimiter=limit=0.97:level=0[aout]", "-map", "[aout]"]
+        ));
         assert!(!plain.iter().any(|arg| arg.contains("duration=shortest")));
 
         let with_pcm = record(
@@ -1610,7 +1615,15 @@ mod tests {
             &windows_target(),
             &[pcm(), device("m", "Mic")],
         );
-        assert!(seq(&with_pcm, &["-filter_complex", "[1:a][2:a]amix=inputs=2:duration=shortest[aout]", "-map", "[aout]"]));
+        assert!(seq(
+            &with_pcm,
+            &[
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=shortest:normalize=0,alimiter=limit=0.97:level=0[aout]",
+                "-map",
+                "[aout]"
+            ]
+        ));
     }
 
     #[test]
