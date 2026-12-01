@@ -15,8 +15,11 @@ pub(crate) struct Selections {
     file: Option<String>,
     url_shortener: Option<String>,
     url_sharer: Option<String>,
-    /// The FTP account ShareX uploads with is an SFTP one, which is a kind of its own in Laqta.
-    pub(crate) sftp: bool,
+    /// Whether the FTP account ShareX selects for images, text or files is an SFTP one, which is a kind of its own
+    /// in Laqta.
+    pub(crate) sftp_image: bool,
+    pub(crate) sftp_text: bool,
+    pub(crate) sftp_file: bool,
 }
 
 impl Selections {
@@ -63,7 +66,9 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         file: selected(root, "File", &names),
         url_shortener: selected(root, "URLShortener", &names),
         url_sharer: selected(root, "URLSharingService", &names),
-        sftp: false,
+        sftp_image: false,
+        sftp_text: false,
+        sftp_file: false,
     };
 
     if json::text(root, "ImgurAccountType").is_some_and(|kind| kind.eq_ignore_ascii_case("User")) {
@@ -150,6 +155,20 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
     let mut ftp_taken = false;
     let mut sftp_taken = false;
     let accounts = json::list(root, "FTPAccountList");
+    // Each kind uploads with the account its own key points at. ShareX takes the first one when the index is absent
+    // or out of range.
+    let is_sftp = |key: &str| {
+        let index = json::number(root, key).filter(|index| *index >= 0.0 && (*index as usize) < accounts.len());
+        let index = index.map_or(0, |index| index as usize);
+        accounts
+            .get(index)
+            .and_then(|item| item.as_object())
+            .and_then(|object| json::text(object, "Protocol"))
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("SFTP"))
+    };
+    out.selections.sftp_image = is_sftp("FTPSelectedImage");
+    out.selections.sftp_text = is_sftp("FTPSelectedText");
+    out.selections.sftp_file = is_sftp("FTPSelectedFile");
     let selected = ["FTPSelectedImage", "FTPSelectedText", "FTPSelectedFile"]
         .iter()
         .find_map(|key| json::number(root, key))
@@ -164,9 +183,6 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
         let name = json::text(object, "Name").unwrap_or("(unnamed)");
         let protocol = json::text(object, "Protocol").unwrap_or("FTP");
         let kind = if protocol.eq_ignore_ascii_case("SFTP") { HostKind::Sftp } else { HostKind::Ftp };
-        if !ftp_taken && !sftp_taken {
-            out.selections.sftp = kind == HostKind::Sftp;
-        }
         let taken = if kind == HostKind::Sftp { &mut sftp_taken } else { &mut ftp_taken };
         if std::mem::replace(taken, true) {
             warnings.push(format!("FTP account `{name}` skipped: Laqta keeps one {} account", kind.label()));

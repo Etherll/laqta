@@ -116,8 +116,15 @@ fn slot(object: &Object, key: &str, current: &str, file: &str, selections: &Sele
     let Some(name) = json::text(object, key) else {
         return current.to_owned();
     };
+    // Only the three kinds with an FTP account of their own can upload with an SFTP one.
+    let sftp = match key {
+        "ImageDestination" => selections.sftp_image,
+        "TextDestination" => selections.sftp_text,
+        "FileDestination" => selections.sftp_file,
+        _ => false,
+    };
     match jobs::destination(key, name) {
-        Some(Destination::Id("ftp")) if selections.sftp => "sftp".to_owned(),
+        Some(Destination::Id("ftp")) if sftp => "sftp".to_owned(),
         Some(Destination::Id(id)) => id.to_owned(),
         Some(Destination::SameAsFile) => file.to_owned(),
         Some(Destination::Custom(kind)) => match selections.get(kind) {

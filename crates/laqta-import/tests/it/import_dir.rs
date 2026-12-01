@@ -291,6 +291,37 @@ fn ftps_tls_mode_and_sftp_key_path_come_from_the_account() {
     assert_eq!(result.secrets, [("laqta/sftp/key_passphrase".to_owned(), "open sesame".to_owned())]);
 }
 
+/// Each destination kind uploads with the FTP account its own `FTPSelected*` index points at.
+#[test]
+fn sftp_is_chosen_per_destination_kind() {
+    let upload = |uploaders: &str, app: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("UploadersConfig.json"), uploaders).unwrap();
+        std::fs::write(dir.path().join("ApplicationConfig.json"), app).unwrap();
+        import_dir(dir.path(), base()).unwrap().settings.defaults.upload
+    };
+    let destinations = |image: &str, text: &str, file: &str| {
+        format!(r#"{{"DefaultTaskSettings": {{"ImageDestination": "{image}", "TextDestination": "{text}", "FileDestination": "{file}"}}}}"#)
+    };
+    let two = r#"{"FTPSelectedImage": 0, "FTPSelectedText": 0, "FTPSelectedFile": 1, "FTPAccountList": [
+        {"Name": "a", "Protocol": "FTP", "Host": "a.example"}, {"Name": "b", "Protocol": "SFTP", "Host": "b.example"}]}"#;
+
+    let mixed = upload(two, &destinations("FTP", "FTP", "FTP"));
+    assert_eq!(mixed.image_destination, "ftp");
+    assert_eq!(mixed.text_destination, "ftp");
+    assert_eq!(mixed.file_destination, "sftp");
+
+    let follows_file = upload(two, &destinations("FileUploader", "FTP", "FTP"));
+    assert_eq!(follows_file.image_destination, "sftp");
+
+    let one = r#"{"FTPAccountList": [{"Name": "b", "Protocol": "SFTP", "Host": "b.example"}]}"#;
+    let unset = upload(one, &destinations("FTP", "FTP", "FTP"));
+    assert_eq!(
+        [unset.image_destination, unset.text_destination, unset.file_destination],
+        ["sftp".to_owned(), "sftp".to_owned(), "sftp".to_owned()]
+    );
+}
+
 /// ShareX's links: `FTPAccount.GetUriPath`.
 #[test]
 fn an_ftp_accounts_links_start_as_in_sharex() {
