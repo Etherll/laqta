@@ -4,7 +4,7 @@
 use crate::support;
 
 use laqta_domain::Bitmap;
-use laqta_photo::{Command, Mask, PhotoEditor, inpaint_fallback};
+use laqta_photo::{Command, Mask, PhotoEditor, SelectOp, SelectShape, inpaint_fallback};
 
 use support::{from_fn, px, solid};
 
@@ -64,6 +64,22 @@ fn a_fully_masked_image_has_no_known_pixels_and_is_returned_unchanged() {
     let image = solid(4, 4, [1, 2, 3, 4]);
     let out = inpaint_fallback(&image, &Mask::filled(4, 4, 255));
     assert_eq!(out.pixels(), image.pixels());
+}
+
+/// A moved layer takes the part of the selection that lies over it, in its own pixels.
+#[test]
+fn a_selection_over_a_moved_layer_is_in_its_own_pixels() {
+    let mut ed = PhotoEditor::from_bitmap(solid(16, 12, [9, 9, 9, 255]));
+    let layer = ed.document().active.unwrap();
+    assert!(ed.document().selection_on(layer, 16, 12).is_none());
+    ed.execute(Command::SetOffset { layer, offset: (5, -3) }).unwrap();
+    let shape = SelectShape::Rect { x: 4.0, y: 2.0, width: 4.0, height: 4.0 };
+    ed.execute(Command::Select { shape, op: SelectOp::Replace }).unwrap();
+
+    let mask = ed.document().selection_on(layer, 16, 12).unwrap();
+    let (x, y) = (7 - 5, 5 + 3);
+    assert_eq!((mask.get(x, y), mask.get(x + 1, y), mask.get(x, y + 1)), (255, 0, 0));
+    assert_eq!(mask.get(0, 5), 255, "what lies left of the layer is cut");
 }
 
 #[test]

@@ -681,22 +681,21 @@ impl PhotoWindow {
             let editor = self.editor();
             let Ok(e) = editor.try_lock() else { return };
             let doc = e.document();
-            let Some(sel) = doc.selection.clone() else {
+            let Some(LayerKind::Raster(b)) = doc.layer(layer).map(|l| &l.kind) else {
+                self.say("Inpainting works on a raster layer.".into(), cx);
+                return cx.notify();
+            };
+            let Some(sel) = doc.selection_on(layer, b.width(), b.height()) else {
                 self.say("Select the area to fill first.".into(), cx);
                 return cx.notify();
             };
-            match doc.layer(layer).map(|l| &l.kind) {
-                Some(LayerKind::Raster(b)) => (b.clone(), sel),
-                _ => {
-                    self.say("Inpainting works on a raster layer.".into(), cx);
-                    return cx.notify();
-                }
-            }
+            (b.clone(), sel)
         };
-        if bitmap.width() != mask.width() || bitmap.height() != mask.height() {
-            self.say("Inpainting needs a layer the size of the canvas.".into(), cx);
+        if mask.data().iter().all(|&m| m == 0) {
+            self.say("The selection is outside the layer.".into(), cx);
             return cx.notify();
         }
+        let source = bitmap.clone();
         let app = cx.global::<UiState>().services.app.clone();
         let compute = self.compute.clone();
         self.busy = true;
@@ -720,7 +719,15 @@ impl PhotoWindow {
                 this.busy = false;
                 match r {
                     Ok((bitmap, fallback)) => {
-                        this.exec(Command::InpaintResult { layer, bitmap }, cx);
+                        let fill = move |e: &mut PhotoEditor| {
+                            // The result holds the whole layer: it would undo a stroke made meanwhile.
+                            let same = matches!(e.document().layer(layer).map(|l| &l.kind), Some(LayerKind::Raster(b)) if b.pixels() == source.pixels());
+                            if !same {
+                                return Err("The layer changed while it was filled. Try again.".to_owned());
+                            }
+                            e.execute(Command::InpaintResult { layer, bitmap }).map_err(|e| e.to_string())
+                        };
+                        this.edit(fill, cx);
                         this.done(
                             if fallback { "Filled with the classic method (no model).".into() } else { "Filled with the model.".into() },
                             cx,
@@ -1706,6 +1713,26 @@ mod tests {
         let shown =
             view.read_with(&vcx, |this, cx| this.adjust.as_ref().unwrap().fields[0].1.as_ref().unwrap().read(cx).value().to_string());
         assert_eq!(shown.parse::<f32>().unwrap(), value(&mut vcx));
+    }
+
+    /// A stroke made while the selection is being filled stays: the fill is the one that gives up.
+    #[gpui::test]
+    fn a_fill_does_not_undo_a_stroke(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        vcx.simulate_keystrokes("ctrl-a");
+        settle(&spawner, &mut vcx);
+        view.update(&mut vcx, |this, cx| {
+            this.inpaint(cx);
+            this.drag = vec![(50.0, 50.0), (60.0, 50.0)];
+            this.finish_drag(cx);
+        });
+        settle(&spawner, &mut vcx);
+        let LayerKind::Raster(pixels) = view.read_with(&vcx, |this, _| this.doc_read(|d| d.layers[0].kind.clone())).unwrap() else {
+            panic!("a raster layer")
+        };
+        assert_ne!(pixels.pixels()[(50 * 200 + 55) * 4..][..3], [255; 3], "the stroke is there");
     }
 
     /// The usual keys work on the picture, and leave a focused field alone.
