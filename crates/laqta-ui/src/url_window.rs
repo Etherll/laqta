@@ -72,13 +72,12 @@ impl Render for UrlWindow {
                 .w_full()
                 .child(div().truncate().text_size(crate::theme::text::LABEL).child(self.url.clone())),
         );
+        let failure = |text: &'static str| div().text_size(crate::theme::text::LABEL).text_color(cx.theme().danger).child(text);
+        if self.wants_qr && self.qr.is_none() {
+            body = body.child(failure("Couldn't make the QR code. The link is too long."));
+        }
         if self.open_failed {
-            body = body.child(
-                div()
-                    .text_size(crate::theme::text::LABEL)
-                    .text_color(cx.theme().danger)
-                    .child("Couldn't open the link. Copy it and open it in a browser."),
-            );
+            body = body.child(failure("Couldn't open the link. Copy it and open it in a browser."));
         }
         use widgets::{FooterAction, Pill};
         let footer = widgets::footer(
