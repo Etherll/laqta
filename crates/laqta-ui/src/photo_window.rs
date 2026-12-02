@@ -1147,10 +1147,22 @@ impl PhotoWindow {
             on_layer("Toggle stroke", |t, _, cx| t.toggle_style("stroke", cx)),
             on_layer("Mask from selection", mask_from_selection),
         ];
+        let on_selection = |label: &'static str, command: fn() -> Command| {
+            item(
+                label.into(),
+                std::rc::Rc::new(move |this, cx| {
+                    if selection {
+                        this.exec(command(), cx);
+                    } else {
+                        this.say("Select an area first.".into(), cx);
+                    }
+                }),
+            )
+        };
         let refine = vec![
-            item("Feather by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Feather { radius: 4.0 }, cx))),
-            item("Grow by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Grow { radius: 4 }, cx))),
-            item("Shrink by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Shrink { radius: 4 }, cx))),
+            on_selection("Feather by 4 px", || Command::Feather { radius: 4.0 }),
+            on_selection("Grow by 4 px", || Command::Grow { radius: 4 }),
+            on_selection("Shrink by 4 px", || Command::Shrink { radius: 4 }),
         ];
         let heading = |label: &'static str| {
             div()
