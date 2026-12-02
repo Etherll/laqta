@@ -239,7 +239,10 @@ fn import_reads_a_history_db_file() {
     let shot = by_name(&items)["a.png"];
     assert_eq!(shot.time, date(2025, 5, 1).at(12, 34, 56, 0));
     assert_eq!((shot.kind, shot.url.as_deref(), shot.deletion_url.as_deref()), (HistoryKind::Image, Some("https://i.example/a"), None));
-    assert_eq!(shot.tags, ["WindowTitle=Notes", "ProcessName=notepad"]);
+    // The tags are an object, so their order is not part of the result.
+    let mut tags = shot.tags.clone();
+    tags.sort();
+    assert_eq!(tags, ["ProcessName=notepad", "WindowTitle=Notes"]);
 
     let again = import_sharex_history_file(&db, &path).unwrap();
     assert_eq!(again, ImportReport { imported: 0, skipped: 3, failed: 1 });

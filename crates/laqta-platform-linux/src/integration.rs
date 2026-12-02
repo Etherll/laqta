@@ -413,8 +413,11 @@ mod tests {
     fn the_other_chromium_browsers_get_a_host_where_they_have_run() {
         let dir = scratch("integration-browsers");
         fs::create_dir_all(dir.join("BraveSoftware/Brave-Browser")).expect("a Brave profile");
-        let hosts =
-            ["google-chrome", "chromium", "BraveSoftware/Brave-Browser"].map(|folder| dir.join(folder).join("NativeMessagingHosts"));
+        let hosts = [
+            dir.join("google-chrome/NativeMessagingHosts"),
+            dir.join("chromium/NativeMessagingHosts"),
+            dir.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+        ];
         assert_eq!(super::chromium_hosts(&dir), hosts);
         let _ = fs::remove_dir_all(&dir);
     }

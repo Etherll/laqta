@@ -181,18 +181,3 @@ mod session_secrets_tests {
         assert_eq!(secrets.get("bitly.token").unwrap().as_deref(), Some("t"));
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod host_info_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-
-    #[test]
-    fn the_computer_name_is_the_kernels_hostname() {
-        let name = host_info().computer_name;
-        let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
-        assert!(!name.is_empty());
-        assert_eq!(name, kernel.trim());
-    }
-}

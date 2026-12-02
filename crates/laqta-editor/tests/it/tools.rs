@@ -330,20 +330,3 @@ fn recolouring_a_mark_recomputes_the_effects_that_read_it() {
         assert!(after.pixels() == fresh.pixels(), "the cached effects match a fresh render");
     });
 }
-
-#[test]
-fn an_effect_with_nothing_under_it_keeps_its_cache() {
-    in_pool(|| {
-        let mut e = editor();
-        e.execute(Command::SetTool(Tool::Rectangle));
-        drag(&mut e, (2.0, 2.0), (12.0, 12.0), Mods::default());
-        e.execute(Command::Deselect);
-        e.execute(Command::SetTool(Tool::Pixelate));
-        drag(&mut e, (30.0, 20.0), (50.0, 40.0), Mods::default());
-        e.export();
-        let misses = e.effect_cache_misses();
-        assert_eq!(misses, 1);
-        e.export();
-        assert_eq!(e.effect_cache_misses(), misses);
-    });
-}

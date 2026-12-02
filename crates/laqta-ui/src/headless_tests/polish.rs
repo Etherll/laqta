@@ -119,8 +119,8 @@ fn a_search_hit_opens_the_page_that_draws_its_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_background_of_a_capture_can_be_set(cx: &mut TestAppContext) {
-    // The window's field differs from the default, so it offers its reset and the page counts one change.
+fn a_search_hit_opens_a_changed_row_whose_reset_restores_the_default(cx: &mut TestAppContext) {
+    // The window's field differs from the default, so it offers its reset.
     let (mut vcx, _dir) = open_settings_with_defaults(cx, |d| d.defaults.beautify.padding += 1);
     let search = vcx.debug_bounds("settings-search").expect("the search box");
     vcx.simulate_click(search.center(), Modifiers::default());

@@ -246,10 +246,17 @@ mod tests {
 
     #[test]
     fn the_old_manifests_are_looked_for_in_every_browser_folder() {
-        let home = Path::new("/Users/me");
-        let old = old_manifests(home);
-        assert_eq!(old.len(), browser_dirs(home).len());
-        assert!(old.iter().all(|path| path.file_name().is_some_and(|name| name == "com.laqta.nmh.json")));
-        assert!(old.contains(&home.join("Library/Application Support/Mozilla/NativeMessagingHosts/com.laqta.nmh.json")));
+        assert_eq!(
+            old_manifests(Path::new("/Users/me")),
+            [
+                "/Users/me/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.laqta.nmh.json",
+                "/Users/me/Library/Application Support/Chromium/NativeMessagingHosts/com.laqta.nmh.json",
+                "/Users/me/Library/Application Support/Microsoft Edge/NativeMessagingHosts/com.laqta.nmh.json",
+                "/Users/me/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.laqta.nmh.json",
+                "/Users/me/Library/Application Support/Vivaldi/NativeMessagingHosts/com.laqta.nmh.json",
+                "/Users/me/Library/Application Support/Mozilla/NativeMessagingHosts/com.laqta.nmh.json",
+            ]
+            .map(PathBuf::from)
+        );
     }
 }

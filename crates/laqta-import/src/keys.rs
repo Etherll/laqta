@@ -140,8 +140,18 @@ mod tests {
 
     #[test]
     fn both_winforms_names_of_a_symbol_key_are_known() {
-        for (word, number) in [("OemSemicolon", "Oem1"), ("OemPipe", "Oem5"), ("OemCloseBrackets", "Oem6"), ("OemQuotes", "Oem7")] {
-            assert_eq!(chord(word, false), chord(number, false), "{number}");
+        let cases = [
+            ("OemSemicolon", Key::Semicolon),
+            ("Oem1", Key::Semicolon),
+            ("OemPipe", Key::Backslash),
+            ("Oem5", Key::Backslash),
+            ("OemCloseBrackets", Key::BracketRight),
+            ("Oem6", Key::BracketRight),
+            ("OemQuotes", Key::Quote),
+            ("Oem7", Key::Quote),
+        ];
+        for (text, key) in cases {
+            assert_eq!(chord(text, false), Ok(Some(KeyChord::new(Modifiers::empty(), key))), "{text}");
         }
         assert_eq!(chord("Oem1, Control", false).unwrap(), Some(KeyChord::new(Modifiers::CTRL, Key::Semicolon)));
     }

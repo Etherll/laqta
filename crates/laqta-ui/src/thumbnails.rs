@@ -84,16 +84,26 @@ fn finish(path: PathBuf, image: Option<Arc<RenderImage>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use gpui::AppContext;
+    use laqta_domain::{Bitmap, PixelFormat};
+
     use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    struct Card;
 
     #[gpui::test]
     fn a_file_written_over_is_decoded_again(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        install(cx, services(QueuedSpawner::default(), dir.path()));
         let path = PathBuf::from("a.png");
-        cx.update(|cx| {
-            finish(path.clone(), None, cx);
-            assert!(cx.default_global::<Thumbnails>().entries.contains_key(&path));
-            forget(&path, cx);
-            assert!(!cx.default_global::<Thumbnails>().entries.contains_key(&path));
-        });
+        let picture = Bitmap::new(1, 1, PixelFormat::Rgba8, vec![0; 4].into()).expect("a picture");
+        let card = cx.new(|_| Card);
+        let shown = |cx: &mut gpui::TestAppContext| card.update(cx, |_, cx| get(&path, cx)).is_some();
+
+        cx.update(|cx| finish(path.clone(), crate::toast::render_image(&picture), cx));
+        assert!(shown(cx), "the card has its image");
+        cx.update(|cx| forget(&path, cx));
+        assert!(!shown(cx), "the image of the old file is not drawn again");
     }
 }
