@@ -139,7 +139,8 @@ struct EffectsWindow {
     flash: crate::flash::Flash,
 }
 
-/// The first "Preset N" no preset has: presets are looked up by name.
+/// The first "Preset N", counting on from the number of presets, that no preset has: presets are looked up
+/// by name.
 fn free_name(presets: &[Preset]) -> String {
     (presets.len() + 1..).map(|n| format!("Preset {n}")).find(|name| presets.iter().all(|p| p.name != *name)).unwrap_or_default()
 }
@@ -508,7 +509,8 @@ impl EffectsWindow {
         .detach();
     }
 
-    /// The user's image with the preset's effects, as a capture would get them.
+    /// The user's image with the selected preset's effects as they are now, unsaved edits included: what a capture
+    /// would get once they are saved and the preset is the after-capture one.
     fn result(&mut self, cx: &mut Context<Self>) -> laqta_ports::BoxFuture<'static, Result<Bitmap, String>> {
         let (sample, preset) = (self.sample.clone(), self.preset().clone());
         let app = cx.global::<UiState>().services.app.clone();
@@ -575,6 +577,13 @@ impl EffectsWindow {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        // Presets are found by name, so two with one name would run the first for both.
+        if let Some(twice) = self.presets.iter().enumerate().find(|(i, p)| self.presets[..*i].iter().any(|q| q.name == p.name)) {
+            let said = format!("Two presets are named “{}”. Give one another name, then save.", twice.1.name);
+            self.say((said, false), cx);
+            cx.notify();
+            return;
+        }
         let services = cx.global::<UiState>().services.clone();
         let mut settings = services.app.settings();
         settings.effect_presets = self.presets.clone();
@@ -1424,6 +1433,21 @@ mod tests {
                 assert!(offered(&name.to_lowercase()).contains(&name), "{name}");
             }
             assert_eq!(offered("").len(), EffectsWindow::defaults(this.category).len());
+        });
+    }
+
+    #[gpui::test]
+    fn two_presets_with_one_name_are_not_saved(cx: &mut TestAppContext) {
+        let (_spawner, view, mut vcx, _dir) = open(cx);
+        view.update(&mut vcx, |this, cx| {
+            let mut twin = this.presets[0].clone();
+            twin.effects.clear();
+            this.presets.push(twin);
+            this.save(cx);
+            assert!(this.dirty(), "nothing was saved");
+            this.presets.last_mut().unwrap().name = "Other".into();
+            this.save(cx);
+            assert!(!this.dirty(), "saved once the names differ");
         });
     }
 

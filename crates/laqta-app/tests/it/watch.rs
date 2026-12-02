@@ -213,6 +213,9 @@ fn watch_skips_the_screenshots_folder_and_what_is_saved_below_a_watched_parent()
     assert_eq!(live_folders(&h), vec![tmp.path().to_path_buf()]);
     let notices: Vec<String> = h.notifier.toasts.lock().unwrap().iter().map(|toast| toast.body.clone()).collect();
     assert_eq!(notices, [format!("{}: captures are saved there", shots.display())]);
+    // A settings save that leaves the folder as it was does not tell it again.
+    h.app.start_watch_folders();
+    assert_eq!(h.notifier.toasts.lock().unwrap().len(), 1);
 
     h.fake.emit(&file(&shots.join("2026").join("own.png")));
     h.fake.emit(&file(&other.join("theirs.png")));

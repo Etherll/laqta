@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use laqta_domain::ImageFormat;
 use laqta_domain::naming::{self, NameContext};
 use laqta_domain::workflow::{FileExistsAction, TaskSettings};
 use laqta_ports::AppError;
@@ -77,8 +78,11 @@ pub(super) async fn thumbnail(cx: &Context, saved: &SavedFile, suffix: &str, enc
 pub(super) async fn chosen(cx: &Context, path: PathBuf, encoded: Encoded) -> Result<SavedFile, AppError> {
     let _slot = Arc::clone(&cx.saves).acquire().await;
     let spawner = cx.ports.spawner.as_ref();
-    let path = match (path.extension(), path.parent(), path.file_name()) {
-        (None, Some(dir), Some(name)) => {
+    // A name with no extension, or one that is not the format written ("shot.avif" with no AVIF encoder), gets
+    // the written format's extension after it, at a free name.
+    let fits = path.extension().and_then(|ext| ImageFormat::from_extension(&ext.to_string_lossy())) == Some(encoded.format);
+    let path = match (fits, path.parent(), path.file_name()) {
+        (false, Some(dir), Some(name)) => {
             let candidates: Vec<PathBuf> = naming::candidates(dir, "", &name.to_string_lossy(), encoded.format.extension()).collect();
             files::first_free(spawner, candidates).await.map_err(io_error)?
         }

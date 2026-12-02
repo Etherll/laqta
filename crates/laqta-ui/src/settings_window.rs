@@ -123,7 +123,7 @@ struct SettingsWindow {
     /// The saved settings the draft started from, so a save keeps what other windows wrote since.
     opened: Settings,
     /// The typed keys and passwords that are in the secret store.
-    stored: std::collections::HashSet<String>,
+    stored: std::collections::HashSet<(String, String)>,
     /// What a reset made the window's own since the last save.
     claimed: settings_reset::Claimed,
     /// First-run settings for this OS: what "Reset to default" goes back to.
@@ -442,7 +442,8 @@ impl SettingsWindow {
     /// Stores the typed text before inputs are rebuilt from the draft. On a refused field it says what
     /// to fix and returns false, so the rebuild does not throw the typed text away.
     fn collect_before_rebuild(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.collect(cx) {
+        // Typed keys stay in their inputs (a host rebuild carries them over) until Save stores them.
+        match self.collect_with(cx, false) {
             Ok(()) => true,
             Err(e) => {
                 self.say((false, crate::presenters::notice::failure_line("Fix this first", &e)), cx);
@@ -509,7 +510,7 @@ impl SettingsWindow {
             let secrets = cx.global::<UiState>().services.secrets.clone();
             for (name, key, v) in self.typed_secrets(cx) {
                 secrets.set(&key, &v).map_err(|e| format!("Couldn't store the {name}: {e}"))?;
-                self.stored.insert(v);
+                self.stored.insert((key, v));
             }
         }
         self.draft = draft;
@@ -563,7 +564,8 @@ impl SettingsWindow {
     fn unsaved(&self, cx: &App) -> bool {
         let Ok(draft) = self.filled(cx) else { return true };
         let live = cx.global::<UiState>().services.app.settings();
-        settings_reset::unsaved(&draft, &self.opened, &live) || self.typed_secrets(cx).iter().any(|(_, _, v)| !self.stored.contains(v))
+        settings_reset::unsaved(&draft, &self.opened, &live)
+            || self.typed_secrets(cx).into_iter().any(|(_, key, v)| !self.stored.contains(&(key, v)))
     }
 
     fn close_guard() -> crate::close_guard::Guard<Self> {
@@ -584,6 +586,12 @@ impl SettingsWindow {
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let said = match self.collect(cx) {
             Err(e) => (false, e),
+            // An action with no program would fail every capture that runs it.
+            Ok(()) if let Some(a) = self.draft.actions.iter().find(|a| a.enabled && a.program.as_os_str().is_empty()) => {
+                let name =
+                    if a.name.trim().is_empty() { "A custom action".to_owned() } else { format!("The custom action “{}”", a.name) };
+                (false, format!("{name} has no program. Choose one, or remove the action."))
+            }
             Ok(()) => {
                 let conflicts = present::hotkey_conflicts(&self.draft);
                 let services = cx.global::<UiState>().services.clone();
@@ -1509,7 +1517,12 @@ impl SettingsWindow {
                         format!("ca-on-{i}"),
                         "Run this action",
                         action.enabled,
-                        move |this, v| this.draft.actions[i].enabled = v,
+                        // A click that lands as the list shrinks finds no action and does nothing.
+                        move |this, v| {
+                            if let Some(action) = this.draft.actions.get_mut(i) {
+                                action.enabled = v;
+                            }
+                        },
                         cx,
                     ))
                     .when(cfg!(windows), |card| {
@@ -1517,7 +1530,11 @@ impl SettingsWindow {
                             format!("ca-hidden-{i}"),
                             "Hide its window",
                             action.hidden,
-                            move |this, v| this.draft.actions[i].hidden = v,
+                            move |this, v| {
+                                if let Some(action) = this.draft.actions.get_mut(i) {
+                                    action.hidden = v;
+                                }
+                            },
                             cx,
                         ))
                     })
@@ -1530,7 +1547,9 @@ impl SettingsWindow {
                             if !this.collect_before_rebuild(cx) {
                                 return;
                             }
-                            this.draft.actions.remove(i);
+                            if i < this.draft.actions.len() {
+                                this.draft.actions.remove(i);
+                            }
                             this.rebuild_action_inputs(window, cx);
                             cx.notify();
                         }),
@@ -2597,6 +2616,8 @@ impl SettingsWindow {
     }
 
     fn rebuild_host_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed but not saved yet, by where they would be kept: they stay with their account.
+        let typed: std::collections::HashMap<String, String> = self.typed_secrets(cx).into_iter().map(|(_, key, v)| (key, v)).collect();
         let accounts = self.draft.hosts.clone();
         self.hosts = accounts
             .iter()
@@ -2605,7 +2626,8 @@ impl SettingsWindow {
                     .fields()
                     .iter()
                     .map(|f| {
-                        let v = if f.secret { String::new() } else { a.get(f.key).to_string() };
+                        let v =
+                            if f.secret { typed.get(&a.secret_key(f.key)).cloned().unwrap_or_default() } else { a.get(f.key).to_string() };
                         let input = cx.new(|cx| {
                             let st = InputState::new(window, cx).default_value(v);
                             if f.secret { st.placeholder("(stored in the system keyring; type to replace)") } else { st }
@@ -2730,6 +2752,10 @@ impl SettingsWindow {
                             cx.listener(move |this, _, window, cx| {
                                 if i < this.draft.hosts.len() && this.collect_before_rebuild(cx) {
                                     this.draft.hosts.remove(i);
+                                    // Its inputs go with it, so the keys typed in the others stay with their own account.
+                                    if i < this.hosts.len() {
+                                        this.hosts.remove(i);
+                                    }
                                     this.rebuild_host_inputs(window, cx);
                                 }
                                 cx.notify();
@@ -2854,9 +2880,16 @@ impl SettingsWindow {
             if answer.await != Ok(0) {
                 return;
             }
+            let id_used = id.clone();
             let removed = cx.background_spawn(async move { remove(id) }).await;
             let _ = this.update(cx, |this, cx| {
-                let said = removed.map(|()| format!("Removed {name}."));
+                let said = removed.map(|()| {
+                    if present::forget_destination(&mut this.draft, &this.defaults.defaults.upload, &id_used) {
+                        format!("Removed {name}. Its uploads go to the default host once you save.")
+                    } else {
+                        format!("Removed {name}.")
+                    }
+                });
                 this.report(said.map_err(|e| format!("Couldn't remove the uploader: {e}")), cx);
             });
         })

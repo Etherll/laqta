@@ -35,6 +35,9 @@ pub struct ImportResult {
     pub custom_uploaders: Vec<String>,
     /// Secret values, keyed by `HostAccount::secret_key`.
     pub secrets: Vec<(String, String)>,
+    /// Secret keys of the imported accounts that the import has no value for. Secrets are kept per kind, so one
+    /// left from the account an import replaced would go with the new account: these are removed.
+    pub stale_secrets: Vec<String>,
     /// The text of `History.json`, when the folder has one.
     pub history_json: Option<String>,
     /// The bytes of `History.db`, where current versions keep the history.
@@ -166,7 +169,16 @@ fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportErro
 
     let mut custom_uploaders = Vec::new();
     let mut secrets = Vec::new();
+    let mut stale_secrets = Vec::new();
     if let Some(found) = uploaders {
+        for host in &found.hosts {
+            for field in host.kind.fields().iter().filter(|field| field.secret) {
+                let key = host.secret_key(field.key);
+                if !found.secrets.iter().any(|(set, _)| *set == key) {
+                    stale_secrets.push(key);
+                }
+            }
+        }
         // Laqta keeps one account per kind. Those of a kind ShareX doesn't have stay.
         settings.hosts.retain(|kept| found.hosts.iter().all(|host| host.kind != kept.kind));
         settings.hosts.extend(found.hosts);
@@ -178,6 +190,7 @@ fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportErro
         settings,
         custom_uploaders,
         secrets,
+        stale_secrets,
         history_json: history.map(|text| json::strip_bom(&text).to_owned()),
         history_db,
         presets,

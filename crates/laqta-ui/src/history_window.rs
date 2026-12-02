@@ -237,13 +237,14 @@ impl HistoryWindow {
     fn open_item(&mut self, path: PathBuf, reveal: bool, cx: &mut Context<Self>) {
         let shell = cx.global::<UiState>().services.shell.clone();
         let file = path.clone();
-        let there = cx.background_spawn(async move { file.exists() });
+        // A file that can't be looked at (no permission) is there as far as this goes: opening it says why.
+        let there = cx.background_spawn(async move { file.try_exists().unwrap_or(true) });
         cx.spawn(async move |this, cx| {
             let there = there.await;
             let _ = this.update(cx, |this, cx| {
                 let opened = match (there, reveal) {
-                    (false, false) => Err("File not found".to_owned()),
-                    (_, true) => shell.reveal(&path).map_err(|e| e.to_string()),
+                    (false, _) => Err("File not found".to_owned()),
+                    (true, true) => shell.reveal(&path).map_err(|e| e.to_string()),
                     (true, false) => shell.open_path(&path).map_err(|e| e.to_string()),
                 };
                 if let Err(reason) = opened {

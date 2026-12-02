@@ -18,17 +18,28 @@ fn appender(dir: &std::path::Path) -> Result<tracing_appender::rolling::RollingF
 /// message and backtrace. Keep the returned guard alive to flush the file writer.
 pub fn init(dir: Option<std::path::PathBuf>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut file_error = None;
     let (file_layer, guard) = match dir.as_ref().map(|d| (d, std::fs::create_dir_all(d))) {
         Some((d, Ok(()))) => match appender(d) {
             Ok(appender) => {
                 let (writer, guard) = tracing_appender::non_blocking(appender);
                 (Some(fmt::layer().with_ansi(false).with_writer(writer)), Some(guard))
             }
-            Err(_) => (None, None),
+            Err(error) => {
+                file_error = Some(error.to_string());
+                (None, None)
+            }
         },
-        _ => (None, None),
+        Some((_, Err(error))) => {
+            file_error = Some(error.to_string());
+            (None, None)
+        }
+        None => (None, None),
     };
     let _ = tracing_subscriber::registry().with(filter).with(fmt::layer().with_writer(std::io::stderr)).with(file_layer).try_init();
+    if let Some(error) = file_error {
+        tracing::warn!(%error, "no log file this run: the log goes to stderr only");
+    }
     std::panic::set_hook(Box::new(|info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!("panic: {info}\n{backtrace}");

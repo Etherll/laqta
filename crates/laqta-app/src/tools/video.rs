@@ -21,7 +21,7 @@ pub async fn convert_video(ports: &Ports, input: &Path, output: &Path, spec: Tra
     }
     let ext = output.extension().unwrap_or_default().to_string_lossy();
     let candidates: Vec<PathBuf> = naming::candidates(dir, "", &file_stem(output), &ext).collect();
-    let output = files::first_free(spawner, candidates).await.map_err(io_error)?;
+    let output = files::claim_free(spawner, candidates).await.map_err(io_error)?;
     if let Err(error) = ports.media.transcode(input, &output, spec).await {
         let _ = files::remove(spawner, output).await;
         return Err(error.into());

@@ -304,6 +304,48 @@ fn removing_an_account_keeps_the_text_typed_in_another(cx: &mut TestAppContext) 
     assert_eq!(hosts[0].get("directory"), "/mnt/shots");
 }
 
+/// A password typed in an account that is then removed never reaches the keyring, and one typed in
+/// another account is kept until Save stores it.
+#[gpui::test]
+fn a_removed_account_stores_no_password(cx: &mut TestAppContext) {
+    use laqta_domain::hosts::{HostAccount, HostKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let secrets = Arc::new(laqta_ports::fakes::FakeSecretStore::default());
+    ui.secrets = secrets.clone();
+    ui.save_settings = Arc::new(|_| Ok(()));
+    let mut settings = ui.app.settings();
+    settings.hosts = vec![HostAccount::new(HostKind::Ftp), HostAccount::new(HostKind::Sftp)];
+    ui.app.set_settings(settings);
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(4000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Uploads").expect("the Uploads page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    for (selector, text) in [("host-ftp-password", "ftp-pw"), ("host-sftp-password", "sftp-pw")] {
+        let row = vcx.debug_bounds(selector).expect("a password field");
+        vcx.simulate_click(gpui::point(row.right() - gpui::px(60.), row.center().y), Modifiers::default());
+        vcx.simulate_input(text);
+        draw(&mut vcx);
+    }
+
+    let remove = vcx.debug_bounds("host-rm-0").expect("FTP's Remove button");
+    vcx.simulate_click(remove.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(secrets.secrets.lock().unwrap().is_empty(), "nothing is stored before Save");
+    let save = vcx.debug_bounds("save").expect("the Save button");
+    vcx.simulate_click(save.center(), Modifiers::default());
+    draw(&mut vcx);
+
+    let stored = secrets.secrets.lock().unwrap().clone();
+    assert_eq!(stored.get("laqta/sftp/password").map(String::as_str), Some("sftp-pw"));
+    assert!(!stored.contains_key("laqta/ftp/password"), "the removed account's password is gone with it");
+}
+
 /// Start saves the page first, so a page that can't be saved starts nothing.
 #[gpui::test]
 fn timed_capture_does_not_start_on_settings_that_were_not_saved(cx: &mut TestAppContext) {

@@ -694,11 +694,9 @@ fn processes() -> crate::recover::Processes {
     #[cfg(target_os = "linux")]
     use laqta_platform_linux::process::{alive, interrupt, running};
     #[cfg(target_os = "macos")]
-    use laqta_platform_macos::process::alive;
+    use laqta_platform_macos::process::{alive, interrupt, running};
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let alive = |_| true;
-    #[cfg(not(target_os = "linux"))]
-    let (running, interrupt) = (Vec::new, |_| {});
+    let (alive, running, interrupt) = (|_| true, Vec::new, |_| {});
     crate::recover::Processes { alive, running, interrupt }
 }
 
@@ -1176,7 +1174,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     }));
     let name_counter = data.join("name-counter");
     app.set_name_counter(crate::name_counter::load(&name_counter));
-    spawner.spawn(Box::pin(crate::name_counter::keep(app.clone(), name_counter, spawner.clone())));
+    spawner.spawn(Box::pin(crate::name_counter::keep(app.clone(), name_counter.clone(), spawner.clone())));
     if let Some(h) = &history {
         h.release_when_idle(clock.clone(), spawner.clone());
         app.attach_history(h.clone());
@@ -1617,15 +1615,19 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     if std::env::var_os("LAQTA_NO_GPUI").is_some_and(|v| v == "1") {
         drop(ui_rx);
         let _ = quit_rx.recv();
+        crate::name_counter::save(&app, &name_counter);
     } else {
         // Quit from any source (tray, IPC, hotkey) reaches the GPUI loop.
         let ui_quit = ui.clone();
         let finishing = app.clone();
+        let counter = name_counter.clone();
         std::thread::Builder::new()
             .name("laqta-quit".into())
             .spawn(move || {
                 let _ = quit_rx.recv();
                 wait_for_recording(&finishing, &quit_rx);
+                // The last capture's number may not be written yet.
+                crate::name_counter::save(&finishing, &counter);
                 ui_quit.quit();
             })
             .map_err(|e| e.to_string())?;
@@ -1804,9 +1806,6 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         laqta_ui::run(services, ui_rx);
     }
     tracing::info!("Laqta exiting");
-    if args.sandbox {
-        let _ = std::fs::remove_dir_all(&data);
-    }
     #[cfg(windows)]
     laqta_platform_windows::shutdown(); // removes the tray icon, so Explorer leaves no ghost
     Ok(())

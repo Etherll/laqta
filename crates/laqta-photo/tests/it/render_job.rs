@@ -127,3 +127,25 @@ fn a_group_takes_its_layer_s_place_in_one_step() {
         assert_eq!(ed.document().layers.iter().map(|l| l.id).collect::<Vec<_>>(), [paper, square]);
     });
 }
+
+/// A group keeps the picture: the layer's blend and opacity move to the group, and an adjustment, which
+/// changes the layers under it, stays out of one.
+#[test]
+fn grouping_a_layer_keeps_the_picture() {
+    use laqta_domain::effects::{Adjust, Effect};
+    use laqta_photo::BlendMode;
+    in_pool(|| {
+        let (mut ed, square) = scene();
+        ed.execute(Command::SetBlend { layer: square, blend: BlendMode::Multiply }).unwrap();
+        ed.execute(Command::SetOpacity { layer: square, opacity: 0.5 }).unwrap();
+        let before = ed.render();
+        ed.execute(Command::GroupLayer { layer: square }).unwrap();
+        assert!(ed.render().pixels() == before.pixels(), "grouping changed the picture");
+
+        ed.execute(Command::AddLayer { name: "invert".into(), kind: LayerKind::Adjustment(Effect::Adjust(Adjust::Inverse)) }).unwrap();
+        let invert = ed.document().active.unwrap();
+        let before = ed.render();
+        assert!(matches!(ed.execute(Command::GroupLayer { layer: invert }), Err(PhotoError::Invalid(_))));
+        assert!(ed.render().pixels() == before.pixels());
+    });
+}

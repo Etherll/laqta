@@ -60,6 +60,22 @@ pub(crate) async fn first_free(spawner: &dyn Spawner, candidates: Vec<PathBuf>) 
     .await
 }
 
+/// The first candidate that does not exist yet, created empty so that a second run at the same moment takes the
+/// next one. The caller writes over it, or removes it.
+pub(crate) async fn claim_free(spawner: &dyn Spawner, candidates: Vec<PathBuf>) -> io::Result<PathBuf> {
+    blocking(spawner, move || {
+        for candidate in candidates {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(_) => return Ok(candidate),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
+    })
+    .await
+}
+
 /// Whether `path` exists.
 pub(crate) async fn exists(spawner: &dyn Spawner, path: PathBuf) -> bool {
     blocking(spawner, move || path.exists()).await

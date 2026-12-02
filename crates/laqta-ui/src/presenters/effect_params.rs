@@ -265,7 +265,14 @@ pub fn set(effect: &Effect, path: &[Key], value: FieldValue) -> Option<Effect> {
         };
     }
     *slot = match value {
-        FieldValue::Text(mode) if path == [Key::Name("size_mode".into())] => new_size_mode(&mode)?,
+        // Picking the mode already set keeps its numbers.
+        FieldValue::Text(mode) if path == [Key::Name("size_mode".into())] => {
+            if slot.as_str() == Some(mode.as_str()) || slot.as_object().is_some_and(|o| o.contains_key(&mode)) {
+                slot.clone()
+            } else {
+                new_size_mode(&mode)?
+            }
+        }
         value => to_json(value, slot),
     };
     serde_json::from_value(root).ok()
@@ -312,6 +319,11 @@ pub fn unit(field: &Field) -> Option<&'static str> {
     }
     if key == "angle" || key.ends_with("_angle") {
         Some("°")
+    } else if key == "Absolute" {
+        // The numbers of a size given in pixels.
+        Some("px")
+    } else if key == "Percentage" {
+        Some("%")
     } else if ["size", "width", "height", "radius", "padding", "margin", "offset", "thickness", "spacing"]
         .iter()
         .any(|w| key == *w || key.ends_with(&format!("_{w}")) || key.starts_with(&format!("{w}_")))
@@ -426,6 +438,9 @@ mod tests {
         let width = form(&pixels).fields.into_iter().find(|f| f.label.ends_with("width")).unwrap();
         let wider = set(&pixels, &width.path, FieldValue::Number(300.0)).unwrap();
         assert!(matches!(wider, Effect::Draw(Draw::Image { size_mode: SizeMode::Absolute(300, 100), .. })));
+        let again = set(&wider, &mode(&wider).path, FieldValue::Text("Absolute".into())).unwrap();
+        assert_eq!(again, wider, "picking the mode already set keeps the typed size");
+        assert_eq!(unit(&width), Some("px"));
 
         let percent = set(&wider, &mode(&wider).path, FieldValue::Text("Percentage".into())).unwrap();
         assert!(matches!(percent, Effect::Draw(Draw::Image { size_mode: SizeMode::Percentage(p), .. }) if p == 100.0));

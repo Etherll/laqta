@@ -85,12 +85,19 @@ impl Slot {
         std::mem::replace(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner), permit)
     }
 
-    /// Gives the slot up, waits for `answer`, and takes a slot again.
-    pub(super) async fn lend<T>(&self, answer: impl Future<Output = T>) -> T {
+    /// Gives the slot up, waits for `answer`, and takes a slot again. A job stopped meanwhile does not wait for
+    /// one: it ends at its next checkpoint.
+    pub(super) async fn lend<T>(&self, stop: &StopFlag, answer: impl Future<Output = T>) -> T {
         drop(self.hold(None));
         let answer = answer.await;
-        let permit = Arc::clone(&self.queue).acquire().await;
-        drop(self.hold(Some(permit)));
+        let acquire = async { Some(Arc::clone(&self.queue).acquire().await) };
+        let stopped = async {
+            stop.wait().await;
+            None
+        };
+        if let Some(permit) = futures_lite::future::or(stopped, acquire).await {
+            drop(self.hold(Some(permit)));
+        }
         answer
     }
 }

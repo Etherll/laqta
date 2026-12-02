@@ -249,6 +249,21 @@ impl History {
         self.enforce_cap();
     }
 
+    /// Folds the last undo entry into the one before it when each only replaced the same one layer: the earlier
+    /// `before` stays and the later `after` takes over. False, with nothing changed, otherwise.
+    pub fn merge_last(&mut self) -> bool {
+        let [.., prev, last] = self.undo.as_mut_slice() else { return false };
+        match (prev.changes.as_mut_slice(), last.changes.as_slice()) {
+            ([Change::Replace { path, after, .. }], [Change::Replace { path: next_path, after: next, .. }]) if path == next_path => {
+                *after = next.clone();
+                prev.edits.1 = last.edits.1;
+            }
+            _ => return false,
+        }
+        self.undo.pop();
+        true
+    }
+
     /// Drops the oldest undo entries until the held bytes fit under the cap.
     fn enforce_cap(&mut self) {
         while self.bytes() > self.cap && !self.undo.is_empty() {

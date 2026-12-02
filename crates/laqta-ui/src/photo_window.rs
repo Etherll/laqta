@@ -44,9 +44,7 @@ fn head(window: &Window) -> f32 {
     crate::chrome::title_bar_height(window) + TOP_H
 }
 const PAD: f32 = 12.0;
-/// The view's zoom limits (10% to 800%).
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
+use crate::presenters::editor_toolbar::{MAX_ZOOM, MIN_ZOOM};
 /// A picture is never drawn smaller than this, however large it is.
 const SMALLEST: f32 = 0.05;
 /// How far one notch of the wheel moves the view.
@@ -253,6 +251,8 @@ struct PhotoWindow {
     /// The failure shown is an edit's: the next edit that works takes it away. Any other failure
     /// (a save, say) stays until the user dismisses it.
     edit_failed: bool,
+    /// The adjustment field being typed in, while its keys go to one undo step.
+    typing: Option<(LayerId, usize)>,
     busy: bool,
     /// The edits the file on disk holds.
     saved_edits: u64,
@@ -327,6 +327,7 @@ impl PhotoWindow {
             adjust: None,
             flash: Default::default(),
             edit_failed: false,
+            typing: None,
             busy: false,
             saved_edits: 0,
             close_after_save: false,
@@ -352,6 +353,8 @@ impl PhotoWindow {
     /// Queues an engine edit. Edits run one at a time on the compute pool; the UI thread never
     /// waits for them.
     fn edit(&mut self, f: impl FnOnce(&mut PhotoEditor) -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        // Any other edit, undo included, ends the typing that went to one step.
+        self.typing = None;
         self.queue.push_back(Box::new(f));
         self.next_edit(cx);
     }
@@ -789,12 +792,15 @@ impl PhotoWindow {
                 let FieldKind::Number { value, integer, step } = field.kind else { return (field, None) };
                 let shown = crate::effects_window::fmt_number(value, integer);
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(shown).step(step));
-                subs.push(cx.subscribe(&input, move |this: &mut Self, input, ev: &InputEvent, cx| {
-                    if matches!(ev, InputEvent::Change)
-                        && let Ok(v) = input.read(cx).value().trim().parse()
-                    {
-                        this.set_adjustment(i, FieldValue::Number(v), cx);
+                subs.push(cx.subscribe(&input, move |this: &mut Self, input, ev: &InputEvent, cx| match ev {
+                    InputEvent::Change => {
+                        if let Ok(v) = input.read(cx).value().trim().parse() {
+                            this.set_adjustment(i, FieldValue::Number(v), cx);
+                        }
                     }
+                    // Leaving the field, or Enter, ends the value: the next one typed is its own undo step.
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => this.typing = None,
+                    InputEvent::Focus => {}
                 }));
                 (field, Some(input))
             });
@@ -804,12 +810,22 @@ impl PhotoWindow {
     }
 
     fn set_adjustment(&mut self, field: usize, value: FieldValue, cx: &mut Context<Self>) {
+        let field_index = field;
+        let typed = matches!(value, FieldValue::Number(_));
         let Some(adjust) = &mut self.adjust else { return };
         let Some((field, _)) = adjust.fields.get(field) else { return };
         let Some(effect) = params::set(&adjust.effect, &field.path, value).filter(|effect| *effect != adjust.effect) else { return };
         adjust.effect = effect.clone();
         let layer = adjust.layer;
-        self.exec(Command::SetKind { layer, kind: LayerKind::Adjustment(effect) }, cx);
+        let cmd = Command::SetKind { layer, kind: LayerKind::Adjustment(effect) };
+        if !typed {
+            self.exec(cmd, cx);
+            return;
+        }
+        // The keys of one typed value are one undo step.
+        let merge = self.typing == Some((layer, field_index));
+        self.edit(move |e| e.execute_typed(cmd, merge).map_err(|e| e.to_string()), cx);
+        self.typing = Some((layer, field_index));
     }
 
     /// The controls of the active adjustment layer.
@@ -1424,7 +1440,7 @@ impl Render for PhotoWindow {
                 IconName::ZoomOut,
                 "Zoom the view out",
                 false,
-                if z > self.least(window) { Ok(()) } else { Err("Already at the smallest zoom".into()) },
+                crate::presenters::editor_toolbar::zoom_out_reason(z, self.least(window)).map_err(SharedString::from),
                 cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
                 cx,
             ))
@@ -1434,7 +1450,7 @@ impl Render for PhotoWindow {
                 IconName::ZoomIn,
                 "Zoom the view in",
                 false,
-                if z < MAX_ZOOM { Ok(()) } else { Err("Already at the largest zoom".into()) },
+                crate::presenters::editor_toolbar::zoom_in_reason(z).map_err(SharedString::from),
                 cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
                 cx,
             ))

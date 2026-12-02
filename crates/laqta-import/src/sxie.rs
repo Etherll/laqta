@@ -45,7 +45,10 @@ pub fn import_sxie(bytes: &[u8], assets: &Path) -> Result<Preset, ImportError> {
             *path = to.to_string_lossy().into_owned();
             continue;
         }
-        let Some(image) = entry_bytes(&mut archive, &name, PACKAGE)? else { continue };
+        let Some(image) = entry_bytes(&mut archive, &name, PACKAGE)? else {
+            tracing::warn!(image = %name, "the image an effect uses is not in the .sxie package; its path is kept");
+            continue;
+        };
         let to = place_image(&folder, &name, &image)?;
         *path = to.to_string_lossy().into_owned();
         placed.insert(key, to);

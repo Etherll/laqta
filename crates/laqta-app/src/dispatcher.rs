@@ -133,6 +133,9 @@ pub struct App {
     pub(crate) scrolling: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Live watch-folder handles, each with its folder's settings; replaced by `start_watch_folders`.
     pub(crate) watches: std::sync::Mutex<Vec<(laqta_domain::settings::WatchFolder, laqta_ports::WatchHandle)>>,
+    /// The folders the last `start_watch_folders` could not watch, with why: a save that changes nothing about
+    /// them does not tell the user again.
+    pub(crate) watch_refused: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
     /// What the borderless and top-most toggles switched on.
     pub(crate) window_toggles: crate::tools::WindowToggles,
     /// The history the windows edit, once `main` attaches it (`history.rs`).
@@ -168,6 +171,7 @@ impl App {
             auto_capture: std::sync::Mutex::new(None),
             scrolling: std::sync::Mutex::new(None),
             watches: std::sync::Mutex::new(Vec::new()),
+            watch_refused: std::sync::Mutex::new(Vec::new()),
             window_toggles: Default::default(),
             history: std::sync::OnceLock::new(),
             effects,

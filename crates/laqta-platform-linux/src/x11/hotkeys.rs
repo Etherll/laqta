@@ -299,6 +299,9 @@ impl HotkeyRegistrar for X11Hotkeys {
         let Some(session) = guard.as_ref() else {
             return all_err(PortError::Failed("x11: no hotkey session".into()));
         };
+        // Held from reading the layout to the last grab: a layout change in between would ungrab a chord that is
+        // grabbed but not listed yet, or list one grabbed for the old layout.
+        let mut grabs = lock(&session.grabs);
         let layout = match Layout::read(&session.conn) {
             Ok(layout) => layout,
             Err(e) => return all_err(e),
@@ -320,7 +323,6 @@ impl HotkeyRegistrar for X11Hotkeys {
                 continue;
             }
             // A chord registered again replaces its earlier binding, so one key press fires once.
-            let mut grabs = lock(&session.grabs);
             grabs.retain(|g| g.keycode != keycode || u16::from(g.modifiers) != u16::from(modifiers));
             grabs.push(Grab { keycode, modifiers, chord: *chord, on_fire: Arc::clone(&on_fire) });
             results.push((*chord, Ok(())));

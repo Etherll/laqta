@@ -596,7 +596,10 @@ impl AnnotationKind {
                 }
                 let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
                 let scale = (dx.abs() / r.w).max(dy.abs() / r.h);
-                PointF::new(anchor.x + r.w * scale * dx.signum(), anchor.y + r.h * scale * dy.signum())
+                // On the anchor's own row or column the box keeps the side it is on (0.0 has a sign of +1).
+                let side = |d: f32, toward: bool| if d == 0.0 { if toward { -1.0 } else { 1.0 } } else { d.signum() };
+                let (west, north) = (matches!(corner, Handle::NW | Handle::SW), matches!(corner, Handle::NW | Handle::NE));
+                PointF::new(anchor.x + r.w * scale * side(dx, west), anchor.y + r.h * scale * side(dy, north))
             }
         }
     }

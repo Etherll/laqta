@@ -245,7 +245,9 @@ pub async fn make_icon(ports: &Ports, path: &Path, sizes: &[u32], out_path: &Pat
         encode_ico(&image, &sizes).map_err(codec_error)
     })
     .await?;
-    save_at(ports, out_path, bytes).await
+    // A name typed without an extension still gets one, not a trailing dot.
+    let out_path = if out_path.extension().is_none() { out_path.with_extension("ico") } else { out_path.to_path_buf() };
+    save_at(ports, &out_path, bytes).await
 }
 
 /// Copies each JPEG, PNG or WebP file without its metadata, saved as `<stem>_stripped` in the same format.

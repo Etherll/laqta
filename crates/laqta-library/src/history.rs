@@ -649,10 +649,15 @@ fn header<const N: usize>(file: &mut impl Read) -> Option<[u8; N]> {
 fn jpeg_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
     (header::<2>(file)? == [0xff, 0xd8]).then_some(())?;
     loop {
-        let [mark, kind, high, low] = header::<4>(file)?;
+        let [mark, mut kind] = header::<2>(file)?;
         if mark != 0xff {
             return None;
         }
+        // Any number of 0xFF fill bytes may come before a marker.
+        while kind == 0xff {
+            [kind] = header::<1>(file)?;
+        }
+        let [high, low] = header::<2>(file)?;
         match kind {
             0xc0..=0xcf if !matches!(kind, 0xc4 | 0xc8 | 0xcc) => {
                 let h = header::<5>(file)?;

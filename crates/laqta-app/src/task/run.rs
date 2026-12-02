@@ -231,7 +231,7 @@ impl Job {
         }
         self.checkpoint()?;
         let options: Vec<String> = QUICK_MENU.iter().map(|label| (*label).to_owned()).collect();
-        let answer = self.slot.lend(self.cx.ports.prompt.choose("What to do with this capture?", &options)).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.choose("What to do with this capture?", &options)).await;
         match answer.ok().and_then(quick_menu_flags) {
             Some(flags) => {
                 self.settings.after_capture = flags;
@@ -274,7 +274,7 @@ impl Job {
         self.checkpoint()?;
         let flags = self.settings.after_capture.bits();
         let after = self.settings.after_upload.bits();
-        let answer = self.slot.lend(self.cx.ports.prompt.after_capture(image, flags, after)).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.after_capture(image, flags, after)).await;
         match answer {
             Ok((flags, after)) => {
                 self.settings.after_capture = AfterCaptureTasks::from_bits_truncate(flags);
@@ -292,7 +292,7 @@ impl Job {
     /// The annotation editor. The image it returns replaces the capture. A closed editor keeps the original.
     async fn annotate(&self, image: Bitmap) -> Bitmap {
         let kept = image.clone();
-        let answer = self.slot.lend(self.cx.ports.editor.edit(image)).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.editor.edit(image)).await;
         match answer {
             Ok(edited) => edited,
             Err(PortError::Cancelled) => kept,
@@ -400,7 +400,9 @@ impl Job {
         let size = (image.width(), image.height());
         let dir = self.settings.screenshots_dir.clone().unwrap_or_default();
         let suggested = dir.join(self.generated_name(encoded.format.extension(), Some(size)));
-        let answer = self.slot.lend(self.cx.ports.prompt.save_path(&suggested)).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.save_path(&suggested)).await;
+        // A stop asked for while the dialog was open wins over the path picked.
+        self.checkpoint()?;
         let path = match answer {
             Ok(path) => path,
             Err(PortError::Cancelled) => return Ok(None),
@@ -572,7 +574,7 @@ impl Job {
         self.checkpoint()?;
         let destinations = self.cx.ports.uploaders.destination_list();
         let current = self.destination_slot(&kind).clone();
-        let answer = self.slot.lend(self.cx.ports.prompt.before_upload(name, &destinations, &current)).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.before_upload(name, &destinations, &current)).await;
         match answer {
             Ok(id) => {
                 *self.destination_slot(&kind) = id;

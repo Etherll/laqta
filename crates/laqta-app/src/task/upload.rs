@@ -185,13 +185,12 @@ impl Job {
         };
         self.checkpoint()?;
         if settings.large_file_warning_bytes > 0 && size > settings.large_file_warning_bytes {
-            let confirmed = self
-                .cx
-                .ports
-                .prompt
-                .confirm(&request.file_name, &format!("This file is {}. Upload it?", size_text(size)))
-                .await
-                .map_err(|error| Ended::Failed(AppError::from(error)))?;
+            // The question gives the slot up, as the other prompts do, so captures go on while it is open.
+            let text = format!("This file is {}. Upload it?", size_text(size));
+            let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.confirm(&request.file_name, &text)).await;
+            let confirmed = answer.map_err(|error| Ended::Failed(AppError::from(error)))?;
+            // A stop asked for while the question was open wins over its Yes.
+            self.checkpoint()?;
             if !confirmed {
                 return Err(Ended::Failed(AppError::Cancelled));
             }

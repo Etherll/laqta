@@ -378,6 +378,16 @@ fn a_custom_destination_with_an_out_of_range_selection_keeps_the_default() {
     assert!(result.warnings.iter().any(|warning| warning.contains("no custom uploader is selected")), "{:?}", result.warnings);
 }
 
+/// An imported account without a password must not inherit the password of the account it replaces.
+#[test]
+fn an_account_imported_without_a_password_clears_the_old_one() {
+    let result = uploaders_only(r#"{"FTPAccountList": [{"Name": "A", "Host": "ftp.example.test", "Username": "u"}]}"#);
+    assert!(result.stale_secrets.contains(&"laqta/ftp/password".to_owned()), "{:?}", result.stale_secrets);
+    let with = uploaders_only(r#"{"FTPAccountList": [{"Name": "A", "Host": "ftp.example.test", "Password": "p"}]}"#);
+    assert!(with.secrets.iter().any(|(key, _)| key == "laqta/ftp/password"));
+    assert!(!with.stale_secrets.contains(&"laqta/ftp/password".to_owned()));
+}
+
 /// Imports a folder whose only file is `UploadersConfig.json` with this text.
 fn uploaders_only(text: &str) -> ImportResult {
     let dir = tempfile::tempdir().unwrap();

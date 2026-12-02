@@ -227,12 +227,14 @@ fn import_reads_a_history_db_file() {
                 ('a.png', 'C:\Shots\a.png', '2025-05-01T12:34:56.7890000+02:00', 'Image', 'Imgur', 'https://i.example/a', NULL, '',
                     NULL, '{"WindowTitle":"Notes","ProcessName":"notepad"}'),
                 ('b.txt', NULL, '2025-05-02T08:00:00.0000000+02:00', 'Text', NULL, NULL, NULL, NULL, NULL, NULL),
-                ('bad', NULL, 'yesterday', 'File', NULL, NULL, NULL, NULL, NULL, NULL);"#,
+                ('bad', NULL, 'yesterday', 'File', NULL, NULL, NULL, NULL, NULL, NULL),
+                ('c.png', NULL, '2025-05-03T08:00:00.0000000+02:00', 'Image', 42, NULL, NULL, NULL, NULL, NULL);"#,
         )
         .unwrap();
     let db = History::open_in_memory().unwrap();
     let report = import_sharex_history_file(&db, &path).unwrap();
-    assert_eq!(report, ImportReport { imported: 2, skipped: 0, failed: 1 });
+    // A number in a text column (SQLite keeps any type anywhere) is read as its text, not a reason to stop.
+    assert_eq!(report, ImportReport { imported: 3, skipped: 0, failed: 1 });
     let items = all(&db);
     let shot = by_name(&items)["a.png"];
     assert_eq!(shot.time, date(2025, 5, 1).at(12, 34, 56, 0));
@@ -240,7 +242,7 @@ fn import_reads_a_history_db_file() {
     assert_eq!(shot.tags, ["WindowTitle=Notes", "ProcessName=notepad"]);
 
     let again = import_sharex_history_file(&db, &path).unwrap();
-    assert_eq!(again, ImportReport { imported: 0, skipped: 2, failed: 1 });
+    assert_eq!(again, ImportReport { imported: 0, skipped: 3, failed: 1 });
 }
 
 #[test]

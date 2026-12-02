@@ -268,6 +268,28 @@ fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
 }
 
 #[test]
+fn a_cancelled_question_keeps_the_answers_already_given() {
+    let server = Server::start(vec![Canned::ok("https://h.example/1")]);
+    let file = format!(
+        r#"{{"Version":"14.0.0","RequestMethod":"POST","RequestURL":"{}","Body":"None","Headers":{{"A":"{{inputbox:Key}}","B":"{{inputbox:Album}}"}},"URL":"{{response}}"}}"#,
+        server.url("/up")
+    );
+    let uploader = CustomUploader::parse(&file).unwrap();
+    let asker = Arc::new(Asker {
+        script: Mutex::new(VecDeque::from([Ok("key".to_owned()), Err(PortError::Cancelled)])),
+        answer: "album".to_owned(),
+        asked: AtomicUsize::new(0),
+    });
+    let destination = SxcuDestination::new("sxcu:two", uploader, asker.clone(), Arc::new(CountingRng::default()));
+
+    assert_eq!(upload(&destination, text("one")), Err(UploadError::Cancelled));
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 3, "the key is not asked again, only the question that was cancelled");
+}
+
+#[test]
 fn is_gd_shortens_through_query_parameters_and_reads_the_short_url() {
     let server = Server::start(vec![Canned::ok("https://is.gd/abc12\n")]);
     let shortener =

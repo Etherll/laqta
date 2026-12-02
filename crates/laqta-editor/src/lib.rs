@@ -380,14 +380,16 @@ impl Editor {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.modified
+        // Text typed into the open box is a change before it is recorded.
+        self.modified || self.editing.as_ref().is_some_and(|(id, before)| self.find(*id).is_some_and(|a| *a != **before))
     }
 
     /// Marks the image as saved: `is_modified` is false until the next edit.
     pub fn mark_saved(&mut self) {
+        // Text being typed is in the saved image: it is recorded first, so the saved point is an entry.
+        self.record_typing();
         self.modified = false;
-        // Text being typed is in the saved image and in no entry yet.
-        self.history.saved = self.editing.is_none().then_some(self.history.undo.len());
+        self.history.saved = Some(self.history.undo.len());
     }
 
     /// Changes the undo snapshot cap (bytes); drops old entries if needed.
@@ -551,6 +553,7 @@ impl Editor {
             match to {
                 Tool::Text => {
                     style.border_size = 0.0;
+                    style.fill_color = Rgba::TRANSPARENT;
                     style.font.color = style.border_color;
                 }
                 // A balloon is white inside until it is filled.
@@ -711,6 +714,9 @@ impl Editor {
         }
         self.finish_editing();
         self.base = Arc::new(Img::from_bitmap(image));
+        // The picture changed with no entry of its own, so no saved point in the history is it any more.
+        self.modified = true;
+        self.history.saved = None;
         for a in &mut self.annotations {
             a.kind.translate(dx, dy);
         }
@@ -889,6 +895,11 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        if self.history.redo.is_empty() {
+            return;
+        }
+        // The typing is recorded first, so the redone entry does not land under the box being typed.
+        self.finish_editing();
         let Some(e) = self.history.redo.pop() else { return };
         self.redo_entry(&e);
         self.history.undo.push(e);
@@ -1178,7 +1189,9 @@ impl Editor {
                     true => (self.base.w as f32 - r.w).max(0.0),
                     false => right,
                 };
-                AnnotationKind::CloneStamp { src: r, dst: PointF::new(x, r.y) }
+                // Kept on the canvas up and down as well.
+                let y = r.y.min(self.base.h as f32 - r.h).max(0.0);
+                AnnotationKind::CloneStamp { src: r, dst: PointF::new(x, y) }
             }
             _ => return None,
         })

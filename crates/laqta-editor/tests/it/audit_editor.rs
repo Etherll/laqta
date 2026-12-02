@@ -170,7 +170,11 @@ fn text_deleted_later_can_be_brought_back() {
         e.execute(Command::EditText);
         e.handle(EditorInput::Key { key: EditorKey::Backspace, mods: Mods::default() });
         e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
-        assert!(e.can_undo());
+        e.execute(Command::Undo);
+        match &e.annotations()[0].kind {
+            AnnotationKind::Text { text, .. } => assert_eq!(text, "a", "the deleted letter is back"),
+            other => panic!("{other:?}"),
+        }
     });
 }
 
@@ -227,5 +231,41 @@ fn audit_ok_crop_and_rotate_map_pixels() {
         // Clockwise: (x, y) → (h - 1 - y, x).
         assert_eq!(px(&out, 47, 0), px(&base, 0, 0));
         assert_eq!(px(&out, 47 - 5, 7), px(&base, 7, 5));
+    });
+}
+
+/// A save while a text box is open saves what is typed so far. Typing after it is unsaved, and undoing it
+/// comes back to the saved image.
+#[test]
+fn text_typed_after_a_save_is_unsaved() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("hi".into()));
+        e.mark_saved();
+        assert!(!e.is_modified());
+        e.handle(EditorInput::Text("!".into()));
+        assert!(e.is_modified(), "the typing after the save is not in the saved image");
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        assert!(e.is_modified());
+        e.execute(Command::Undo);
+        assert!(!e.is_modified(), "back at the saved text");
+    });
+}
+
+/// Moving the frame changes the picture, so a saved image that is reframed has something to save.
+#[test]
+fn a_reframed_image_is_unsaved() {
+    in_pool(|| {
+        let mut e = editor();
+        drag(&mut e, (5.0, 5.0), (30.0, 30.0), Mods::default());
+        e.mark_saved();
+        let image = e.export();
+        e.execute(Command::Reframe { image, dx: 4.0, dy: 4.0 });
+        assert!(e.is_modified());
+        e.execute(Command::Undo);
+        e.execute(Command::Redo);
+        assert!(e.is_modified(), "no entry brings back the frame the image was saved with");
     });
 }

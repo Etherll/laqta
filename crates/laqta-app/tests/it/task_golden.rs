@@ -1117,7 +1117,9 @@ fn save_with_dialog_makes_a_thumbnail() {
 /// The name typed in the dialog decides the format, as in ShareX.
 #[test]
 fn save_with_dialog_writes_the_format_the_name_asks_for() {
-    for (typed, written, start) in [("pick.jpg", "pick.jpg", &[0xFF, 0xD8][..]), ("pick", "pick_2.png", b"\x89PNG")] {
+    let typed_names =
+        [("pick.jpg", "pick.jpg", &[0xFF, 0xD8][..]), ("pick", "pick_2.png", b"\x89PNG"), ("pick.xyz", "pick.xyz.png", b"\x89PNG")];
+    for (typed, written, start) in typed_names {
         in_compute_pool(|| {
             let tmp = TempDir::new().unwrap();
             std::fs::write(tmp.path().join("pick.png"), "another file").unwrap();

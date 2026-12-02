@@ -194,6 +194,22 @@ pub fn undo_reason(can: bool) -> Result<(), &'static str> {
     if can { Ok(()) } else { Err("Nothing to undo") }
 }
 
+/// The view's zoom limits (10% to 800%), shared by the image and photo editors.
+pub const MIN_ZOOM: f32 = 0.1;
+pub const MAX_ZOOM: f32 = 8.0;
+/// A zoom stored as a factor of the fit comes back a rounding error off its limit.
+const ZOOM_SLACK: f32 = 1e-3;
+
+/// Whether the view can zoom in from `z`; the reason it can't, for its disabled button.
+pub fn zoom_in_reason(z: f32) -> Result<(), &'static str> {
+    if z < MAX_ZOOM - ZOOM_SLACK { Ok(()) } else { Err("Already at the largest zoom") }
+}
+
+/// Whether the view can zoom out from `z` to `least`; the reason it can't, for its disabled button.
+pub fn zoom_out_reason(z: f32, least: f32) -> Result<(), &'static str> {
+    if z > least + ZOOM_SLACK { Ok(()) } else { Err("Already at the smallest zoom") }
+}
+
 /// Whether Redo can run; the reason it can't, for its disabled button.
 pub fn redo_reason(can: bool) -> Result<(), &'static str> {
     if can { Ok(()) } else { Err("Nothing to redo") }
@@ -205,6 +221,18 @@ mod tests {
     use laqta_editor::{Command, Editor, EditorInput, EditorKey, Fonts, Mods};
 
     use super::*;
+
+    /// A zoom that reached a limit through `fit * (limit / fit)` greys its button out.
+    #[test]
+    fn a_zoom_at_its_limit_cannot_go_further() {
+        for i in 1..=400 {
+            let fit = i as f32 / 397.0;
+            assert!(zoom_in_reason(fit * (MAX_ZOOM / fit)).is_err(), "fit {fit}");
+            let least = fit.clamp(0.05, MIN_ZOOM);
+            assert!(zoom_out_reason(fit * (least / fit), least).is_err(), "fit {fit}");
+        }
+        assert!(zoom_in_reason(7.9).is_ok() && zoom_out_reason(0.2, 0.1).is_ok());
+    }
 
     #[test]
     fn every_tool_is_on_the_rail_once() {

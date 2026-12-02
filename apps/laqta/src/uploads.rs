@@ -75,9 +75,17 @@ pub fn add_custom(registry: &SharedRegistry, dir: &Path, json: &str) -> Result<S
     Ok(id)
 }
 
-/// Takes a custom uploader out, and its file with it.
+/// Takes a custom uploader out, and its file with it. A folder that is gone has no file to remove.
 pub fn remove_custom(registry: &SharedRegistry, dir: &Path, id: &str) -> Result<(), String> {
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            registry.update(|r| r.remove_custom(id));
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
         let sxcu = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("sxcu"));
         let named = || std::fs::read_to_string(&path).ok().and_then(|json| custom_id(&json).ok());
@@ -118,6 +126,11 @@ mod tests {
             assert!(reg.update(|r| r.destination("custom:My host").is_none() && r.shortener("custom:My host").is_none()));
             assert!(reg.update(|r| r.destination("custom:Other").is_some()));
         }
+        // With its folder gone, the uploader still goes.
+        let reg = load();
+        std::fs::remove_dir_all(&dir).unwrap();
+        remove_custom(&reg, &dir, "custom:Other").unwrap();
+        assert!(reg.update(|r| r.destination("custom:Other").is_none()));
     }
 
     #[test]

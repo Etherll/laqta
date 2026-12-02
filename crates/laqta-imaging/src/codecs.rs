@@ -21,7 +21,7 @@ pub enum CodecError {
     Encode(String),
     /// The image is larger than its format holds (a side over 65535 pixels for JPEG and GIF, 16384 for WebP) or than
     /// the decoders accept (`MAX_PIXELS`).
-    #[error("{width}x{height} is too large for the format")]
+    #[error("{width}x{height} is too large")]
     TooLarge { width: u32, height: u32 },
     #[error("decode: {0}")]
     Decode(String),
@@ -143,7 +143,7 @@ fn decode_builtin(f: ImageFormat, bytes: &[u8]) -> Result<Bitmap, CodecError> {
 const MAX_PIXELS: u64 = 1 << 28;
 
 /// Refuses a `width` x `height` picture over `MAX_PIXELS` before any buffer is sized for it.
-fn check_pixels(width: u32, height: u32) -> Result<(), CodecError> {
+pub(crate) fn check_pixels(width: u32, height: u32) -> Result<(), CodecError> {
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(CodecError::TooLarge { width, height });
     }
@@ -274,6 +274,7 @@ fn encode_tiff(img: &Bitmap) -> Result<Vec<u8>, CodecError> {
 fn decode_tiff(bytes: &[u8]) -> Result<Bitmap, CodecError> {
     let mut decoder = tiff::decoder::Decoder::new(Cursor::new(bytes)).map_err(dec_err)?;
     let (w, h) = decoder.dimensions().map_err(dec_err)?;
+    check_pixels(w, h)?;
     let color = decoder.colortype().map_err(dec_err)?;
     let samples = match decoder.read_image().map_err(dec_err)? {
         tiff::decoder::DecodingResult::U8(samples) => samples,

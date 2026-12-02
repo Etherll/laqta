@@ -189,7 +189,7 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 if let Some(sk) = secret(deps, a, "secret_access_key") {
                     let _ = deps.secrets.set(s3::SECRET_KEY, &sk);
                 }
-                let opt = |k: &str| Some(a.get(k).to_string()).filter(|s| !s.is_empty());
+                let opt = |k: &str| Some(a.get(k).trim().to_string()).filter(|s| !s.is_empty());
                 let cfg = s3::S3Config {
                     endpoint: a.get("endpoint").into(),
                     region: a.get("region").into(),

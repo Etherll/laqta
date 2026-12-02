@@ -97,6 +97,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Bitmap, CodecError> {
         _ => return Err(bad("only 24-bit or 32-bit uncompressed (BI_RGB) and 32-bit BI_BITFIELDS are supported")),
     };
 
+    crate::codecs::check_pixels(width.unsigned_abs(), height.unsigned_abs())?;
     let stride = (w * bpp as usize).div_ceil(32) * 4;
     let needed = stride.checked_mul(h).ok_or_else(|| bad("size overflow"))?;
     let pixels =

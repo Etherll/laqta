@@ -192,8 +192,18 @@ impl PhotoEditor {
             }
             Command::GroupLayer { layer } => {
                 let (path, before) = self.find_unlocked(layer)?;
+                // An adjustment changes what is under it, and a group has nothing under it inside.
+                if matches!(before.kind, LayerKind::Adjustment(_)) {
+                    return Err(PhotoError::Invalid("an adjustment layer can't be grouped on its own"));
+                }
                 let id = self.alloc_id();
-                let after = Layer::new(id, "Group", LayerKind::Group(vec![before.clone()]));
+                // The group blends as the layer did, so the picture stays the same.
+                let mut inner = before.clone();
+                inner.blend = BlendMode::Normal;
+                inner.opacity = 1.0;
+                let mut after = Layer::new(id, "Group", LayerKind::Group(vec![inner]));
+                after.blend = before.blend;
+                after.opacity = before.opacity;
                 Ok((vec![Change::Replace { path, before: Box::new(before), after: Box::new(after) }], Some(id)))
             }
             Command::MoveLayer { layer, direction } => {

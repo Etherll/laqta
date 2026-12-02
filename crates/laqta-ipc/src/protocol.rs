@@ -182,6 +182,13 @@ mod describe_tests {
         assert!(!with.contains("SECRET"), "{with}");
         assert_eq!(Request::Workflow("Region".into()).describe(), "Workflow(\"Region\")");
     }
+
+    #[test]
+    fn an_empty_entry_in_a_list_of_uploads_is_malformed() {
+        assert_eq!(parse("uploads \t"), Err("malformed request".to_owned()));
+        assert_eq!(parse("uploads /a.png\t\t/b.png"), Err("malformed request".to_owned()));
+        assert!(matches!(parse("uploads /a.png\t/b.png"), Ok(Request::UploadMany(paths)) if paths.len() == 2));
+    }
 }
 
 /// Escapes a payload so it stays on one line: `\` → `\\`, line breaks → `\n` / `\r`.
@@ -260,7 +267,13 @@ pub(crate) fn parse(line: &str) -> Result<Request, String> {
     Ok(match verb {
         "action" => Request::Action(parse_action(rest).ok_or_else(|| format!("unknown action {rest}"))?),
         "upload" => Request::Upload(payload.into()),
-        "uploads" => Request::UploadMany(rest.split('\t').map(|path| unescape(path).into()).collect()),
+        "uploads" => {
+            // encode never writes an empty entry: one here is a malformed request, not a path.
+            if rest.split('\t').any(str::is_empty) {
+                return Err("malformed request".to_owned());
+            }
+            Request::UploadMany(rest.split('\t').map(|path| unescape(path).into()).collect())
+        }
         "workflow" => Request::Workflow(payload),
         "text" => Request::UploadText(payload),
         "url" => Request::UploadUrl(payload),

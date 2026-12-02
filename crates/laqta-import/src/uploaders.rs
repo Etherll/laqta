@@ -114,7 +114,9 @@ fn uploader_name(object: &Object) -> Option<String> {
     if let Some(name) = json::text(object, "Name").map(str::trim).filter(|name| !name.is_empty()) {
         return Some(name.to_owned());
     }
-    let (_, rest) = json::text(object, "RequestURL")?.split_once("://")?;
+    // The registry reads a link with no scheme as https, so the host is found the same way here.
+    let url = json::text(object, "RequestURL")?;
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);

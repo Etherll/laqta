@@ -26,6 +26,9 @@ impl fmt::Display for FieldError {
     }
 }
 
+/// The characters a file name can't hold on Windows, `/` and `\\` among them.
+const NOT_IN_NAMES: &str = "/\\:*?\"<>|";
+
 /// Writes the window's text into `s`, field by field, the way `InputTexts::of` read them. The first
 /// refused field stops the write: the fields before it are already in `s`.
 pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
@@ -65,8 +68,9 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     d.general.toast.duration_ms = bounded(&texts.toast_ms, "Notification time", limits::TOAST_DURATION_MS, 3000)?;
     d.general.toast.fade_ms = bounded(&texts.toast_fade, "Fade time", limits::TOAST_FADE_MS, 0)?;
     // An ending that is already stored blocks no save of other settings.
-    if texts.thumb_suffix != d.image.thumbnail_suffix && texts.thumb_suffix.contains(['/', '\\']) {
-        return Err(FieldError { field: "Thumbnail name ending", message: "It can't contain / or \\".into() });
+    // Refused on every system: a settings file goes with its user to Windows, which refuses these in a file name.
+    if texts.thumb_suffix != d.image.thumbnail_suffix && texts.thumb_suffix.contains(|c: char| NOT_IN_NAMES.contains(c) || c.is_control()) {
+        return Err(FieldError { field: "Thumbnail name ending", message: "It can't contain / \\ : * ? \" < > |".into() });
     }
     d.image.thumbnail_suffix = texts.thumb_suffix.clone();
     let region = &mut d.capture.region;
@@ -342,7 +346,16 @@ mod tests {
 
     #[test]
     fn a_thumbnail_ending_stays_in_the_folder() {
-        for (ending, ok) in [("_small", true), ("", true), ("/up", false), ("..\\up", false)] {
+        for (ending, ok) in [
+            ("_small", true),
+            ("", true),
+            ("/up", false),
+            ("..\\up", false),
+            ("*thumb", false),
+            ("a:b", false),
+            ("x?", false),
+            ("tab\t", false),
+        ] {
             let texts = InputTexts { thumb_suffix: ending.into(), ..InputTexts::of(&Settings::default()) };
             assert_eq!(apply(&texts, &mut Settings::default()).is_ok(), ok, "{ending}");
         }

@@ -155,7 +155,21 @@ fn main() -> ExitCode {
             let mut code = ExitCode::SUCCESS;
             for request in &requests::grouped(forward) {
                 // One that fails doesn't hold back the rest.
-                if let Err(e) = client.send_request(request) {
+                let mut sent = client.send_request(request);
+                // A Laqta from before `uploads` refuses it as malformed: it takes the files one at a time.
+                if let (Err(e), laqta_ipc::Request::UploadMany(paths)) = (&sent, request)
+                    && e.contains("malformed request")
+                {
+                    // Each file on its own: one that fails doesn't hold back the rest either.
+                    sent = Ok(());
+                    for path in paths {
+                        if let Err(e) = client.send_request(&laqta_ipc::Request::Upload(path.clone())) {
+                            eprintln!("laqta: {}: {e}", path.display());
+                            code = ExitCode::from(1);
+                        }
+                    }
+                }
+                if let Err(e) = sent {
                     eprintln!("laqta: {e}");
                     code = ExitCode::from(1);
                 }
@@ -168,17 +182,44 @@ fn main() -> ExitCode {
         }
     };
 
-    let _log_guard = logging::init(Some(log_dir(&args)));
+    let log_guard = logging::init(Some(log_dir(&args)));
+    // A sandbox's folder goes at exit, its log among it.
+    let sandbox = args.sandbox.then(|| wiring::data_dir(&args));
     #[cfg(windows)]
     if let Some(note) = elevation_note {
         tracing::warn!("{note}");
     }
-    match wiring::run(server, args) {
+    let code = match wiring::run(server, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             tracing::error!("{msg}");
             eprintln!("laqta: {msg}");
             ExitCode::from(1)
+        }
+    };
+    // The log file is closed first: Windows removes no folder with an open file in it.
+    drop(log_guard);
+    if let Some(dir) = sandbox {
+        remove_sandbox(&dir);
+    }
+    code
+}
+
+/// Removes the sandbox's folder. A file still being closed holds it up on Windows, so it is tried a few times.
+fn remove_sandbox(dir: &std::path::Path) {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("laqta: the sandbox folder {} was not removed: {e}", dir.display());
+                return;
+            }
         }
     }
 }
@@ -240,7 +281,18 @@ fn append_packaged_tools_to_path() {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{cli, log_dir, without_startup_delay};
+    use super::{cli, log_dir, remove_sandbox, without_startup_delay};
+
+    #[test]
+    fn the_sandbox_folder_goes_with_its_log_and_a_missing_one_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = dir.path().join("laqta-sandbox-1");
+        std::fs::create_dir_all(sandbox.join("logs")).unwrap();
+        std::fs::write(sandbox.join("logs").join("laqta.log"), "last lines").unwrap();
+        remove_sandbox(&sandbox);
+        assert!(!sandbox.exists());
+        remove_sandbox(&sandbox);
+    }
 
     #[test]
     fn the_elevated_copy_does_not_wait_again() {

@@ -200,6 +200,26 @@ fn every_manipulation_effect_matches_its_snapshot() {
 }
 
 #[test]
+fn an_image_effect_with_no_image_chosen_draws_nothing() {
+    let image = input();
+    let unset = [
+        Draw::Image {
+            path: String::new(),
+            placement: Placement::MiddleCenter,
+            offset: (0, 0),
+            size_mode: SizeMode::DontResize,
+            opacity: 1.0,
+        },
+        Draw::BackgroundImage { path: " ".into(), center: false, tile: false },
+        Draw::Particles { path: String::new(), count: 3, min_size: 2, max_size: 4, random_angle: false, seed: 1 },
+    ];
+    for effect in unset {
+        let out = pool().install(|| apply(&image, &Effect::Draw(effect), &EffectContext { asset: &asset, text: &glyphs })).unwrap();
+        assert!(out.pixels() == image.pixels(), "the picture is left as it was");
+    }
+}
+
+#[test]
 fn missing_assets_and_text_are_errors() {
     let image = input();
     let missing_assets = [

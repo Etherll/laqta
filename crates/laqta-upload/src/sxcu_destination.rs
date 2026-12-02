@@ -50,8 +50,9 @@ impl SxcuDestination {
             parse_response(&self.uploader, &response, input, &env).await
         }
         .await;
-        // The service refused it, maybe for a mistyped key: ask again next time.
-        if result.as_ref().is_err_and(|error| !error.is_retryable()) {
+        // The service refused it, maybe for a mistyped key: ask again next time. A question the user cancelled
+        // says nothing about the answers already given.
+        if result.as_ref().is_err_and(|error| !error.is_retryable() && !matches!(error, UploadError::Cancelled)) {
             prompt.forget();
         }
         result

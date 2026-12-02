@@ -139,3 +139,39 @@ fn a_no_op_command_is_not_recorded() {
     ed.execute(Command::MoveLayer { layer: bg, direction: Direction::Down }).unwrap();
     assert!(!ed.can_undo());
 }
+
+#[test]
+fn a_value_typed_key_by_key_is_one_undo_step() {
+    use laqta_domain::effects::{Adjust, Effect};
+    let brightness = |value| LayerKind::Adjustment(Effect::Adjust(Adjust::Brightness { value }));
+    let value = |ed: &PhotoEditor, layer| match ed.document().layers.iter().find(|l| l.id == layer).map(|l| &l.kind) {
+        Some(LayerKind::Adjustment(Effect::Adjust(Adjust::Brightness { value }))) => Some(*value),
+        _ => None,
+    };
+    let mut ed = editor();
+    ed.execute(Command::AddLayer { name: "light".into(), kind: brightness(0.0) }).unwrap();
+    let layer = ed.document().active.unwrap();
+
+    // "5", then "50": the first key starts the step and the second joins it.
+    ed.execute_typed(Command::SetKind { layer, kind: brightness(5.0) }, false).unwrap();
+    ed.execute_typed(Command::SetKind { layer, kind: brightness(50.0) }, true).unwrap();
+    assert_eq!(value(&ed, layer), Some(50.0));
+    assert!(ed.undo());
+    assert_eq!(value(&ed, layer), Some(0.0));
+    assert!(ed.redo());
+    assert_eq!(value(&ed, layer), Some(50.0));
+
+    // A step that came between is left alone, even when it changed the same layer.
+    ed.execute(Command::RenameLayer { layer, name: "renamed".into() }).unwrap();
+    ed.execute_typed(Command::SetKind { layer, kind: brightness(70.0) }, true).unwrap();
+    assert!(ed.undo());
+    assert_eq!(value(&ed, layer), Some(50.0));
+    assert_eq!(ed.document().layers.iter().find(|l| l.id == layer).unwrap().name, "renamed");
+
+    // A first key that changed nothing gives the next key nothing to join.
+    ed.execute_typed(Command::SetKind { layer, kind: brightness(50.0) }, false).unwrap();
+    ed.execute_typed(Command::SetKind { layer, kind: brightness(60.0) }, true).unwrap();
+    assert!(ed.undo());
+    assert_eq!(value(&ed, layer), Some(50.0));
+    assert_eq!(ed.document().layers.iter().find(|l| l.id == layer).unwrap().name, "renamed");
+}

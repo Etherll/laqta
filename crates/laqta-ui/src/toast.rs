@@ -250,7 +250,10 @@ impl ToastView {
         let result = match (action, path) {
             (ToastClickAction::OpenFile, Some(p)) => shell.open_path(&p),
             // An upload of text or a picture that has no file: its link is what there is to open.
-            (ToastClickAction::OpenFile, None) => self.toast.url.as_ref().map_or(Ok(()), |url| shell.open_url(url)),
+            // Only a link with a scheme: a bare path from a host's answer is not a file of this upload.
+            (ToastClickAction::OpenFile, None) => {
+                self.toast.url.as_ref().filter(|url| url.contains("://")).map_or(Ok(()), |url| shell.open_url(url))
+            }
             (ToastClickAction::OpenFolder, Some(p)) => shell.reveal(&p),
             (ToastClickAction::OpenUrl, _) | (ToastClickAction::CopyUrl, _) => match &self.toast.url {
                 Some(u) if action == ToastClickAction::OpenUrl => shell.open_url(u),

@@ -47,9 +47,7 @@ const FOOTER_H: f32 = 60.0;
 const GUTTER: f32 = 10.0;
 /// Space around the image inside the stage. The bottom keeps the zoom controls off the image.
 const PAD: f32 = 28.0;
-/// The view's zoom limits (10% to 800%).
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
+use crate::presenters::editor_toolbar::{MAX_ZOOM, MIN_ZOOM};
 /// A picture is never drawn smaller than this, however large it is.
 const SMALLEST: f32 = 0.05;
 /// How far one notch of the wheel moves the view.
@@ -540,10 +538,15 @@ impl EditorWindow {
         // (`defer` said so), so the engine's lock is free. An after-capture edit stays unsaved: the
         // task still waits for the edits, so closing must still ask whether to use them.
         if self.reply.is_none() {
+            // A Save asked for in a batch saves the image as it was then; an edit later in the batch is not in it.
+            let mut saved = true;
             if let Ok(mut editor) = self.interaction.editor().lock() {
-                editor.mark_saved();
+                saved = snapshot.as_ref().is_none_or(|shot| editor.export().pixels() == shot.pixels());
+                if saved {
+                    editor.mark_saved();
+                }
             }
-            self.chrome.modified = false;
+            self.chrome.modified &= !saved;
         }
         let handle = window.window_handle();
         let services = cx.global::<UiState>().services.clone();
@@ -602,6 +605,8 @@ impl EditorWindow {
         if self.defer(Deferred::Copy) {
             return;
         }
+        // The picture is the newest copy now, so Ctrl+V pastes it and not a mark copied before.
+        self.mark_copied = false;
         let export = self.export(window, cx);
         let app = cx.global::<UiState>().services.app.clone();
         cx.spawn(async move |this, cx| {
@@ -632,7 +637,9 @@ impl EditorWindow {
             let _ = this.update_in(cx, |this, window, cx| match content {
                 Ok(Some(ClipboardContent::Text(text))) if typing => this.input(EditorInput::Text(text), window, cx),
                 Ok(Some(ClipboardContent::Image(image))) if !typing => this.command(Command::Paste(image), window, cx),
+                // Text copied elsewhere is newer than a mark copied here, and there is no box to put it in.
                 _ if typing => {}
+                Ok(Some(ClipboardContent::Text(_))) => {}
                 _ => this.input(mark, window, cx),
             });
         })
@@ -641,6 +648,12 @@ impl EditorWindow {
 
     /// Asks for a size and gives it to the picture, or to the canvas around it.
     fn resize(&mut self, canvas: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A smart tool replaces the whole image when it lands, so a size typed now would be dropped.
+        if let Some(tool) = self.busy {
+            self.message = Some(Notice::error(format!("{tool} Resize when it is done.")));
+            cx.notify();
+            return;
+        }
         let now = self.chrome.canvas;
         let prompt = cx.global::<UiState>().services.prompt.clone();
         let title = if canvas { "Resize canvas" } else { "Resize image" };
@@ -893,9 +906,14 @@ impl EditorWindow {
     /// Gives the Cursor tool its pointer: the picture the last image or emoji left is not one.
     fn pick_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let drawn = crate::presenters::render_gate::compute(&self.compute, output::pointer);
+        let tool = self.chrome.tool;
         cx.spawn_in(window, async move |this, cx| {
             let Some(pointer) = drawn.await.flatten() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
+                // Another tool picked while the pointer was drawn wins.
+                if this.chrome.tool != tool {
+                    return;
+                }
                 this.command(Command::SetToolImage(pointer), window, cx);
                 this.select_tool(Tool::Cursor, window, cx);
             });
@@ -1669,7 +1687,7 @@ impl EditorWindow {
                 IconName::ZoomOut,
                 "Zoom the view out",
                 false,
-                if z > self.least(window) { Ok(()) } else { Err("Already at the smallest zoom".into()) },
+                crate::presenters::editor_toolbar::zoom_out_reason(z, self.least(window)).map_err(SharedString::from),
                 cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
                 cx,
             ))
@@ -1686,7 +1704,7 @@ impl EditorWindow {
                 IconName::ZoomIn,
                 "Zoom the view in",
                 false,
-                if z < MAX_ZOOM { Ok(()) } else { Err("Already at the largest zoom".into()) },
+                crate::presenters::editor_toolbar::zoom_in_reason(z).map_err(SharedString::from),
                 cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
                 cx,
             ))
@@ -1848,7 +1866,13 @@ impl Render for EditorWindow {
                 if let Some(b) = button(ev.button) {
                     let (x, y) = this.to_image(ev.position, window);
                     this.input(EditorInput::PointerUp { x, y, button: b, mods: mods(&ev.modifiers) }, window, cx);
-                    if ev.click_count == 2 && b == PointerButton::Left && this.pressed && this.chrome.tool == Tool::Select {
+                    // Not while a smart tool runs: it takes no edits.
+                    if ev.click_count == 2
+                        && b == PointerButton::Left
+                        && this.pressed
+                        && this.chrome.tool == Tool::Select
+                        && this.busy.is_none()
+                    {
                         this.submit(Work::Command(Command::EditText), window, cx);
                     }
                 }

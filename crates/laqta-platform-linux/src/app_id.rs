@@ -105,6 +105,21 @@ fn system_entry(data_home: &Path, data_dirs: &str) -> bool {
 }
 
 /// Whether `entry` is the hidden one `minimal_entry` makes, whichever program it starts.
+/// `entry` with the minimal entry's window class and KWin screenshot keys added where missing, or `None` when
+/// it has both.
+fn with_minimal_keys(entry: &str) -> Option<String> {
+    let mut out = entry.to_owned();
+    for (key, value) in [("StartupWMClass", APP_ID), ("X-KDE-DBUS-Restricted-Interfaces", "org.kde.KWin.ScreenShot2")] {
+        if !entry.lines().any(|line| line.split_once('=').is_some_and(|(k, _)| k.trim() == key)) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    (out != entry).then_some(out)
+}
+
 fn is_minimal(entry: &str) -> bool {
     let has = |line: &str| entry.lines().any(|l| l == line);
     has("NoDisplay=true") && has(MINIMAL_COMMENT) && !entry.contains("[Desktop Action ")
@@ -125,9 +140,12 @@ fn ensure_entry(data_home: &Path, executable: &Path, data_dirs: &str, installed:
             return remove_if_exists(&path).is_ok();
         }
         let iconed = with_icon(&old);
+        // A minimal entry from an older build gains the keys added since.
+        let keyed = is_minimal(&old).then(|| with_minimal_keys(iconed.as_deref().unwrap_or(&old))).flatten();
+        let current = keyed.as_deref().or(iconed.as_deref()).unwrap_or(&old);
         let takes_over = installed || is_minimal(&old);
-        let repaired = takes_over.then(|| with_program(iconed.as_deref().unwrap_or(&old), executable, cannot_start)).flatten();
-        let Some(new) = repaired.or(iconed) else { return false };
+        let repaired = takes_over.then(|| with_program(current, executable, cannot_start)).flatten();
+        let Some(new) = repaired.or(keyed).or(iconed) else { return false };
         return match write_file(&path, &new, 0o644) {
             Ok(()) => true,
             Err(e) => {
@@ -348,6 +366,25 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "[Desktop Entry]\nIcon=io.github.etherll.Laqta\nType=Application\nName=Laqta\nExec=laqta\n");
         assert!(!ensure_entry(&dir, Path::new("/opt/laqta/laqta"), "", true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_minimal_entry_from_an_older_build_gains_the_new_keys() {
+        let dir = std::env::temp_dir().join(format!("laqta-{}-old-minimal", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = Path::new("/bin/sh");
+        let old = format!(
+            "[Desktop Entry]\nType=Application\nName=Laqta\n{MINIMAL_COMMENT}\nExec=/bin/sh\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\n"
+        );
+        let path = desktop_file_path(&dir);
+        write_file(&path, &old, 0o644).unwrap();
+        assert!(ensure_entry(&dir, exe, "", false));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&old), "{text}");
+        assert!(text.contains(&format!("StartupWMClass={APP_ID}\n")), "{text}");
+        assert!(text.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"), "{text}");
+        assert!(!ensure_entry(&dir, exe, "", false), "once is enough");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -67,6 +67,8 @@ pub struct PhotoEditor {
     edits: u64,
     /// The last number `edits` had.
     last_edits: u64,
+    /// The `edits` number after the last typed command, while a next key may join it.
+    typed: Option<u64>,
 }
 
 impl PhotoEditor {
@@ -81,6 +83,7 @@ impl PhotoEditor {
             revision: 0,
             edits: 0,
             last_edits: 0,
+            typed: None,
         }
     }
 
@@ -98,6 +101,7 @@ impl PhotoEditor {
             revision: 0,
             edits: 0,
             last_edits: 0,
+            typed: None,
         }
     }
 
@@ -139,6 +143,27 @@ impl PhotoEditor {
         self.last_edits += 1;
         self.history.push(Entry { changes, edits: (self.edits, self.last_edits) });
         self.edited(self.last_edits);
+        Ok(())
+    }
+
+    /// Applies a command typed into a field. With `joins`, it is one undo step with the typed command before it,
+    /// while that one is still the last step and both changed only the same layer: a value typed key by key is
+    /// undone at once. The caller says which keys belong to one value.
+    pub fn execute_typed(&mut self, cmd: Command, joins: bool) -> Result<(), PhotoError> {
+        if !joins {
+            self.typed = None;
+        }
+        let edits = self.last_edits;
+        self.execute(cmd)?;
+        // A command that changed nothing recorded nothing to join.
+        if self.last_edits == edits {
+            return Ok(());
+        }
+        let before = self.typed.replace(self.last_edits);
+        let prev_is_typed = before.is_some_and(|at| self.history.undo.iter().rev().nth(1).is_some_and(|entry| entry.edits.1 == at));
+        if joins && prev_is_typed {
+            self.history.merge_last();
+        }
         Ok(())
     }
 

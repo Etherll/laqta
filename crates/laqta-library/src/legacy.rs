@@ -69,7 +69,13 @@ fn database_entries(path: &Path) -> Result<Vec<Value>, LibraryError> {
     let entries = rows.query_map([], |row| {
         let mut entry = serde_json::Map::new();
         for (index, column) in COLUMNS.into_iter().enumerate() {
-            let Some(text) = row.get::<_, Option<String>>(index)? else { continue };
+            // SQLite keeps any type in any column; a number is read as its text, a blob is left out.
+            let text = match row.get_ref(index)? {
+                rusqlite::types::ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                rusqlite::types::ValueRef::Real(n) => n.to_string(),
+                rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => continue,
+            };
             // Tags are an object, stored as text.
             let value = if column == "Tags" { serde_json::from_str(&text).unwrap_or(Value::Null) } else { Value::String(text) };
             entry.insert(column.to_owned(), value);

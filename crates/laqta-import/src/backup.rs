@@ -52,8 +52,16 @@ pub(crate) fn entry_bytes<R: Read + Seek>(
     };
     let label = format!("{name} in {what}");
     let mut file = archive.by_name(&name).map_err(|source| ImportError::Zip { what: label.clone(), source })?;
+    // The size the archive declares is what callers cap, so an entry that inflates past it is refused.
+    let declared = file.size();
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|source| ImportError::Io { what: label, source })?;
+    (&mut file)
+        .take(declared.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ImportError::Io { what: label.clone(), source })?;
+    if bytes.len() as u64 > declared {
+        return Err(ImportError::Invalid(format!("{label} is larger than the archive says")));
+    }
     Ok(Some(bytes))
 }
 

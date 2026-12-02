@@ -15,8 +15,17 @@ impl App {
     /// Makes the running watches those of the current settings' enabled folders. `main` calls it at
     /// start and after the settings change.
     pub fn start_watch_folders(self: &Arc<Self>) {
-        let settings = self.settings.get();
+        // The lock comes first, so of two calls at once the later one applies the later settings.
         let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
+        let settings = self.settings.get();
+        let told = std::mem::take(&mut *self.watch_refused.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut refused: Vec<(PathBuf, String)> = Vec::new();
+        let mut refuse = |path: &Path, why: String| {
+            if !told.iter().any(|(p, w)| p == path && *w == why) {
+                self.watch_notice("Folder not watched", path, &why);
+            }
+            refused.push((path.to_path_buf(), why));
+        };
         // A watch that stays the same goes on: starting it again would miss the files that arrive meanwhile.
         let mut running = std::mem::take(&mut *watches);
         // Dropping the other handles stops their watches before the new ones start.
@@ -28,7 +37,7 @@ impl App {
             // (an "Inbox" inside the screenshots folder) is.
             if saves_into(&folder.folder, &outputs, &subfolder_patterns(&settings)) {
                 tracing::warn!(folder = %folder.folder.display(), "watch folder skipped: it is a screenshots folder");
-                self.watch_notice("Folder not watched", &folder.folder, "captures are saved there");
+                refuse(&folder.folder, "captures are saved there".to_owned());
                 continue;
             }
             if let Some(same) = running.iter().position(|(watched, _)| watched == folder) {
@@ -40,10 +49,11 @@ impl App {
                 Ok(handle) => watches.push((folder.clone(), handle)),
                 Err(error) => {
                     tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started");
-                    self.watch_notice("Folder not watched", &folder.folder, &error.to_string());
+                    refuse(&folder.folder, error.to_string());
                 }
             }
         }
+        *self.watch_refused.lock().unwrap_or_else(PoisonError::into_inner) = refused;
     }
 
     /// Tells the user what a watch does not do: nobody looks at the app when it happens.

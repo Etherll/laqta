@@ -9,7 +9,7 @@ use std::sync::Arc;
 use laqta_app::App;
 use laqta_domain::Settings;
 use laqta_library::History;
-use laqta_ports::{Notifier, PortError, Prompt, SecretStore, TaskId, Toast, ToolHost};
+use laqta_ports::{Notifier, Prompt, SecretStore, TaskId, Toast, ToolHost};
 use laqta_upload::uploaders::SharedRegistry;
 
 /// Where the image files of imported effects lie, beside the settings.
@@ -52,9 +52,11 @@ impl Importer {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         match self.prompt.confirm("Import from ShareX", &format!("Import {name}? Its shortcuts and settings replace yours.")).await {
             Ok(confirmed) => confirmed,
-            // No way to ask.
-            Err(PortError::Unsupported(_)) => true,
-            Err(_) => false,
+            // With no way to ask, the settings stay: replacing them is not undone by anything the user sees.
+            Err(error) => {
+                tracing::warn!(%error, backup = %name, "the backup was not imported: Laqta could not ask first");
+                false
+            }
         }
     }
 
@@ -94,11 +96,23 @@ impl Importer {
                 Err(e) => warnings.push(format!("custom uploader skipped: {e}")),
             }
         }
+        let workflows = result.settings.workflows.len();
+        let mut settings = result.settings;
+        // ShareX allows values the settings window refuses, and one of those would block the next Save.
+        settings.bring_into_range();
+        (self.save)(settings)?;
+        // After the save: a refused save keeps the old accounts, which go with the passwords already kept.
+        for key in &result.stale_secrets {
+            if let Err(e) = self.secrets.delete(key) {
+                warnings.push(format!("secret {key} not removed: {e}"));
+            }
+        }
         for (key, secret) in &result.secrets {
             if let Err(e) = self.secrets.set(key, secret) {
                 warnings.push(format!("secret {key} not saved: {e}"));
             }
         }
+        // The history too: an import that failed to save adds nothing to it.
         let mut items = None;
         if let (Some(json), Some(h)) = (&result.history_json, &self.history) {
             match laqta_library::import_sharex_history(h, json) {
@@ -113,11 +127,6 @@ impl Importer {
             }
         }
         let history = items.map(|items| format!(", {items} history items")).unwrap_or_default();
-        let workflows = result.settings.workflows.len();
-        let mut settings = result.settings;
-        // ShareX allows values the settings window refuses, and one of those would block the next Save.
-        settings.bring_into_range();
-        (self.save)(settings)?;
         for w in &warnings {
             tracing::warn!("ShareX import: {w}");
         }

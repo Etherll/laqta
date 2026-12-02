@@ -1,17 +1,20 @@
 //! Browser native-messaging manifests: their folders and contents. Pure.
 //!
-//! The host name and the allowed caller ids match the Linux and Windows adapters, so one browser
-//! extension talks to the same host on every platform.
+//! The host names and the allowed caller ids are the ShareX extension's, as in the Linux adapter, so that
+//! extension reaches Laqta.
 
 use std::path::{Path, PathBuf};
 
-/// The native-messaging host name the browsers look up, and the callers it accepts.
-const HOST_NAME: &str = "com.laqta.nmh";
+/// The native-messaging host names the ShareX extension asks for, and the callers they accept. A browser looks
+/// for `<host name>.json` in its folder.
+const CHROME_HOST: &str = "com.getsharex.sharex";
+const CHROME_MANIFEST: &str = "com.getsharex.sharex.json";
 const CHROME_ORIGIN: &str = "chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/";
-const FIREFOX_ID: &str = "ShareX@ShareX";
-
-/// A browser looks for `<host name>.json` in its folder.
-const MANIFEST_FILE: &str = "com.laqta.nmh.json";
+const FIREFOX_HOST: &str = "ShareX";
+const FIREFOX_MANIFEST: &str = "ShareX.json";
+const FIREFOX_ID: &str = "firefox@getsharex.com";
+/// What Laqta wrote before; no extension asks for it.
+const OLD_MANIFEST: &str = "com.laqta.nmh.json";
 
 /// The data folder of each Chromium-based browser below `~/Library/Application Support`. The
 /// browser creates it on first run, and looks for hosts in its `NativeMessagingHosts` subfolder.
@@ -44,16 +47,21 @@ pub(crate) fn manifest_files(home: &Path, nmh: &Path, exists: impl Fn(&Path) -> 
     let mut files = Vec::new();
     for dir in dirs {
         if dir.parent().is_some_and(&exists) {
-            files.push((dir.join(MANIFEST_FILE), chromium_manifest(nmh)));
+            files.push((dir.join(CHROME_MANIFEST), chromium_manifest(nmh)));
         }
     }
     if let Some(dir) = firefox {
         let run = dir.parent().is_some_and(&exists) || exists(&support_dir(home).join(FIREFOX_PROFILE_FOLDER));
         if run {
-            files.push((dir.join(MANIFEST_FILE), firefox_manifest(nmh)));
+            files.push((dir.join(FIREFOX_MANIFEST), firefox_manifest(nmh)));
         }
     }
     files
+}
+
+/// Where an older Laqta wrote its manifests, under the host name no extension asks for.
+pub(crate) fn old_manifests(home: &Path) -> Vec<PathBuf> {
+    browser_dirs(home).into_iter().map(|dir| dir.join(OLD_MANIFEST)).collect()
 }
 
 /// Whether macOS runs the app from a read-only copy at a random path, as it does with one opened
@@ -92,18 +100,18 @@ pub(crate) fn stale_manifests(
 
 /// The manifest Chromium-based browsers read: callers are named by extension origin.
 pub(crate) fn chromium_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
+    manifest(nmh, CHROME_HOST, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
 }
 
 /// The manifest Firefox reads: callers are named by extension id.
 pub(crate) fn firefox_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
+    manifest(nmh, FIREFOX_HOST, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
 }
 
-fn manifest(nmh: &Path, allowed: &str) -> String {
+fn manifest(nmh: &Path, name: &str, allowed: &str) -> String {
     format!(
         "{{\n  \"name\": {},\n  \"description\": \"Laqta\",\n  \"path\": {},\n  \"type\": \"stdio\",\n  {allowed}\n}}\n",
-        json_string(HOST_NAME),
+        json_string(name),
         json_string(&nmh.to_string_lossy()),
     )
 }
@@ -129,7 +137,9 @@ mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use super::{browser_dirs, chromium_manifest, firefox_manifest, is_translocated, json_string, manifest_files, stale_manifests};
+    use super::{
+        browser_dirs, chromium_manifest, firefox_manifest, is_translocated, json_string, manifest_files, old_manifests, stale_manifests,
+    };
 
     const HOME: &str = "/Users/ana";
     const SUPPORT: &str = "/Users/ana/Library/Application Support";
@@ -156,7 +166,7 @@ mod tests {
         let text = chromium_manifest(Path::new("/Applications/Laqta.app/Contents/MacOS/laqta-nmh"));
         assert_eq!(
             text,
-            "{\n  \"name\": \"com.laqta.nmh\",\n  \"description\": \"Laqta\",\n  \"path\": \"/Applications/Laqta.app/Contents/MacOS/laqta-nmh\",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\"chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/\"]\n}\n"
+            "{\n  \"name\": \"com.getsharex.sharex\",\n  \"description\": \"Laqta\",\n  \"path\": \"/Applications/Laqta.app/Contents/MacOS/laqta-nmh\",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\"chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/\"]\n}\n"
         );
     }
 
@@ -165,7 +175,7 @@ mod tests {
         let text = firefox_manifest(Path::new("/opt/nmh"));
         assert_eq!(
             text,
-            "{\n  \"name\": \"com.laqta.nmh\",\n  \"description\": \"Laqta\",\n  \"path\": \"/opt/nmh\",\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [\"ShareX@ShareX\"]\n}\n"
+            "{\n  \"name\": \"ShareX\",\n  \"description\": \"Laqta\",\n  \"path\": \"/opt/nmh\",\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [\"firefox@getsharex.com\"]\n}\n"
         );
         assert!(!text.contains("allowed_origins"));
     }
@@ -190,9 +200,9 @@ mod tests {
         assert_eq!(
             paths,
             [
-                Path::new("/Users/ana/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.laqta.nmh.json"),
-                Path::new("/Users/ana/Library/Application Support/Vivaldi/NativeMessagingHosts/com.laqta.nmh.json"),
-                Path::new("/Users/ana/Library/Application Support/Mozilla/NativeMessagingHosts/com.laqta.nmh.json"),
+                Path::new("/Users/ana/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.getsharex.sharex.json"),
+                Path::new("/Users/ana/Library/Application Support/Vivaldi/NativeMessagingHosts/com.getsharex.sharex.json"),
+                Path::new("/Users/ana/Library/Application Support/Mozilla/NativeMessagingHosts/ShareX.json"),
             ]
         );
         assert_eq!(files[0].1, chromium_manifest(Path::new("/opt/nmh")));
@@ -204,9 +214,9 @@ mod tests {
         let nmh = Path::new("/Applications/Laqta.app/Contents/MacOS/laqta-nmh");
         let moved = Path::new("/private/var/folders/x/T/AppTranslocation/1B2/d/Laqta.app/Contents/MacOS/laqta-nmh");
         assert!(is_translocated(moved) && !is_translocated(nmh));
-        let chrome = PathBuf::from(format!("{SUPPORT}/Google/Chrome/NativeMessagingHosts/com.laqta.nmh.json"));
-        let vivaldi = PathBuf::from(format!("{SUPPORT}/Vivaldi/NativeMessagingHosts/com.laqta.nmh.json"));
-        let firefox = PathBuf::from(format!("{SUPPORT}/Mozilla/NativeMessagingHosts/com.laqta.nmh.json"));
+        let chrome = PathBuf::from(format!("{SUPPORT}/Google/Chrome/NativeMessagingHosts/com.getsharex.sharex.json"));
+        let vivaldi = PathBuf::from(format!("{SUPPORT}/Vivaldi/NativeMessagingHosts/com.getsharex.sharex.json"));
+        let firefox = PathBuf::from(format!("{SUPPORT}/Mozilla/NativeMessagingHosts/ShareX.json"));
         let read = |path: &Path| match path {
             // Still mounted, but gone once the app quits.
             p if p == chrome => Some(chromium_manifest(moved)),
@@ -231,6 +241,15 @@ mod tests {
         let mozilla = PathBuf::from(format!("{SUPPORT}/Mozilla"));
         let files = manifest_files(Path::new(HOME), Path::new("/opt/nmh"), |dir| dir == mozilla);
         assert_eq!(files.len(), 1);
-        assert!(files[0].0.ends_with("Mozilla/NativeMessagingHosts/com.laqta.nmh.json"));
+        assert!(files[0].0.ends_with("Mozilla/NativeMessagingHosts/ShareX.json"));
+    }
+
+    #[test]
+    fn the_old_manifests_are_looked_for_in_every_browser_folder() {
+        let home = Path::new("/Users/me");
+        let old = old_manifests(home);
+        assert_eq!(old.len(), browser_dirs(home).len());
+        assert!(old.iter().all(|path| path.file_name().is_some_and(|name| name == "com.laqta.nmh.json")));
+        assert!(old.contains(&home.join("Library/Application Support/Mozilla/NativeMessagingHosts/com.laqta.nmh.json")));
     }
 }

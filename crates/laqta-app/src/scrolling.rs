@@ -59,6 +59,8 @@ impl App {
             running.store(true, Ordering::SeqCst);
             return Ok(Dispatched::Done);
         }
+        // Claimed before the region is picked, so a second press while picking stops this one and starts no other.
+        let running = Running::new(self);
         let frames = self.frames(&ts).await?;
         let sel = region::pick(&self.ports, frames, &ts.capture.region).await?;
         let rect = sel.rects.iter().copied().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no region selected".to_owned()))?;
@@ -72,7 +74,6 @@ impl App {
         // The wheel and keys go to the window under the middle of the region.
         let (x, y) = (rect.x.saturating_add_unsigned(rect.width / 2), rect.y.saturating_add_unsigned(rect.height / 2));
 
-        let running = Running::new(self);
         self.pause(scrolling.start_delay_ms).await;
         let first = self.capture_rect(rect, request).await?;
         let options =

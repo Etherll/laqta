@@ -37,12 +37,16 @@ fn named<'a>(settings: &'a Settings, workflow: &str) -> Result<&'a laqta_domain:
 /// `requests` with each run of files to upload as one request, so they are one upload of many files. A file Laqta
 /// imports stays a request of its own.
 pub fn grouped(requests: Vec<Request>) -> Vec<Request> {
-    /// Keeps a request under the line limit of `laqta_ipc`.
+    /// Keep a request under the 1 MiB line limit of `laqta_ipc`, with room for each byte to be escaped as two.
     const MOST: usize = 1000;
+    const MOST_BYTES: usize = 256 * 1024;
+    let size = |paths: &[PathBuf]| paths.iter().map(|p| p.as_os_str().len() + 1).sum::<usize>();
     let mut out: Vec<Request> = Vec::with_capacity(requests.len());
     for request in requests {
         match (out.pop(), request) {
-            (Some(Request::UploadMany(mut paths)), Request::Upload(path)) if paths.len() < MOST && !imported(&path) => {
+            (Some(Request::UploadMany(mut paths)), Request::Upload(path))
+                if paths.len() < MOST && size(&paths) + path.as_os_str().len() < MOST_BYTES && !imported(&path) =>
+            {
                 paths.push(path);
                 out.push(Request::UploadMany(paths));
             }
@@ -145,6 +149,19 @@ mod tests {
         assert!(lots.iter().all(|request| matches!(request, Request::UploadMany(paths) if paths.len() <= 1000)));
         let sent: usize = lots.iter().map(|request| if let Request::UploadMany(paths) = request { paths.len() } else { 0 }).sum();
         assert_eq!(sent, 2500);
+        // Long paths make a group of fewer files, so its line stays under the limit.
+        let long = |n: usize| up(&format!("/{}/{n}", "d".repeat(1100)));
+        let lots = grouped((0..1000).map(long).collect());
+        assert!(lots.len() > 1);
+        for request in &lots {
+            let bytes: usize = match request {
+                Request::UploadMany(paths) => paths.iter().map(|p| p.as_os_str().len() * 2 + 1).sum(),
+                other => panic!("{other:?}"),
+            };
+            assert!(bytes < 1024 * 1024, "{bytes}");
+        }
+        let sent: usize = lots.iter().map(|request| if let Request::UploadMany(paths) = request { paths.len() } else { 0 }).sum();
+        assert_eq!(sent, 1000);
     }
 
     #[test]

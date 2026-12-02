@@ -24,7 +24,7 @@ impl App {
         let bytes = files::read(self.ports.spawner.as_ref(), path).await.map_err(|error| AppError::Io(error.to_string()))?;
         let codecs = self.ports.codecs.clone();
         let work = move || -> Result<Bitmap, AppError> {
-            let decoded = codecs.decode(&bytes).map_err(|error| AppError::Io(error.to_string()))?;
+            let decoded = codecs.decode(&bytes).map_err(|error| AppError::Unsupported(error.to_string()))?;
             Ok(laqta_imaging::thumbnail(&decoded, max_side, max_side))
         };
         compute(self.ports.spawner.as_ref(), work).await

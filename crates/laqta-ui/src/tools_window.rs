@@ -357,13 +357,11 @@ impl ToolsWindow {
                         this.files = paths;
                     }
                     // The result shown is the last choice's.
-                    if !this.busy {
-                        this.output.clear();
-                        this.image = None;
-                        this.made = None;
-                        this.failed = false;
-                        this.note = None;
-                    }
+                    this.output.clear();
+                    this.image = None;
+                    this.made = None;
+                    this.failed = false;
+                    this.note = None;
                     if !second && this.kind == ToolKind::ImageViewer {
                         this.run(cx);
                     }
@@ -564,7 +562,11 @@ impl ToolsWindow {
 /// The sizes in an icon converter's field, such as "16, 32".
 fn icon_sizes(text: &str) -> Result<Vec<u32>, String> {
     let parse = |size: &str| size.parse().map_err(|_| format!("\"{size}\" is not a size"));
-    text.split(',').map(str::trim).filter(|size| !size.is_empty()).map(parse).collect()
+    let sizes: Vec<u32> = text.split(',').map(str::trim).filter(|size| !size.is_empty()).map(parse).collect::<Result<_, _>>()?;
+    if sizes.is_empty() {
+        return Err("Type at least one size, such as 16, 32, 256".to_owned());
+    }
+    Ok(sizes)
 }
 
 fn tolerance(text: &str) -> Result<u8, String> {
@@ -832,6 +834,8 @@ impl Render for ToolsWindow {
         // The inputs sit in one card of settings-style rows: label and state on the left, the
         // control on the right.
         let mut inputs: Vec<gpui::AnyElement> = Vec::new();
+        // A file chosen during a run would show that run's result under the new file.
+        let wait: widgets::Enabled = if self.busy { Err("Wait for this to finish".into()) } else { Ok(()) };
         if sp.pick != Pick::Nothing {
             let (what, button) = pick_words(self.kind, sp.pick);
             let chosen = chosen_line(&self.files);
@@ -840,7 +844,15 @@ impl Render for ToolsWindow {
                     what,
                     Some(chosen),
                     widgets::Slot::Hug,
-                    widgets::pill("pick", button, Pill::Default, false, cx.listener(|this, _, _, cx| this.pick(false, cx)), cx),
+                    widgets::pill_with(
+                        "pick",
+                        button,
+                        Pill::Default,
+                        false,
+                        wait.clone(),
+                        cx.listener(|this, _, _, cx| this.pick(false, cx)),
+                        cx,
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -853,7 +865,15 @@ impl Render for ToolsWindow {
                     what,
                     Some(chosen),
                     widgets::Slot::Hug,
-                    widgets::pill("pick2", "Choose…", Pill::Default, false, cx.listener(|this, _, _, cx| this.pick(true, cx)), cx),
+                    widgets::pill_with(
+                        "pick2",
+                        "Choose…",
+                        Pill::Default,
+                        false,
+                        wait.clone(),
+                        cx.listener(|this, _, _, cx| this.pick(true, cx)),
+                        cx,
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -1068,6 +1088,7 @@ mod tests {
     #[test]
     fn a_bad_size_or_tolerance_is_named() {
         assert_eq!(icon_sizes("16, 32,"), Ok(vec![16, 32]));
+        assert!(icon_sizes(" , ").is_err(), "a blank field is named, not sent to the codec");
         assert_eq!(icon_sizes("16, 48x48"), Err("\"48x48\" is not a size".into()));
         assert_eq!(tolerance("255"), Ok(255));
         assert!(tolerance("300").is_err_and(|e| e.contains("0 to 255")));
