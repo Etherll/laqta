@@ -143,7 +143,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs
 rustls-platform-verifier = "0.7.1"
 native-tls = "0.2.18"
 russh = { version = "0.65.1", default-features = false, features = ["ring", "flate2"] }  # no "rsa": RUSTSEC-2023-0071 (Marvin), unfixed; Ed25519/ECDSA keys work
-russh-sftp = "3.0.1"
+russh-sftp = "4.0.0"
 serde_json_path = "0.7.2"
 roxmltree = "0.21.2"
 fancy-regex = "0.20.0"
