@@ -8,6 +8,7 @@ mod overlay;
 mod permissions;
 mod polish;
 mod prompt;
+mod remote;
 mod settings;
 
 use std::path::{Path, PathBuf};
@@ -152,12 +153,16 @@ impl laqta_ports::ShellIntegration for NoShell {
 
 /// `UiServices` built from the port fakes, with `spawner` as the compute pool.
 pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
+    services_with_clipboard(spawner, dir, Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)))
+}
+
+pub(crate) fn services_with_clipboard(spawner: QueuedSpawner, dir: &Path, clipboard: Arc<FakeClipboard>) -> UiServices {
     let spawner: Arc<dyn Spawner> = Arc::new(spawner);
     let shell = Arc::new(FakeShell::default());
     let clock = Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 9).at(12, 0, 0, 0)));
     let ports = Ports {
         screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
+        clipboard,
         shell: shell.clone(),
         clock: clock.clone(),
         spawner: spawner.clone(),
@@ -205,13 +210,17 @@ pub(crate) fn services(spawner: QueuedSpawner, dir: &Path) -> UiServices {
         uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
         secrets: Arc::new(laqta_ports::fakes::FakeSecretStore::default()),
         add_custom_uploader: Arc::new(|_| Err("tests".into())),
+        remove_custom_uploader: Arc::new(|_| Err("tests".into())),
         import_sharex: Arc::new(|_| Err("tests".into())),
+        import_history: Arc::new(|_| Err("tests".into())),
+        export_backup: Arc::new(|_| Err("tests".into())),
+        stage_backup: Arc::new(|_| Err("tests".into())),
         sxie_read: Arc::new(|_| Err("tests".into())),
         sxie_write: Arc::new(|_| Err("tests".into())),
         remote_storages: Arc::new(Vec::new),
         models: Arc::new(NoModels),
         check_update: Arc::new(|| Box::pin(async { Err("tests".into()) })),
-        install_update: Arc::new(|| Box::pin(async { Err("tests".into()) })),
+        install_update: Arc::new(|_| Box::pin(async { Err("tests".into()) })),
         analyzer_models: Arc::new(|_, _| Box::pin(async { Err("no network in tests".into()) })),
         prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
         native_window: Arc::new(|_, _| false),

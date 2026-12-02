@@ -14,6 +14,12 @@ pub(crate) struct Selections {
     text: Option<String>,
     file: Option<String>,
     url_shortener: Option<String>,
+    url_sharer: Option<String>,
+    /// Whether the FTP account ShareX selects for images, text or files is an SFTP one, which is a kind of its own
+    /// in Laqta.
+    pub(crate) sftp_image: bool,
+    pub(crate) sftp_text: bool,
+    pub(crate) sftp_file: bool,
 }
 
 impl Selections {
@@ -23,6 +29,7 @@ impl Selections {
             CustomKind::Text => self.text.as_deref(),
             CustomKind::File => self.file.as_deref(),
             CustomKind::UrlShortener => self.url_shortener.as_deref(),
+            CustomKind::UrlSharer => self.url_sharer.as_deref(),
         }
     }
 }
@@ -42,14 +49,14 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
     // Indexes into the list stay aligned with ShareX's selection indexes, so skipped entries keep a slot.
     let mut names = Vec::new();
     for (index, item) in json::list(root, "CustomUploadersList").iter().enumerate() {
-        match (item.as_object(), item.as_object().and_then(|object| json::text(object, "Name"))) {
-            (Some(_), Some(name)) => {
+        match item.as_object().and_then(uploader_name) {
+            Some(name) => {
                 out.custom.push(item.to_string());
-                names.push(name.to_owned());
+                names.push(name);
             }
-            _ => {
+            None => {
                 names.push(String::new());
-                warnings.push(format!("UploadersConfig.json custom uploader {} has no Name or is not an object; skipped", index + 1));
+                warnings.push(format!("UploadersConfig.json custom uploader {} has no name or address; skipped", index + 1));
             }
         }
     }
@@ -58,10 +65,14 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         text: selected(root, "Text", &names),
         file: selected(root, "File", &names),
         url_shortener: selected(root, "URLShortener", &names),
+        url_sharer: selected(root, "URLSharingService", &names),
+        sftp_image: false,
+        sftp_text: false,
+        sftp_file: false,
     };
 
     if json::text(root, "ImgurAccountType").is_some_and(|kind| kind.eq_ignore_ascii_case("User")) {
-        warnings.push("the Imgur account login is not transferred; sign in to Imgur again in Laqta".to_owned());
+        warnings.push("the Imgur account login is not transferred; uploads to Imgur are anonymous in Laqta".to_owned());
     }
     if let Some(client_id) = json::text(root, "ImgurClientID") {
         out.hosts.push(account(HostKind::Imgur, &[("client_id", client_id)]));
@@ -72,6 +83,10 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
     if let Some(s3) = json::sub(root, "AmazonS3Settings") {
         read_s3(s3, &mut out, warnings);
     }
+    read_nextcloud(root, &mut out, warnings);
+    read_smtp(root, &mut out, warnings);
+    read_azure_blob(root, &mut out, warnings);
+    read_backblaze_b2(root, &mut out, warnings);
 
     if let Some(token) = json::sub(root, "BitlyOAuth2Info").and_then(|info| json::text(info, "AccessToken")) {
         let account = HostAccount::new(HostKind::Bitly);
@@ -91,6 +106,21 @@ pub(crate) fn read(root: &Object, warnings: &mut Vec<String>) -> Uploaders {
         warnings.push("LocalhostAccountList is not imported; set the shared folder in Laqta".to_owned());
     }
     out
+}
+
+/// A custom uploader's name. ShareX leaves `Name` out when it equals the host of `RequestURL`; the upload registry
+/// names the file by that host too.
+fn uploader_name(object: &Object) -> Option<String> {
+    if let Some(name) = json::text(object, "Name").map(str::trim).filter(|name| !name.is_empty()) {
+        return Some(name.to_owned());
+    }
+    // The registry reads a link with no scheme as https, so the host is found the same way here.
+    let url = json::text(object, "RequestURL")?;
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 /// The name of the custom uploader a slot selected. The name is stored as text when ShareX wrote it that
@@ -127,6 +157,20 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
     let mut ftp_taken = false;
     let mut sftp_taken = false;
     let accounts = json::list(root, "FTPAccountList");
+    // Each kind uploads with the account its own key points at. ShareX takes the first one when the index is absent
+    // or out of range.
+    let is_sftp = |key: &str| {
+        let index = json::number(root, key).filter(|index| *index >= 0.0 && (*index as usize) < accounts.len());
+        let index = index.map_or(0, |index| index as usize);
+        accounts
+            .get(index)
+            .and_then(|item| item.as_object())
+            .and_then(|object| json::text(object, "Protocol"))
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("SFTP"))
+    };
+    out.selections.sftp_image = is_sftp("FTPSelectedImage");
+    out.selections.sftp_text = is_sftp("FTPSelectedText");
+    out.selections.sftp_file = is_sftp("FTPSelectedFile");
     let selected = ["FTPSelectedImage", "FTPSelectedText", "FTPSelectedFile"]
         .iter()
         .find_map(|key| json::number(root, key))
@@ -155,12 +199,25 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
             account.values.insert("port".to_owned(), (port as u32).to_string());
         }
         set(&mut account, "username", json::text(object, "Username"));
-        set(&mut account, "directory", json::text(object, "SubFolderPath"));
-        set(&mut account, "url_base", json::text(object, "HttpHomePath"));
+        let folder = json::text(object, "SubFolderPath").map(|path| path.replace("%host", account.get("host")));
+        let link = ftp_link(object, account.get("host"), folder.as_deref().unwrap_or(""));
+        if json::flag(object, "HttpHomePathNoExtension") == Some(true) || link.contains('?') {
+            warnings.push(format!("the links of FTP account `{name}` are made another way in Laqta; check its URL base"));
+        }
+        set(&mut account, "directory", folder.as_deref());
+        set(&mut account, "url_base", Some(&link));
         if kind == HostKind::Sftp {
             set(&mut account, "key_path", json::text(object, "Keypath").or_else(|| json::text(object, "KeyPath")));
+            let passphrase = json::text(object, "Passphrase")
+                .and_then(|stored| reveal(stored, &format!("the key passphrase of SFTP account `{name}`"), warnings));
+            if let Some(plain) = passphrase {
+                out.secrets.push((account.secret_key("key_passphrase"), plain));
+            }
         } else {
             account.values.insert("tls".to_owned(), tls_mode(object, protocol).to_owned());
+            if json::flag(object, "IsActive") == Some(true) {
+                account.values.insert("active".to_owned(), "true".to_owned());
+            }
         }
         let password =
             json::text(object, "Password").and_then(|stored| reveal(stored, &format!("the password of FTP account `{name}`"), warnings));
@@ -169,6 +226,20 @@ fn read_ftp_accounts(root: &Object, out: &mut Uploaders, warnings: &mut Vec<Stri
         }
         out.hosts.push(account);
     }
+}
+
+/// What ShareX's links of an FTP account start with (`FTPAccount.GetUriPath`).
+fn ftp_link(object: &Object, host: &str, folder: &str) -> String {
+    let home = json::text(object, "HttpHomePath").map(|path| path.replace("%host", host)).filter(|path| !path.is_empty());
+    let home = home.unwrap_or_else(|| host.strip_prefix("ftp.").unwrap_or(host).to_owned());
+    // A whole link is no home path in ShareX; it says what is wanted all the same.
+    if home.is_empty() || home.contains("://") {
+        return home;
+    }
+    let scheme = json::text(object, "BrowserProtocol").unwrap_or("http").to_ascii_lowercase();
+    let folder = if json::flag(object, "HttpHomePathAutoAddSubFolderPath") == Some(false) { "" } else { folder.trim_matches('/') };
+    let slash = if folder.is_empty() { "" } else { "/" };
+    format!("{scheme}://{}{slash}{folder}", home.trim_end_matches('/'))
 }
 
 fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
@@ -182,7 +253,8 @@ fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
     set(&mut account, "endpoint", json::text(object, "Endpoint"));
     set(&mut account, "region", json::text(object, "Region"));
     set(&mut account, "bucket", bucket);
-    set(&mut account, "path_prefix", json::text(object, "ObjectPrefix"));
+    // ShareX's prefix is a folder. Laqta's goes before the name as written.
+    set(&mut account, "path_prefix", json::text(object, "ObjectPrefix").and_then(folder_prefix).as_deref());
     set(&mut account, "access_key_id", access_key);
     // ShareX uses the custom domain only while `UseCustomCNAME` is on. A file without the switch keeps the domain.
     if json::flag(object, "UseCustomCNAME") == Some(false) {
@@ -202,6 +274,100 @@ fn read_s3(object: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
         out.secrets.push((account.secret_key("secret_access_key"), plain));
     }
     out.hosts.push(account);
+}
+
+/// ShareX's own-cloud account. It needs a server and a user name.
+fn read_nextcloud(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(url), Some(username)) = (json::text(root, "OwnCloudHost"), json::text(root, "OwnCloudUsername")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::Nextcloud);
+    set(&mut account, "url", Some(url));
+    set(&mut account, "username", Some(username));
+    set(&mut account, "directory", json::text(root, "OwnCloudPath"));
+    if let Some(share) = json::flag(root, "OwnCloudCreateShare") {
+        account.values.insert("share".to_owned(), share.to_string());
+    }
+    if let Some(direct_link) = json::flag(root, "OwnCloudDirectLink") {
+        account.values.insert("direct_link".to_owned(), direct_link.to_string());
+    }
+    let password =
+        json::text(root, "OwnCloudPassword").and_then(|stored| reveal(stored, "the password of the Nextcloud account", warnings));
+    if let Some(plain) = password {
+        out.secrets.push((account.secret_key("app_password"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's e-mail account. It needs a sender, and ShareX's placeholder sender does not count.
+fn read_smtp(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let Some(from) = json::text(root, "EmailFrom").filter(|from| *from != "...@gmail.com") else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::Smtp);
+    set(&mut account, "host", json::text(root, "EmailSmtpServer"));
+    let port = json::number(root, "EmailSmtpPort").filter(|port| (1.0..=65535.0).contains(port)).map(|port| port as u32);
+    if let Some(port) = port {
+        account.values.insert("port".to_owned(), port.to_string());
+    }
+    // Port 465 is implicit TLS. Other ports use STARTTLS, which is the default.
+    if port == Some(465) {
+        account.values.insert("tls".to_owned(), "tls".to_owned());
+    }
+    set(&mut account, "username", Some(from));
+    set(&mut account, "from", Some(from));
+    set(&mut account, "to", json::text(root, "EmailAutomaticSendTo").or_else(|| json::text(root, "EmailLastTo")));
+    set(&mut account, "subject", json::text(root, "EmailDefaultSubject"));
+    let password = json::text(root, "EmailPassword").and_then(|stored| reveal(stored, "the password of the e-mail account", warnings));
+    if let Some(plain) = password {
+        out.secrets.push((account.secret_key("password"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's Azure Blob account. It needs a storage account and a container.
+fn read_azure_blob(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(name), Some(container)) = (json::text(root, "AzureStorageAccountName"), json::text(root, "AzureStorageContainer")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::AzureBlob);
+    set(&mut account, "account", Some(name));
+    set(&mut account, "container", Some(container));
+    set(&mut account, "path_prefix", json::text(root, "AzureStorageUploadPath").and_then(folder_prefix).as_deref());
+    set(&mut account, "public_url_base", json::text(root, "AzureStorageCustomDomain"));
+    let key = json::text(root, "AzureStorageAccountAccessKey")
+        .and_then(|stored| reveal(stored, "the account key of the Azure Blob account", warnings));
+    if let Some(plain) = key {
+        out.secrets.push((account.secret_key("account_key"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// ShareX's Backblaze B2 account. It needs a key ID and a bucket.
+fn read_backblaze_b2(root: &Object, out: &mut Uploaders, warnings: &mut Vec<String>) {
+    let (Some(key_id), Some(bucket)) = (json::text(root, "B2ApplicationKeyId"), json::text(root, "B2BucketName")) else {
+        return;
+    };
+    let mut account = HostAccount::new(HostKind::BackblazeB2);
+    set(&mut account, "key_id", Some(key_id));
+    set(&mut account, "bucket", Some(bucket));
+    set(&mut account, "path_prefix", json::text(root, "B2UploadPath").and_then(folder_prefix).as_deref());
+    // ShareX uses the custom URL only while `B2UseCustomUrl` is on.
+    if json::flag(root, "B2UseCustomUrl") == Some(true) {
+        set(&mut account, "public_url_base", json::text(root, "B2CustomUrl"));
+    }
+    let key =
+        json::text(root, "B2ApplicationKey").and_then(|stored| reveal(stored, "the application key of the Backblaze B2 account", warnings));
+    if let Some(plain) = key {
+        out.secrets.push((account.secret_key("application_key"), plain));
+    }
+    out.hosts.push(account);
+}
+
+/// A folder prefix as Laqta keeps it: the slashes trimmed, then one trailing slash. Blank stays absent.
+fn folder_prefix(prefix: &str) -> Option<String> {
+    let folder = prefix.trim_matches('/');
+    (!folder.is_empty()).then(|| format!("{folder}/"))
 }
 
 fn account(kind: HostKind, values: &[(&str, &str)]) -> HostAccount {

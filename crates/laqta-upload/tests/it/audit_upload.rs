@@ -11,6 +11,9 @@ use laqta_upload::registry::Registry;
 use laqta_upload::sxcu::{CustomUploader, Env, Input, SxcuError, build_request, parse_response};
 use serde_json::json;
 
+/// 2026-06-15 12:00 UTC.
+const NOW: i64 = 1_781_524_800;
+
 fn input(text: Option<&str>) -> Input<'_> {
     Input { file_name: "shot.png", data: b"PNG", mime: "image/png", text }
 }
@@ -18,7 +21,7 @@ fn input(text: Option<&str>) -> Input<'_> {
 fn build_with(file: &str, text: Option<&str>, prompt: &FakePrompt) -> Result<Request, SxcuError> {
     let uploader = CustomUploader::parse(file)?;
     let rng = CountingRng::default();
-    let env = Env { prompt, rng: &rng };
+    let env = Env { prompt, rng: &rng, now_unix: NOW };
     block_on(build_request(&uploader, &input(text), &env))
 }
 
@@ -30,7 +33,7 @@ fn read(file: &str, body: &str) -> Result<UploadResult, UploadError> {
     let uploader = CustomUploader::parse(file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: NOW };
     let response = Response { status: 200, url: "https://h/up".into(), headers: Vec::new(), body: body.as_bytes().to_vec() };
     block_on(parse_response(&uploader, &response, &input(None), &env))
 }
@@ -138,11 +141,35 @@ fn audit_bug_name_pattern_tokens_not_expanded_in_arguments() {
     assert_ne!(pairs[0].1, "%y", "ShareX expands %y to the year");
 }
 
+/// ShareX expands the name tokens in `Data` too.
+#[test]
+fn name_tokens_in_a_data_body_are_expanded() {
+    let file = json!({ "RequestURL": "https://h/up", "Body": "JSON", "Data": r#"{"year":"%y","text":"{input}"}"# }).to_string();
+    let Body::Bytes { data, .. } = build(&file, Some("at %y")).unwrap().body else { panic!("a JSON body") };
+    assert_eq!(String::from_utf8(data).unwrap(), r#"{"year":"2026","text":"at %y"}"#, "the input stays as it is");
+}
+
+/// ShareX puts `https://` before a request URL without a scheme.
+#[test]
+fn a_request_url_without_a_scheme_is_https() {
+    for (written, sent) in [
+        ("example.test/api", "https://example.test/api"),
+        ("example.test/api?back=http://b", "https://example.test/api?back=http://b"),
+        ("HTTP://example.test/api", "HTTP://example.test/api"),
+    ] {
+        assert_eq!(build(&json!({ "RequestURL": written }).to_string(), None).unwrap().url, sent);
+    }
+    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()), Arc::new(|| NOW));
+    let file =
+        json!({ "DestinationType": "ImageUploader", "RequestURL": "example.test/api", "Body": "MultipartFormData", "FileFormName": "f" });
+    assert_eq!(registry.add_custom(&file.to_string()).unwrap(), "custom:example.test");
+}
+
 /// ShareX omits `Name` from a `.sxcu` file when it equals the request URL's host name, and the
 /// host name then serves as the display name. Such files are common; Laqta refuses them.
 #[test]
 fn audit_bug_nameless_sxcu_is_rejected() {
-    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()), Arc::new(|| NOW));
     let file = json!({
         "Version": "17.0.0",
         "DestinationType": "ImageUploader",
@@ -159,7 +186,7 @@ fn audit_bug_nameless_sxcu_is_rejected() {
 /// it.
 #[test]
 fn audit_bug_url_sharing_sxcu_rejected() {
-    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()), Arc::new(|| NOW));
     let file =
         json!({ "Name": "MySharer", "DestinationType": "URLSharingService", "RequestURL": "https://s.example/?u={input}" }).to_string();
     registry.add_custom(&file).expect("URL sharing .sxcu files are a ShareX destination type");
@@ -168,7 +195,7 @@ fn audit_bug_url_sharing_sxcu_rejected() {
 /// An imported shortener or sharing service is listed for settings under its own name.
 #[test]
 fn custom_shorteners_and_sharers_are_listed() {
-    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()));
+    let mut registry = Registry::new(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()), Arc::new(|| NOW));
     let sharer = json!({ "Name": "MySharer", "DestinationType": "URLSharingService", "RequestURL": "https://s.example/?u={input}" });
     let short =
         json!({ "Name": "MyShort", "DestinationType": "URLShortener", "RequestURL": "https://t.example/?u={input}", "URL": "{response}" });
@@ -187,7 +214,7 @@ fn filename_is_url_encoded_in_the_request_and_result_urls() {
     let uploader = CustomUploader::parse(&file).unwrap();
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: NOW };
     let named = Input { file_name: "my shot&1.png", data: b"PNG", mime: "image/png", text: None };
     let request = block_on(build_request(&uploader, &named, &env)).unwrap();
     assert_eq!(request.url, "https://h/up/my%20shot%261.png?x=1");

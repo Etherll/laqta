@@ -10,6 +10,13 @@ use reqwest::multipart::{Form, Part as FormPart};
 
 use crate::{Body, HttpError, Method, Part, Progress, Request, Response};
 
+/// How long a request may take.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest an upload may take, whatever its size.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// The slowest upload that still finishes in time, in bytes a second.
+const SLOWEST_UPLOAD: u64 = 16 * 1024;
+
 /// Size of each chunk handed to the transport when a body reports progress.
 const CHUNK: usize = 64 * 1024;
 
@@ -17,8 +24,8 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
     let request_limit = request.max_response_bytes.unwrap_or(u64::MAX);
     let url = checked_url(&request.url, &request.query)?;
     let mut builder = client.request(reqwest_method(request.method), url.as_str());
-    if request.timeout_secs > 0 {
-        builder = builder.timeout(Duration::from_secs(request.timeout_secs));
+    if let Some(limit) = time_limit(&request) {
+        builder = builder.timeout(limit);
     }
 
     // The body's content type replaces any Content-Type the caller set, so the request never
@@ -31,8 +38,8 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
         builder = builder.header(name.as_str(), value.as_str());
     }
 
-    // Progress reported once the request has been sent: the total for a multipart body, whose
-    // encoded length reqwest does not expose.
+    // Progress reported once the request has been sent: a body with nothing to stream, or a form
+    // whose last part is text.
     let mut completion = None;
     builder = match request.body {
         Body::Empty => builder,
@@ -52,7 +59,7 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
         }
         Body::Form(pairs) => builder.header("content-type", "application/x-www-form-urlencoded").body(encode_form(&pairs)),
         Body::Multipart(parts) => {
-            let (form, total) = multipart_form(parts)?;
+            let (form, total) = multipart_form(parts, progress.as_ref())?;
             if let Some(report) = &progress {
                 report(0, Some(total));
                 completion = Some(total);
@@ -75,6 +82,21 @@ pub(crate) async fn execute(client: &Client, request: Request, progress: Option<
         .collect();
     let body = read_body(&mut response, request_limit).await?;
     Ok(Response { status, url, headers, body })
+}
+
+/// The time the whole exchange may take; `None` leaves the client's own limit. A body adds the time it
+/// takes on a slow line, so a long upload isn't cut off while its bytes still move.
+fn time_limit(request: &Request) -> Option<Duration> {
+    if request.timeout_secs > 0 {
+        return Some(Duration::from_secs(request.timeout_secs));
+    }
+    let sent = match &request.body {
+        Body::Empty | Body::Form(_) => 0,
+        Body::Bytes { data, .. } => data.len() as u64,
+        Body::Multipart(parts) => data_len(parts),
+    };
+    let extra = sent / SLOWEST_UPLOAD;
+    (extra > 0).then(|| DEFAULT_TIMEOUT.saturating_add(Duration::from_secs(extra)).min(MAX_TIMEOUT))
 }
 
 /// Reads a response body of at most `limit` bytes. A declared length over the limit fails before
@@ -129,6 +151,15 @@ fn describe(err: &reqwest::Error) -> String {
     text
 }
 
+/// The size of the parts' data, without the headers between them.
+fn data_len(parts: &[Part]) -> u64 {
+    let len = |part: &Part| match part {
+        Part::Text { value, .. } => value.len(),
+        Part::File { data, .. } => data.len(),
+    };
+    parts.iter().map(|part| len(part) as u64).sum()
+}
+
 fn checked_url(raw: &str, query: &[(String, String)]) -> Result<url::Url, HttpError> {
     let mut url = url::Url::parse(raw).map_err(|err| HttpError::Invalid(format!("{raw}: {err}")))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -147,6 +178,8 @@ fn reqwest_method(method: Method) -> reqwest::Method {
         Method::Put => reqwest::Method::PUT,
         Method::Patch => reqwest::Method::PATCH,
         Method::Delete => reqwest::Method::DELETE,
+        // An extension method of plain letters is always valid.
+        Method::MkCol => reqwest::Method::from_bytes(b"MKCOL").unwrap_or(reqwest::Method::PUT),
     }
 }
 
@@ -154,21 +187,31 @@ fn encode_form(pairs: &[(String, String)]) -> String {
     url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
 }
 
-fn multipart_form(parts: Vec<Part>) -> Result<(Form, u64), HttpError> {
+/// The form and the size of its parts' data. With `progress`, each file reports the form's data sent so far.
+fn multipart_form(parts: Vec<Part>, progress: Option<&Progress>) -> Result<(Form, u64), HttpError> {
     let mut form = Form::new();
-    let mut total = 0u64;
+    let total = data_len(&parts);
+    let mut before = 0u64;
     for part in parts {
         match part {
             Part::Text { name, value } => {
-                total += value.len() as u64;
+                before += value.len() as u64;
                 form = form.text(name, value);
             }
             Part::File { name, file_name, mime, data } => {
-                total += data.len() as u64;
-                let part = FormPart::bytes(data)
-                    .file_name(file_name)
-                    .mime_str(&mime)
-                    .map_err(|err| HttpError::Invalid(format!("content type {mime}: {err}")))?;
+                let len = data.len() as u64;
+                let part = match progress {
+                    Some(report) if len > 0 => {
+                        let report = Arc::clone(report);
+                        let start = before;
+                        let whole: Progress = Arc::new(move |sent, _| report(start + sent, Some(total)));
+                        FormPart::stream_with_length(streamed(data, whole), len)
+                    }
+                    _ => FormPart::bytes(data),
+                };
+                before += len;
+                let part =
+                    part.file_name(file_name).mime_str(&mime).map_err(|err| HttpError::Invalid(format!("content type {mime}: {err}")))?;
                 form = form.part(name, part);
             }
         }
@@ -233,6 +276,20 @@ mod tests {
             let mut response = client().get(url).send().await.map_err(map_error)?;
             read_body(&mut response, limit).await
         })
+    }
+
+    #[test]
+    fn a_large_body_gets_time_to_go_up() {
+        let mut request = Request::new(Method::Post, "https://h/");
+        assert_eq!(time_limit(&request), None);
+        request.body = Body::Bytes { data: vec![0; 1024], content_type: "image/png".into() };
+        assert_eq!(time_limit(&request), None, "a screenshot keeps the usual limit");
+        let recording = vec![0; 32 * 1024 * 1024];
+        request.body =
+            Body::Multipart(vec![Part::File { name: "f".into(), file_name: "r.mp4".into(), mime: "video/mp4".into(), data: recording }]);
+        assert_eq!(time_limit(&request), Some(Duration::from_secs(120 + 2048)));
+        request.timeout_secs = 15;
+        assert_eq!(time_limit(&request), Some(Duration::from_secs(15)), "the caller's own limit wins");
     }
 
     #[test]

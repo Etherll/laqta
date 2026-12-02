@@ -16,6 +16,7 @@ use laqta_app as t;
 use laqta_domain::{Bitmap, ImageFormat, PixelFormat};
 use laqta_ports::{ClipboardContent, ToolKind};
 
+use crate::presenters::tool_fields;
 use crate::runtime::UiState;
 use crate::widgets::{self, Pill};
 
@@ -211,11 +212,6 @@ fn spec(kind: ToolKind) -> Spec {
 
 use crate::gpu_image::render_image;
 
-fn decode_file(path: &Path, codecs: &laqta_imaging::Codecs) -> Result<Bitmap, String> {
-    let bytes = crate::presenters::output::read_file(path)?;
-    codecs.decode(&bytes).map_err(|e| e.to_string())
-}
-
 fn list(paths: &[PathBuf]) -> String {
     if paths.is_empty() {
         return "Nothing was written.".into();
@@ -271,6 +267,7 @@ pub(crate) fn open(kind: ToolKind, files: Vec<PathBuf>, cx: &mut App) {
 }
 
 struct ToolsWindow {
+    focus: gpui::FocusHandle,
     kind: ToolKind,
     files: Vec<PathBuf>,
     second: Option<PathBuf>,
@@ -281,9 +278,15 @@ struct ToolsWindow {
     /// radio, which can change after Run.
     output_choice: usize,
     image: Option<Arc<RenderImage>>,
+    /// The picture a tool made, for Copy image.
+    made: Option<Bitmap>,
     busy: bool,
+    /// Counts the runs: only the newest one's result is shown.
+    runs: u64,
     /// The output is a failure line, drawn in the danger colour.
     failed: bool,
+    /// What became of the last Copy image or Save, until the next result.
+    note: Option<SharedString>,
     colour_step: usize,
     /// Network monitor rows: (interface, received/s, sent/s, total received, total sent).
     net: Vec<(String, u64, u64, u64, u64)>,
@@ -294,7 +297,10 @@ impl ToolsWindow {
         let fields =
             spec(kind).fields.iter().map(|(_, default)| cx.new(|cx| InputState::new(window, cx).default_value(*default))).collect();
         let given = !files.is_empty();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = ToolsWindow {
+            focus,
             kind,
             files,
             second: None,
@@ -303,7 +309,10 @@ impl ToolsWindow {
             output: String::new(),
             output_choice: 0,
             image: None,
+            made: None,
             busy: false,
+            runs: 0,
+            note: None,
             failed: false,
             colour_step: 0,
             net: Vec::new(),
@@ -347,9 +356,15 @@ impl ToolsWindow {
                         this.second = paths.into_iter().next();
                     } else {
                         this.files = paths;
-                        if this.kind == ToolKind::ImageViewer {
-                            this.run(cx);
-                        }
+                    }
+                    // The result shown is the last choice's.
+                    this.output.clear();
+                    this.image = None;
+                    this.made = None;
+                    this.failed = false;
+                    this.note = None;
+                    if !second && this.kind == ToolKind::ImageViewer {
+                        this.run(cx);
                     }
                     cx.notify();
                 });
@@ -401,15 +416,18 @@ impl ToolsWindow {
 
     fn finish(&mut self, r: Result<(String, Option<Bitmap>), String>, cx: &mut Context<Self>) {
         self.busy = false;
+        self.note = None;
         self.failed = r.is_err();
         match r {
             Ok((text, image)) => {
                 self.output = text;
                 self.image = image.as_ref().and_then(render_image);
+                self.made = image.filter(|_| matches!(self.kind, ToolKind::QrCode | ToolKind::ImageComparer));
             }
             Err(e) => {
                 self.output = crate::presenters::notice::failure_line("The tool failed", &e.to_string());
                 self.image = None;
+                self.made = None;
             }
         }
         cx.notify();
@@ -418,7 +436,6 @@ impl ToolsWindow {
     fn run(&mut self, cx: &mut Context<Self>) {
         let services = cx.global::<UiState>().services.clone();
         let app = services.app.clone();
-        let codecs = services.codecs.clone();
         let kind = self.kind;
         let files = self.files.clone();
         let second = self.second.clone();
@@ -433,10 +450,10 @@ impl ToolsWindow {
                 ToolKind::ColorPicker => Job::Colour(f[0].clone()),
                 ToolKind::ImageViewer => Job::View(need(first, "an image")?),
                 ToolKind::ImageComparer => {
-                    Job::Compare(need(first, "an image")?, need(second, "the second image")?, self.num(0, "Tolerance", cx)?)
+                    Job::Compare(need(first, "an image")?, need(second, "the second image")?, tool_fields::tolerance(&f[0])?)
                 }
                 ToolKind::IconConverter => {
-                    let sizes: Vec<u32> = f[0].split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let sizes = tool_fields::icon_sizes(&f[0])?;
                     Job::Icon(need(first, "an image")?, sizes)
                 }
                 ToolKind::ImageCombiner => {
@@ -530,10 +547,16 @@ impl ToolsWindow {
         self.failed = false;
         self.output_choice = choice;
         cx.notify();
-        let task = cx.background_spawn(async move { job.run(&app, &codecs).await });
+        self.runs += 1;
+        let run = self.runs;
+        let task = cx.background_spawn(async move { job.run(&app).await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
-            let _ = this.update(cx, |this, cx| this.finish(r, cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.runs == run {
+                    this.finish(r, cx);
+                }
+            });
         })
         .detach();
     }
@@ -565,7 +588,7 @@ enum Job {
 }
 
 impl Job {
-    async fn run(self, app: &laqta_app::App, codecs: &laqta_imaging::Codecs) -> Result<(String, Option<Bitmap>), String> {
+    async fn run(self, app: &laqta_app::App) -> Result<(String, Option<Bitmap>), String> {
         use t::{ToolJob as J, ToolOutput as O};
         let text = |s: String| Ok((s, None));
         // One tool run through the app. `$out` names the output shape this job produces.
@@ -577,7 +600,6 @@ impl Job {
                 }
             };
         }
-        let done = |out: O| matches!(out, O::Done).then_some(()).ok_or("unexpected tool output");
         match self {
             Job::Colour(s) => {
                 let c = t::parse_color(&s).ok_or("not a color")?;
@@ -587,7 +609,7 @@ impl Job {
                 Ok(([f.hex, f.rgb, f.rgba, f.hsl, f.hsv, f.cmyk, f.decimal, f.linear].join("\n"), swatch))
             }
             Job::View(p) => {
-                let b = decode_file(&p, codecs)?;
+                let b = app.decode_file(p.clone()).await.map_err(|e| e.to_string())?;
                 Ok((format!("{} — {}×{}", p.display(), b.width(), b.height()), Some(b)))
             }
             Job::Compare(a, b, tol) => {
@@ -608,7 +630,7 @@ impl Job {
                 let o = if horizontal { Orientation::Horizontal } else { Orientation::Vertical };
                 let out = dir_of(&paths[0]).join("combined.png");
                 let out = run!(J::Combine { paths, orientation: o, align: Align::Start, spacing, out }, O::Path);
-                let img = decode_file(&out, codecs).ok();
+                let img = app.decode_file(out.clone()).await.ok();
                 Ok((format!("Wrote {}", out.display()), img))
             }
             Job::Split(p, rows, cols) => {
@@ -634,16 +656,12 @@ impl Job {
             Job::Video(p, ext, codec, width) => {
                 let out = with_suffix(&p, "-converted", Some(&ext));
                 let spec = laqta_ports::TranscodeSpec { codec: Some(codec), width, ..Default::default() };
-                done(app.run_tool(J::ConvertVideo { input: p, output: out.clone(), spec }).await.map_err(|e| e.to_string())?)?;
+                let out = run!(J::ConvertVideo { input: p, output: out, spec }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::Trim(p, start, dur) => {
                 let out = with_suffix(&p, "-trimmed", None);
-                done(
-                    app.run_tool(J::TrimVideo { input: p, output: out.clone(), start_secs: start, duration_secs: dur })
-                        .await
-                        .map_err(|e| e.to_string())?,
-                )?;
+                let out = run!(J::TrimVideo { input: p, output: out, start_secs: start, duration_secs: dur }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::VideoThumbs(p, n) => {
@@ -652,7 +670,7 @@ impl Job {
             }
             Job::Gif(p, fps, w) => {
                 let out = with_suffix(&p, "", Some("gif"));
-                done(app.run_tool(J::Gif { input: p, output: out.clone(), fps, width: w }).await.map_err(|e| e.to_string())?)?;
+                let out = run!(J::Gif { input: p, output: out, fps, width: w }, O::Path);
                 text(format!("Wrote {}", out.display()))
             }
             Job::QrMake(s) => {
@@ -805,6 +823,8 @@ impl Render for ToolsWindow {
         // The inputs sit in one card of settings-style rows: label and state on the left, the
         // control on the right.
         let mut inputs: Vec<gpui::AnyElement> = Vec::new();
+        // A file chosen during a run would show that run's result under the new file.
+        let wait: widgets::Enabled = if self.busy { Err("Wait for this to finish".into()) } else { Ok(()) };
         if sp.pick != Pick::Nothing {
             let (what, button) = pick_words(self.kind, sp.pick);
             let chosen = chosen_line(&self.files);
@@ -813,7 +833,15 @@ impl Render for ToolsWindow {
                     what,
                     Some(chosen),
                     widgets::Slot::Hug,
-                    widgets::pill("pick", button, Pill::Default, false, cx.listener(|this, _, _, cx| this.pick(false, cx)), cx),
+                    widgets::pill_with(
+                        "pick",
+                        button,
+                        Pill::Default,
+                        false,
+                        wait.clone(),
+                        cx.listener(|this, _, _, cx| this.pick(false, cx)),
+                        cx,
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -826,7 +854,15 @@ impl Render for ToolsWindow {
                     what,
                     Some(chosen),
                     widgets::Slot::Hug,
-                    widgets::pill("pick2", "Choose…", Pill::Default, false, cx.listener(|this, _, _, cx| this.pick(true, cx)), cx),
+                    widgets::pill_with(
+                        "pick2",
+                        "Choose…",
+                        Pill::Default,
+                        false,
+                        wait.clone(),
+                        cx.listener(|this, _, _, cx| this.pick(true, cx)),
+                        cx,
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -906,20 +942,58 @@ impl Render for ToolsWindow {
             actions.push(widgets::FooterAction::new("copy", "Copy result", Pill::Ghost, move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(out.clone()));
             }));
+            if let Some(image) = &self.made {
+                let image = image.clone();
+                actions.push(widgets::FooterAction::new(
+                    "copy-image",
+                    "Copy image",
+                    Pill::Default,
+                    cx.listener(move |_, _, _, cx| {
+                        let app = cx.global::<UiState>().services.app.clone();
+                        let image = image.clone();
+                        cx.spawn(async move |this, cx| {
+                            let said = match app.copy_image(image).await {
+                                Ok(()) => "Copied to the clipboard.".to_owned(),
+                                Err(e) => crate::presenters::notice::failure_line("Couldn't copy the image", &e.to_string()),
+                            };
+                            let _ = this.update(cx, |this, cx| {
+                                this.note = Some(said.into());
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }),
+                ));
+            }
             if self.kind == ToolKind::IndexFolder {
                 let out = self.output.clone();
                 let ext = ["txt", "html", "json", "xml"].get(self.output_choice).copied().unwrap_or("txt");
-                actions.push(widgets::FooterAction::new("save", "Save…", Pill::Default, move |_, _, cx| {
-                    let out = out.clone();
-                    cx.background_spawn(async move {
-                        if let Some(f) = rfd::AsyncFileDialog::new().set_file_name(format!("index.{ext}")).save_file().await
-                            && let Err(e) = crate::presenters::output::write_file(f.path(), out.as_bytes())
-                        {
-                            tracing::warn!("index not saved: {e}");
-                        }
-                    })
-                    .detach();
-                }));
+                actions.push(widgets::FooterAction::new(
+                    "save",
+                    "Save…",
+                    Pill::Default,
+                    cx.listener(move |_, _, _, cx| {
+                        let out = out.clone();
+                        let spawner = cx.global::<crate::runtime::UiState>().services.spawner.clone();
+                        let task = cx.background_spawn(async move {
+                            let file = rfd::AsyncFileDialog::new().set_file_name(format!("index.{ext}")).save_file().await?;
+                            let path = file.path().to_path_buf();
+                            let write = move || crate::presenters::output::write_file(&path, out.as_bytes());
+                            Some(match crate::runtime::blocking(&spawner, write).await {
+                                Ok(()) => format!("Saved to {}.", file.path().display()),
+                                Err(e) => crate::presenters::notice::failure_line("Couldn't save the index", &e.to_string()),
+                            })
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let Some(said) = task.await else { return };
+                            let _ = this.update(cx, |this, cx| {
+                                this.note = Some(said.into());
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }),
+                ));
             }
         }
         if self.kind == ToolKind::ColorPicker {
@@ -939,8 +1013,8 @@ impl Render for ToolsWindow {
             };
             actions.push(action);
         }
-        let note = self.busy.then(|| SharedString::from("Working…"));
-        let mut page = crate::chrome::rounded(widgets::page(cx), window)
+        let note = if self.busy { Some(SharedString::from("Working…")) } else { self.note.clone() };
+        let mut page = widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(title(self.kind)).flat())
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(body));
         if !actions.is_empty() {

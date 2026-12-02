@@ -1,7 +1,6 @@
 //! A tool's text result, beside the image it came from: OCR, image analysis, QR codes and the
 //! window inspector. The text is editable, so the user can fix a misread word before copying.
 
-use std::fs;
 use std::sync::Arc;
 
 use gpui::{
@@ -45,7 +44,10 @@ pub(crate) fn open(result: TextResult, cx: &mut App) {
         crate::runtime::dismiss_on_escape(window, cx);
         let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(result.text.clone()));
         let clip = result.copied.then(|| result.text.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let view = cx.new(|_| TextWindow {
+            focus,
             title: result.title,
             preview,
             editor,
@@ -63,6 +65,7 @@ pub(crate) fn open(result: TextResult, cx: &mut App) {
 }
 
 struct TextWindow {
+    focus: gpui::FocusHandle,
     title: String,
     preview: Option<Arc<RenderImage>>,
     editor: Entity<TextareaState>,
@@ -123,14 +126,15 @@ impl TextWindow {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        let dir = cx.global::<crate::runtime::UiState>().services.app.settings().screenshots_dir.clone();
+        let services = &cx.global::<crate::runtime::UiState>().services;
+        let (dir, spawner) = (services.app.settings().screenshots_dir.clone(), services.spawner.clone());
         cx.spawn(async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new().set_directory(&dir).set_file_name("Laqta_text.txt").save_file().await;
             let Some(file) = picked else { return };
             let path = file.path().to_path_buf();
-            // Off the UI thread: the write never blocks a frame.
+            // On the blocking pool: the write never blocks a frame.
             let written = text.clone();
-            let saved = cx.background_spawn(async move { fs::write(&path, text) }).await;
+            let saved = crate::runtime::blocking(&spawner, move || crate::presenters::output::write_file(&path, text.as_bytes())).await;
             let _ = this.update(cx, |this, cx| {
                 this.saved = saved.is_ok().then_some(written);
                 this.notice = Some(if saved.is_ok() { "Saved" } else { "Couldn't save the file" });
@@ -280,15 +284,20 @@ impl Render for TextWindow {
             (None, Some(_)) => "Edited since copying".into(),
             (None, None) => "Edit the text here before copying it".into(),
         };
-        let mut actions =
-            vec![widgets::FooterAction::new("text-save", "Save as .txt…", Pill::Ghost, cx.listener(|this, _, _, cx| this.save(cx)))];
+        let mut actions = Vec::new();
         if !empty {
+            actions.push(widgets::FooterAction::new(
+                "text-save",
+                "Save as .txt…",
+                Pill::Ghost,
+                cx.listener(|this, _, _, cx| this.save(cx)),
+            ));
             let label = if in_sync { "Copy again" } else { "Copy text" };
             actions.push(widgets::FooterAction::new("text-copy", label, Pill::Primary, cx.listener(|this, _, _, cx| this.copy(cx))));
         }
         let footer = widgets::footer(Some(note), actions, cx).flex_none();
 
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(self.title.clone()).flat())
             .child(body)
             .child(footer)

@@ -14,7 +14,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use laqta_domain::capture::RegionMouseAction;
 use laqta_domain::hotkey::KeyChord;
 use laqta_domain::settings::Theme;
-use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastPlacement, Workflow};
+use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastClickAction, ToastPlacement, Workflow};
 use laqta_domain::{Action, ImageFormat, Settings, WorkflowId};
 
 use crate::assets::IconName;
@@ -59,6 +59,15 @@ enum PathPick {
     Folder,
     /// A file, limited to these extensions when the list is not empty.
     File(&'static [&'static str]),
+}
+
+/// The text fields of one custom action.
+struct ActionInputs {
+    name: Entity<InputState>,
+    program: Entity<InputState>,
+    args: Entity<InputState>,
+    output: Entity<InputState>,
+    extensions: Entity<InputState>,
 }
 
 /// Sound files the platform's player takes: Windows plays only WAV.
@@ -113,6 +122,8 @@ struct SettingsWindow {
     draft: Settings,
     /// The saved settings the draft started from, so a save keeps what other windows wrote since.
     opened: Settings,
+    /// The typed keys and passwords that are in the secret store.
+    stored: std::collections::HashSet<(String, String)>,
     /// What a reset made the window's own since the last save.
     claimed: settings_reset::Claimed,
     /// First-run settings for this OS: what "Reset to default" goes back to.
@@ -132,6 +143,10 @@ struct SettingsWindow {
     thumb_h: Entity<InputState>,
     delay: Entity<InputState>,
     toast_ms: Entity<InputState>,
+    toast_fade: Entity<InputState>,
+    thumb_suffix: Entity<InputState>,
+    magnifier_pixels: Entity<InputState>,
+    min_size: Entity<InputState>,
     custom_region: Entity<InputState>,
     window_title: Entity<InputState>,
     sound_capture: Entity<InputState>,
@@ -140,13 +155,17 @@ struct SettingsWindow {
     workflows: Vec<WorkflowInputs>,
     clipboard_format: Entity<InputState>,
     retries: Entity<InputState>,
+    large_file: Entity<InputState>,
     hosts: Vec<Vec<(&'static str, bool, Entity<InputState>)>>,
     rec: RecordingInputs,
     auto_interval: Entity<InputState>,
     auto_count: Entity<InputState>,
     scroll: [Entity<InputState>; 6],
+    beautify: [Entity<InputState>; 6],
     /// Per watch folder: folder and filter inputs, parallel to `draft.watch_folders`.
     watch: Vec<(Entity<InputState>, Entity<InputState>)>,
+    /// Per custom action: its inputs, parallel to `draft.actions`.
+    actions: Vec<ActionInputs>,
     ai: ai::AiState,
     custom_name: Entity<InputState>,
     /// Analyzer base URL, model, prompt, key; remove.bg key (keys go to the secret store on save).
@@ -175,6 +194,10 @@ struct SettingsWindow {
     index: Option<Vec<crate::presenters::settings_search::Entry>>,
     /// The row a search result opened, drawn highlighted until the page changes.
     highlight: Option<(String, SharedString)>,
+    /// Set until the opened result's row has been scrolled to.
+    reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The scroll position, and the page it belongs to (none for the search results).
+    scrolled: (Option<Page>, gpui::ScrollHandle),
 }
 
 struct RecordingInputs {
@@ -223,6 +246,16 @@ impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.global::<UiState>().services.app.settings();
         let mut this = Self::build(draft, window, cx);
+        crate::close_guard::install(Self::close_guard, window, cx);
+        // Nor must a window left mid-recording: the keys pressed now are meant for another app.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording.take().is_some() {
+                this.rec_error = None;
+                this.sync_key_hook(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         // A window closed mid-recording must not leave the global shortcuts off.
         cx.on_release(|_, cx| (cx.global::<UiState>().services.hold_hotkeys)(false)).detach();
         this.refresh_models(cx);
@@ -241,8 +274,10 @@ impl SettingsWindow {
             (input(&x.jpeg_quality), input(&x.auto_jpeg), input(&x.thumb_w), input(&x.thumb_h));
         let (delay, toast_ms, custom_region, window_title) =
             (input(&x.delay), input(&x.toast_ms), input(&x.custom_region), input(&x.window_title));
+        let (toast_fade, thumb_suffix, magnifier_pixels, min_size) =
+            (input(&x.toast_fade), input(&x.thumb_suffix), input(&x.magnifier_pixels), input(&x.min_size));
         let (sound_capture, sound_task, sound_error) = (input(&x.sound_capture), input(&x.sound_task), input(&x.sound_error));
-        let (clipboard_format, retries) = (input(&x.clipboard_format), input(&x.retries));
+        let (clipboard_format, retries, large_file) = (input(&x.clipboard_format), input(&x.retries), input(&x.large_file));
         let rec = RecordingInputs {
             fps: input(&x.rec_fps),
             gif_fps: input(&x.rec_gif_fps),
@@ -262,6 +297,7 @@ impl SettingsWindow {
         };
         let (auto_interval, auto_count) = (input(&x.auto_interval), input(&x.auto_count));
         let scroll = [0, 1, 2, 3, 4, 5].map(|i| input(&x.scroll[i]));
+        let beautify = [0, 1, 2, 3, 4, 5].map(|i| input(&x.beautify[i]));
         let analyzer = [0, 1, 2].map(|i| input(&x.cloud[i]));
         let custom_name = text_input("My model", window, cx);
         let mut this = SettingsWindow {
@@ -275,6 +311,10 @@ impl SettingsWindow {
             thumb_h,
             delay,
             toast_ms,
+            toast_fade,
+            thumb_suffix,
+            magnifier_pixels,
+            min_size,
             custom_region,
             window_title,
             sound_capture,
@@ -283,6 +323,7 @@ impl SettingsWindow {
             workflows: Vec::new(),
             clipboard_format,
             retries,
+            large_file,
             hosts: Vec::new(),
             update: None,
             focus: cx.focus_handle(),
@@ -295,11 +336,15 @@ impl SettingsWindow {
             query: String::new(),
             index: None,
             highlight: None,
+            reveal: std::rc::Rc::default(),
+            scrolled: (None, gpui::ScrollHandle::new()),
             rec,
             auto_interval,
             auto_count,
             scroll,
+            beautify,
             watch: Vec::new(),
+            actions: Vec::new(),
             // Filled by `refresh_models`: building the rows parses the catalog and checks files.
             ai: ai::AiState::default(),
             custom_name,
@@ -311,6 +356,7 @@ impl SettingsWindow {
             },
             default_texts: InputTexts::of(&defaults),
             opened: draft.clone(),
+            stored: Default::default(),
             claimed: settings_reset::Claimed::default(),
             draft,
             defaults,
@@ -322,6 +368,11 @@ impl SettingsWindow {
         this.rebuild_workflow_inputs(window, cx);
         this.rebuild_host_inputs(window, cx);
         this.rebuild_watch_inputs(window, cx);
+        this.rebuild_action_inputs(window, cx);
+        // As the fields show it, so a field's own way of writing a value is no edit.
+        if let Ok(shown) = this.filled(cx) {
+            this.opened = shown;
+        }
         this
     }
 
@@ -391,7 +442,8 @@ impl SettingsWindow {
     /// Stores the typed text before inputs are rebuilt from the draft. On a refused field it says what
     /// to fix and returns false, so the rebuild does not throw the typed text away.
     fn collect_before_rebuild(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.collect(cx) {
+        // Typed keys stay in their inputs (a host rebuild carries them over) until Save stores them.
+        match self.collect_with(cx, false) {
             Ok(()) => true,
             Err(e) => {
                 self.say((false, crate::presenters::notice::failure_line("Fix this first", &e)), cx);
@@ -415,6 +467,10 @@ impl SettingsWindow {
             thumb_h: v(&self.thumb_h),
             delay: v(&self.delay),
             toast_ms: v(&self.toast_ms),
+            toast_fade: v(&self.toast_fade),
+            thumb_suffix: v(&self.thumb_suffix),
+            magnifier_pixels: v(&self.magnifier_pixels),
+            min_size: v(&self.min_size),
             custom_region: v(&self.custom_region),
             window_title: v(&self.window_title),
             sound_capture: v(&self.sound_capture),
@@ -422,6 +478,7 @@ impl SettingsWindow {
             sound_error: v(&self.sound_error),
             clipboard_format: v(&self.clipboard_format),
             retries: v(&self.retries),
+            large_file: v(&self.large_file),
             rec_fps: v(&self.rec.fps),
             rec_gif_fps: v(&self.rec.gif_fps),
             rec_gif_max_width: v(&self.rec.gif_max_width),
@@ -440,6 +497,7 @@ impl SettingsWindow {
             auto_interval: v(&self.auto_interval),
             auto_count: v(&self.auto_count),
             scroll: self.scroll.each_ref().map(v),
+            beautify: self.beautify.each_ref().map(v),
             cloud: [v(&self.cloud[0]), v(&self.cloud[1]), v(&self.cloud[2])],
         }
     }
@@ -447,35 +505,51 @@ impl SettingsWindow {
     /// Reads every input into the draft. With `store_secrets`, typed keys and passwords also go to
     /// the keyring (they are never part of the draft).
     fn collect_with(&mut self, cx: &App, store_secrets: bool) -> Result<(), String> {
-        settings_form::apply(&self.texts(cx), &mut self.draft).map_err(|e| e.to_string())?;
-        {
+        let draft = self.filled(cx)?;
+        if store_secrets {
             let secrets = cx.global::<UiState>().services.secrets.clone();
-            for (input, key) in [(&self.cloud[3], "cloud:analyzer"), (&self.cloud[4], "cloud:remove.bg")] {
-                let v = Self::value(input, cx);
-                if store_secrets && !v.is_empty() {
-                    secrets.set(key, &v).map_err(|e| format!("Couldn't store the key: {e}"))?;
-                }
+            for (name, key, v) in self.typed_secrets(cx) {
+                secrets.set(&key, &v).map_err(|e| format!("Couldn't store the {name}: {e}"))?;
+                self.stored.insert((key, v));
             }
         }
-        for (folder, (dir, filter)) in self.draft.watch_folders.iter_mut().zip(&self.watch) {
+        self.draft = draft;
+        Ok(())
+    }
+
+    /// The keys and passwords typed: what each is called, where it is kept and its text.
+    fn typed_secrets(&self, cx: &App) -> Vec<(&'static str, String, String)> {
+        let cloud = [(&self.cloud[3], "cloud:analyzer"), (&self.cloud[4], "cloud:remove.bg")];
+        let cloud = cloud.into_iter().map(|(input, key)| ("key", key.to_owned(), Self::value(input, cx)));
+        let hosts = self.draft.hosts.iter().zip(&self.hosts).flat_map(|(account, inputs)| {
+            let secret = inputs.iter().filter(|(_, secret, _)| *secret);
+            secret.map(|(key, _, input)| (*key, account.secret_key(key), Self::value(input, cx)))
+        });
+        cloud.chain(hosts).filter(|(_, _, v)| !v.is_empty()).collect()
+    }
+
+    /// The draft with the text of every field in it.
+    fn filled(&self, cx: &App) -> Result<Settings, String> {
+        let mut draft = self.draft.clone();
+        settings_form::apply(&self.texts(cx), &mut draft).map_err(|e| e.to_string())?;
+        for (folder, (dir, filter)) in draft.watch_folders.iter_mut().zip(&self.watch) {
             folder.folder = Self::value(dir, cx).into();
             let f = Self::value(filter, cx);
             folder.filter = if f.is_empty() { "*".into() } else { f };
         }
-        let secrets = cx.global::<UiState>().services.secrets.clone();
-        for (account, inputs) in self.draft.hosts.iter_mut().zip(&self.hosts) {
-            for (key, secret, input) in inputs {
-                let v = Self::value(input, cx);
-                if *secret {
-                    if store_secrets && !v.is_empty() {
-                        secrets.set(&account.secret_key(key), &v).map_err(|e| format!("Couldn't store the {key}: {e}"))?;
-                    }
-                } else {
-                    account.values.insert(key.to_string(), v);
-                }
+        for (action, inputs) in draft.actions.iter_mut().zip(&self.actions) {
+            action.name = Self::value(&inputs.name, cx);
+            action.program = Self::value(&inputs.program, cx).into();
+            action.args = Self::value(&inputs.args, cx);
+            action.output_extension = Self::value(&inputs.output, cx);
+            action.extensions = present::extensions(&Self::value(&inputs.extensions, cx));
+        }
+        for (account, inputs) in draft.hosts.iter_mut().zip(&self.hosts) {
+            for (key, _, input) in inputs.iter().filter(|(_, secret, _)| !secret) {
+                account.values.insert(key.to_string(), Self::value(input, cx));
             }
         }
-        for (w, inputs) in self.draft.workflows.iter_mut().zip(&self.workflows) {
+        for (w, inputs) in draft.workflows.iter_mut().zip(&self.workflows) {
             w.name = Self::value(&inputs.name, cx);
             let hk = Self::value(&inputs.hotkey, cx);
             w.hotkey = if hk.is_empty() {
@@ -484,10 +558,32 @@ impl SettingsWindow {
                 Some(hk.parse::<KeyChord>().map_err(|e| format!("Shortcut “{hk}” for {}: {e}", w.name))?)
             };
         }
-        Ok(())
+        Ok(draft)
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn unsaved(&self, cx: &App) -> bool {
+        let Ok(draft) = self.filled(cx) else { return true };
+        let live = cx.global::<UiState>().services.app.settings();
+        settings_reset::unsaved(&draft, &self.opened, &live)
+            || self.typed_secrets(cx).into_iter().any(|(_, key, v)| !self.stored.contains(&(key, v)))
+    }
+
+    fn close_guard() -> crate::close_guard::Guard<Self> {
+        crate::close_guard::Guard {
+            dirty: Self::unsaved,
+            message: |_| "Save changes to the settings?",
+            detail: |_| "Your changes are lost if you don't save them.",
+            keep: |_| "Save",
+            on_keep: |this, window, cx| {
+                if this.save(cx) {
+                    crate::close_guard::close(window.window_handle(), cx);
+                }
+            },
+        }
+    }
+
+    /// Saves the draft. False when it was not saved; the footer says why.
+    fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let said = match self.collect(cx) {
             Err(e) => (false, e),
             Ok(()) => {
@@ -509,8 +605,10 @@ impl SettingsWindow {
                 }
             }
         };
+        let saved = said.0;
         self.say(said, cx);
         cx.notify();
+        saved
     }
 
     /// Applies and saves the theme at once: a choice that waits for Save looks broken.
@@ -617,7 +715,22 @@ impl SettingsWindow {
         self.query.clear();
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.highlight = Some((section, label.into()));
+        self.reveal.set(true);
         cx.notify();
+    }
+
+    /// Scrolls the page once to the row a search result opened, when that row is out of sight.
+    fn reveal_row(&self) -> widgets::Reveal {
+        let (pending, scroll) = (self.reveal.clone(), self.scrolled.1.clone());
+        std::rc::Rc::new(move |row, window| {
+            let view = scroll.bounds();
+            if !pending.take() || (row.top() >= view.top() && row.bottom() <= view.bottom()) {
+                return;
+            }
+            let at = scroll.offset();
+            scroll.set_offset(gpui::point(at.x, at.y - (row.top() - view.top() - view.size.height / 3.)));
+            window.on_next_frame(|window, _| window.refresh());
+        })
     }
 
     /// One page's body.
@@ -633,6 +746,7 @@ impl SettingsWindow {
                     |this, f, on| this.draft.defaults.after_capture.set(f, on),
                     cx,
                 )
+                .child(self.custom_actions(cx))
             }
             Page::Image => self.image(cx),
             Page::Naming => self.naming(cx),
@@ -750,9 +864,11 @@ impl SettingsWindow {
         fresh.search = self.search.clone();
         fresh.query = std::mem::take(&mut self.query);
         fresh.highlight = self.highlight.take();
+        fresh.scrolled = self.scrolled.clone();
         // What the window opened with, and what a reset claimed, outlive the rebuild: Save compares
         // against them.
         fresh.opened = std::mem::take(&mut self.opened);
+        fresh.stored = std::mem::take(&mut self.stored);
         fresh.claimed = self.claimed;
         *self = fresh;
         // A reset mid-recording ends the recording: let the global hotkeys run again.
@@ -1081,6 +1197,7 @@ impl SettingsWindow {
                 self.opt(label, on, move |this| this.draft.defaults.general.toast.placement = p, cx)
             })
             .collect();
+        let toast = self.draft.defaults.general.toast.clone();
         let update_note = self.update.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| "Laqta checks GitHub for a newer version.".into());
         page()
             .child(
@@ -1137,12 +1254,42 @@ impl SettingsWindow {
                         |d| &d.toast_ms,
                         cx,
                     ))
+                    .child(self.input_row(
+                        "toast-fade-reset",
+                        "Fade out over",
+                        Some("Milliseconds. 0 closes it at once."),
+                        Slot::Number,
+                        &self.toast_fade,
+                        |d| &d.toast_fade,
+                        cx,
+                    ))
                     .child(widgets::row_full(
                         "Position",
                         None::<&str>,
                         Slot::Hug,
                         placement_reset,
                         widgets::choice("toast-pos", placement, cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Click",
+                        Some("What a click on the notification does."),
+                        Slot::Field,
+                        widgets::dropdown("toast-lc", self.toast_actions(toast.left_click, |t, a| t.left_click = a, cx), cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Right-click",
+                        None::<&str>,
+                        Slot::Field,
+                        widgets::dropdown("toast-rc", self.toast_actions(toast.right_click, |t, a| t.right_click = a, cx), cx),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Middle-click",
+                        None::<&str>,
+                        Slot::Field,
+                        widgets::dropdown("toast-mc", self.toast_actions(toast.middle_click, |t, a| t.middle_click = a, cx), cx),
                         cx,
                     )),
             )
@@ -1162,6 +1309,14 @@ impl SettingsWindow {
                         None,
                         |s| s.defaults.general.play_sound_after_task,
                         |this, v| this.draft.defaults.general.play_sound_after_task = v,
+                        cx,
+                    ))
+                    .child(self.sw(
+                        "snd-upload",
+                        "Play a sound after an upload",
+                        None,
+                        |s| s.defaults.general.play_sound_after_upload,
+                        |this, v| this.draft.defaults.general.play_sound_after_upload = v,
                         cx,
                     ))
                     .child(self.path_row(
@@ -1192,7 +1347,18 @@ impl SettingsWindow {
                         cx,
                     )),
             )
-            .child(widgets::section("Updates", cx).child(widgets::action_row("Updates", Some(update_note), self.updates_row(cx), cx)))
+            .child(
+                widgets::section("Updates", cx).child(widgets::action_row("Updates", Some(update_note), self.updates_row(cx), cx)).child(
+                    self.sw(
+                        "check-updates",
+                        "Check for updates every day",
+                        Some("Laqta asks GitHub and shows a notification when there is a newer version."),
+                        |s| s.check_updates,
+                        |this, v| this.draft.check_updates = v,
+                        cx,
+                    ),
+                ),
+            )
     }
     fn updates_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut row = div().flex().items_center().gap(space::S2).child(widgets::pill(
@@ -1231,11 +1397,23 @@ impl SettingsWindow {
                 Pill::Primary,
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.update = Some(("Downloading the update…".into(), false));
+                    this.update = Some((present::downloading(0, None), false));
                     cx.notify();
                     let install = cx.global::<UiState>().services.install_update.clone();
-                    let task = cx.background_spawn(async move { install().await });
+                    let (received, mut reports) = futures_channel::mpsc::unbounded();
+                    let progress = std::sync::Arc::new(move |done, total| drop(received.unbounded_send((done, total))));
+                    let task = cx.background_spawn(async move { install(progress).await });
                     cx.spawn(async move |this, cx| {
+                        use futures_lite::StreamExt as _;
+                        while let Some((done, total)) = reports.next().await {
+                            let line = present::downloading(done, total);
+                            let _ = this.update(cx, |this, cx| {
+                                if this.update.as_ref().is_none_or(|(shown, _)| *shown != line) {
+                                    this.update = Some((line, false));
+                                    cx.notify();
+                                }
+                            });
+                        }
                         let r = task.await;
                         let _ = this.update(cx, |this, cx| {
                             if let Err(e) = r {
@@ -1284,6 +1462,127 @@ impl SettingsWindow {
             .iter()
             .map(|f| (text_input(f.folder.display().to_string(), window, cx), text_input(f.filter.clone(), window, cx)))
             .collect();
+    }
+
+    fn rebuild_action_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self.draft.actions.clone();
+        self.actions = actions
+            .iter()
+            .map(|a| ActionInputs {
+                name: text_input(a.name.clone(), window, cx),
+                program: text_input(a.program.display().to_string(), window, cx),
+                args: text_input(a.args.clone(), window, cx),
+                output: text_input(a.output_extension.clone(), window, cx),
+                extensions: text_input(a.extensions.join(", "), window, cx),
+            })
+            .collect();
+    }
+
+    /// The programs "Run custom actions" runs, in their order.
+    fn custom_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut list = div().flex().flex_col().gap(space::S3);
+        for (i, (action, inputs)) in self.draft.actions.iter().zip(&self.actions).enumerate() {
+            list = list.child(
+                entity_card(cx)
+                    .child(widgets::row_with("Name", None::<&str>, Slot::Field, Input::new(&inputs.name), cx))
+                    .child(self.path_row(format!("ca-browse-{i}"), "Program", None, &inputs.program, PathPick::File(&[]), None, cx))
+                    .child(widgets::row_with(
+                        "Arguments",
+                        Some("%input is the saved file, %output the file the program makes."),
+                        Slot::Field,
+                        Input::new(&inputs.args),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Output extension",
+                        Some("Such as webp. Empty when the program changes the saved file itself."),
+                        Slot::Number,
+                        Input::new(&inputs.output),
+                        cx,
+                    ))
+                    .child(widgets::row_with(
+                        "Only for",
+                        Some("Extensions such as png, jpg. Empty for every file."),
+                        Slot::Field,
+                        Input::new(&inputs.extensions),
+                        cx,
+                    ))
+                    .child(self.sw_dyn(
+                        format!("ca-on-{i}"),
+                        "Run this action",
+                        action.enabled,
+                        // A click that lands as the list shrinks finds no action and does nothing.
+                        move |this, v| {
+                            if let Some(action) = this.draft.actions.get_mut(i) {
+                                action.enabled = v;
+                            }
+                        },
+                        cx,
+                    ))
+                    .when(cfg!(windows), |card| {
+                        card.child(self.sw_dyn(
+                            format!("ca-hidden-{i}"),
+                            "Hide its window",
+                            action.hidden,
+                            move |this, v| {
+                                if let Some(action) = this.draft.actions.get_mut(i) {
+                                    action.hidden = v;
+                                }
+                            },
+                            cx,
+                        ))
+                    })
+                    .child(div().flex().justify_end().child(widgets::pill(
+                        SharedString::from(format!("ca-rm-{i}")),
+                        "Remove action",
+                        Pill::Ghost,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            if !this.collect_before_rebuild(cx) {
+                                return;
+                            }
+                            if i < this.draft.actions.len() {
+                                this.draft.actions.remove(i);
+                            }
+                            this.rebuild_action_inputs(window, cx);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))),
+            );
+        }
+        let add = widgets::pill(
+            "ca-add",
+            "Add action…",
+            Pill::Default,
+            false,
+            cx.listener(|_this, _, _, cx| {
+                let prompt = cx.global::<UiState>().services.prompt.clone();
+                let task = cx.background_spawn(async move { prompt.pick_file("Choose a program", &[]).await });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(program) = task.await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if !this.collect_before_rebuild(cx) {
+                                return;
+                            }
+                            this.draft.actions.push(present::new_action(program));
+                            this.rebuild_action_inputs(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }),
+            cx,
+        )
+        .debug_selector(|| "ca-add".into());
+        widgets::section("Custom actions", cx)
+            .child(
+                widgets::muted(format!("Programs that “{}” runs on a saved capture, in this order.", present::run_actions_label()), cx)
+                    .pb(space::S2),
+            )
+            .child(list)
+            .child(div().pt(space::S3).child(add))
     }
 
     fn recording(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1875,7 +2174,12 @@ impl SettingsWindow {
             .into_iter()
             .map(|(m, l)| {
                 let on = self.draft.defaults.capture.scrolling.method == m;
-                self.opt(l, on, move |this| this.draft.defaults.capture.scrolling.method = m, cx)
+                self.opt(
+                    crate::i18n::t(&format!("ScrollMethod_{m:?}"), l),
+                    on,
+                    move |this| this.draft.defaults.capture.scrolling.method = m,
+                    cx,
+                )
             })
             .collect();
         let toggle = widgets::pill(
@@ -1884,15 +2188,16 @@ impl SettingsWindow {
             if running { Pill::Default } else { Pill::Primary },
             false,
             cx.listener(move |this, _, _, cx| {
-                if !running {
-                    this.save(cx);
+                if !running && !this.save(cx) {
+                    return;
                 }
                 let services = cx.global::<UiState>().services.clone();
                 (services.dispatch)(if running { Action::StopAutoCapture } else { Action::StartAutoCapture });
                 cx.notify();
             }),
             cx,
-        );
+        )
+        .debug_selector(|| "auto-toggle".into());
         let mut watch = div().flex().flex_col().gap(space::S3);
         for (i, (folder, (dir, filter))) in self.draft.watch_folders.iter().zip(&self.watch).enumerate() {
             watch = watch.child(
@@ -1993,13 +2298,7 @@ impl SettingsWindow {
                     ))
                     .child(widgets::action_row(
                         if running { "Timed capture is running" } else { "Timed capture is off" },
-                        Some(if running && cfg!(target_os = "macos") {
-                            "Stop it here, from the menu bar or with its shortcut."
-                        } else if running {
-                            "Stop it here, from the tray or with its shortcut."
-                        } else {
-                            "Start saves these settings first."
-                        }),
+                        Some(if running { "Stop it here or with its shortcut." } else { "Start saves these settings first." }),
                         toggle,
                         cx,
                     )),
@@ -2088,7 +2387,7 @@ impl SettingsWindow {
     fn sw_dyn(
         &self,
         id: String,
-        label: &'static str,
+        label: impl Into<SharedString>,
         on: bool,
         set: impl Fn(&mut Self, bool) + 'static,
         cx: &mut Context<Self>,
@@ -2151,7 +2450,11 @@ impl SettingsWindow {
         let file_manager = match shell {
             Ok(installed) => widgets::action_row(
                 "“Upload with Laqta” menu item",
-                Some("Adds it to the file manager's right-click menu and to Send To. Applies now."),
+                Some(if cfg!(windows) {
+                    "Adds it to the file manager's right-click menu and to Send To. Applies now."
+                } else {
+                    "Adds it to the file manager's right-click menu. Applies now."
+                }),
                 widgets::pill(
                     "shell-toggle",
                     if installed { "Remove" } else { "Add" },
@@ -2259,7 +2562,7 @@ impl SettingsWindow {
                     ))
                     .child(widgets::action_row(
                         "ShareX history only",
-                        Some("The capture history file (History.json)."),
+                        Some("The capture history file (History.db, or History.json of older versions)."),
                         widgets::pill("sharex-history", "Choose file…", Pill::Default, false, cx.listener(|this, _, _, cx| this.import_sharex(cx)), cx),
                         cx,
                     )),
@@ -2285,7 +2588,8 @@ impl SettingsWindow {
                 rfd::AsyncFileDialog::new().add_filter("ShareX backup", &["sxb"]).pick_file().await
             };
             let Some(path) = picked else { return Ok(None) };
-            (services.import_sharex)(path.path().to_path_buf()).map(Some)
+            let (import, path) = (services.import_sharex.clone(), path.path().to_path_buf());
+            crate::runtime::blocking(&services.spawner, move || import(path).map(Some)).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -2296,6 +2600,7 @@ impl SettingsWindow {
                     this.claimed = settings_reset::Claimed::default();
                     // The inputs hold the old text until rebuilt, and the next Save would write it back.
                     this.reload_inputs(window, cx);
+                    this.opened = this.filled(cx).unwrap_or_else(|_| this.draft.clone());
                     this.report(Ok(summary), cx);
                 }
                 Ok(None) => {}
@@ -2306,6 +2611,8 @@ impl SettingsWindow {
     }
 
     fn rebuild_host_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed but not saved yet, by where they would be kept: they stay with their account.
+        let typed: std::collections::HashMap<String, String> = self.typed_secrets(cx).into_iter().map(|(_, key, v)| (key, v)).collect();
         let accounts = self.draft.hosts.clone();
         self.hosts = accounts
             .iter()
@@ -2314,7 +2621,8 @@ impl SettingsWindow {
                     .fields()
                     .iter()
                     .map(|f| {
-                        let v = if f.secret { String::new() } else { a.get(f.key).to_string() };
+                        let v =
+                            if f.secret { typed.get(&a.secret_key(f.key)).cloned().unwrap_or_default() } else { a.get(f.key).to_string() };
                         let input = cx.new(|cx| {
                             let st = InputState::new(window, cx).default_value(v);
                             if f.secret { st.placeholder("(stored in the system keyring; type to replace)") } else { st }
@@ -2408,6 +2716,15 @@ impl SettingsWindow {
                 &self.retries,
                 |d| &d.retries,
                 cx,
+            ))
+            .child(self.input_row(
+                "large-file-reset",
+                "Ask before uploading more than",
+                Some("Megabytes. Leave empty to never ask."),
+                Slot::Number,
+                &self.large_file,
+                |d| &d.large_file,
+                cx,
             ));
         let mut accounts = widgets::section("Accounts", cx);
         if self.draft.hosts.is_empty() {
@@ -2421,34 +2738,44 @@ impl SettingsWindow {
                     .items_center()
                     .pb(space::S1)
                     .child(div().flex_1().text_size(text::BODY).font_weight(FontWeight::MEDIUM).child(account.kind.label()))
-                    .child(widgets::pill(
-                        SharedString::from(format!("host-rm-{i}")),
-                        "Remove",
-                        Pill::Ghost,
-                        true,
-                        cx.listener(move |this, _, window, cx| {
-                            if i < this.draft.hosts.len() {
-                                this.draft.hosts.remove(i);
-                                this.rebuild_host_inputs(window, cx);
-                            }
-                            cx.notify();
-                        }),
-                        cx,
-                    )),
+                    .child(
+                        widgets::pill(
+                            SharedString::from(format!("host-rm-{i}")),
+                            "Remove",
+                            Pill::Ghost,
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                if i < this.draft.hosts.len() && this.collect_before_rebuild(cx) {
+                                    this.draft.hosts.remove(i);
+                                    // Its inputs go with it, so the keys typed in the others stay with their own account.
+                                    if i < this.hosts.len() {
+                                        this.hosts.remove(i);
+                                    }
+                                    this.rebuild_host_inputs(window, cx);
+                                }
+                                cx.notify();
+                            }),
+                            cx,
+                        )
+                        .debug_selector(move || format!("host-rm-{i}")),
+                    ),
             );
-            for ((_key, _secret, input), field) in inputs.iter().zip(account.kind.fields()) {
-                card = card.child(widgets::row_with(field.label, None::<&str>, Slot::Field, Input::new(input), cx));
+            for ((key, _secret, input), field) in inputs.iter().zip(account.kind.fields()) {
+                let field_selector = format!("host-{}-{key}", account.kind.id());
+                card = card.child(
+                    widgets::row_with(field.label, None::<&str>, Slot::Field, Input::new(input), cx).debug_selector(move || field_selector),
+                );
             }
             accounts = accounts.child(card);
         }
-        let add_opts = laqta_domain::hosts::HostKind::ALL
+        let add_opts = present::addable_accounts(&self.draft.hosts)
             .into_iter()
             .map(|kind| {
                 widgets::Choice::new(
                     kind.label(),
                     false,
                     cx.listener(move |this, _, window, cx| {
-                        if this.collect(cx).is_ok() {
+                        if this.collect_before_rebuild(cx) {
                             this.draft.hosts.push(laqta_domain::hosts::HostAccount::new(kind));
                             this.rebuild_host_inputs(window, cx);
                         }
@@ -2458,6 +2785,14 @@ impl SettingsWindow {
             })
             .collect();
         accounts = accounts.child(div().pt(space::S3).child(widgets::menu_button("host-add", "Add account", add_opts)));
+        let custom: Vec<_> = present::custom_uploaders(&*services.uploaders)
+            .into_iter()
+            .map(|(id, name)| {
+                let button = SharedString::from(format!("rm-{id}"));
+                let remove = cx.listener(move |this, _, window, cx| this.remove_sxcu(id.clone(), window, cx));
+                widgets::action_row(name, Some("Custom uploader."), widgets::pill(button, "Remove", Pill::Ghost, true, remove, cx), cx)
+            })
+            .collect();
         page()
             .child(widgets::section("Upload", cx).child(self.sw(
                 "upload-after-capture",
@@ -2485,6 +2820,7 @@ impl SettingsWindow {
                         ),
                         cx,
                     ))
+                    .children(custom)
                     .child(widgets::action_row(
                         "Remote storage",
                         Some("Browse and manage files on S3, FTP or SFTP."),
@@ -2511,13 +2847,14 @@ impl SettingsWindow {
         widgets::dropdown("clip-format", opts, cx)
     }
     fn import_sxcu(&mut self, cx: &mut Context<Self>) {
-        let add = cx.global::<UiState>().services.add_custom_uploader.clone();
+        let services = &cx.global::<UiState>().services;
+        let (add, spawner) = (services.add_custom_uploader.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Custom uploader", &["sxcu", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            let json = std::fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
-            add(json).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || add(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2525,6 +2862,36 @@ impl SettingsWindow {
                 Ok(Some(id)) => this.report(Ok(format!("Added {id}. Pick it under Uploads.")), cx),
                 Ok(None) => {}
                 Err(e) => this.report(Err(format!("Couldn't add the uploader: {e}")), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn remove_sxcu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = id.trim_start_matches("custom:").to_owned();
+        let message = format!("Remove “{name}”?");
+        let detail = "Its .sxcu file is deleted from Laqta's folder.";
+        let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
+        let services = &cx.global::<UiState>().services;
+        let (remove, spawner) = (services.remove_custom_uploader.clone(), services.spawner.clone());
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let id_used = id.clone();
+            let removed = crate::runtime::blocking(&spawner, move || remove(id)).await;
+            let _ = this.update(cx, |this, cx| {
+                let said = removed.map(|()| {
+                    // The saved settings already send its uploads to the default host; the window follows.
+                    let defaults = &this.defaults.defaults.upload;
+                    this.opened.forget_destination(defaults, &id_used);
+                    if this.draft.forget_destination(defaults, &id_used) {
+                        format!("Removed {name}. Its uploads now go to the default host.")
+                    } else {
+                        format!("Removed {name}.")
+                    }
+                });
+                this.report(said.map_err(|e| format!("Couldn't remove the uploader: {e}")), cx);
             });
         })
         .detach();
@@ -2540,15 +2907,15 @@ impl SettingsWindow {
     }
 
     fn export_archive(&mut self, cx: &mut Context<Self>) {
-        let services = cx.global::<UiState>().services.clone();
+        let services = &cx.global::<UiState>().services;
+        let (export, spawner) = (services.export_backup.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().set_file_name("Laqta-backup.zip").add_filter("Zip", &["zip"]).save_file().await
             else {
                 return Ok(None);
             };
-            laqta_library::export_archive(&services.data_dir, file.path(), services.history.as_deref())
-                .map(|_| Some(file.path().display().to_string()))
-                .map_err(|e| e.to_string())
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || export(&path).map(|()| Some(path.display().to_string()))).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2562,14 +2929,14 @@ impl SettingsWindow {
     }
 
     fn import_archive(&mut self, cx: &mut Context<Self>) {
-        let services = cx.global::<UiState>().services.clone();
+        let services = &cx.global::<UiState>().services;
+        let (stage, spawner) = (services.stage_backup.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Zip", &["zip"]).pick_file().await else {
                 return Ok(None);
             };
-            // Staged, not written: the running app holds the history database open (and on Windows
-            // cannot replace it), and its next save would overwrite the imported settings.
-            laqta_library::stage_archive(file.path(), &services.data_dir).map(Some).map_err(|e| e.to_string())
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || stage(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2589,15 +2956,18 @@ impl SettingsWindow {
     }
 
     fn import_sharex(&mut self, cx: &mut Context<Self>) {
-        let Some(history) = cx.global::<UiState>().services.history.clone() else {
+        let services = &cx.global::<UiState>().services;
+        if services.history.is_none() {
             self.report(Err("History is turned off.".into()), cx);
             return;
-        };
+        }
+        let (import, spawner) = (services.import_history.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["json"]).pick_file().await else {
+            let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["db", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            laqta_library::import_sharex_history_file(&history, file.path()).map(Some).map_err(|e| e.to_string())
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || import(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2646,7 +3016,12 @@ impl SettingsWindow {
         let exists = exists_opts
             .into_iter()
             .map(|(a, l)| {
-                self.opt(l, self.draft.defaults.image.file_exists == a, move |this| this.draft.defaults.image.file_exists = a, cx)
+                self.opt(
+                    present::file_exists_label(a, l),
+                    self.draft.defaults.image.file_exists == a,
+                    move |this| this.draft.defaults.image.file_exists = a,
+                    cx,
+                )
             })
             .collect();
         page()
@@ -2698,6 +3073,72 @@ impl SettingsWindow {
                         &self.thumb_h,
                         |d| &d.thumb_h,
                         cx,
+                    ))
+                    .child(self.input_row(
+                        "thumb-suffix-reset",
+                        "Name ending",
+                        Some("Added to the image's name."),
+                        Slot::Field,
+                        &self.thumb_suffix,
+                        |d| &d.thumb_suffix,
+                        cx,
+                    )),
+            )
+            .child(
+                widgets::section("Background and padding", cx)
+                    .child(self.input_row(
+                        "beautify-0-reset",
+                        "Padding",
+                        Some("Pixels around the image. Used by “Add a background and padding” under After capture."),
+                        Slot::Number,
+                        &self.beautify[0],
+                        |d| &d.beautify[0],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-1-reset",
+                        "Background color",
+                        Some("A color such as #6a5acd."),
+                        Slot::Field,
+                        &self.beautify[1],
+                        |d| &d.beautify[1],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-2-reset",
+                        "Second color",
+                        Some("Makes a diagonal gradient. Leave empty for one color."),
+                        Slot::Field,
+                        &self.beautify[2],
+                        |d| &d.beautify[2],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-3-reset",
+                        "Corner radius",
+                        Some("Pixels. 0 keeps the corners square."),
+                        Slot::Number,
+                        &self.beautify[3],
+                        |d| &d.beautify[3],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-4-reset",
+                        "Shadow size",
+                        Some("Pixels. 0 draws no shadow."),
+                        Slot::Number,
+                        &self.beautify[4],
+                        |d| &d.beautify[4],
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "beautify-5-reset",
+                        "Shadow strength",
+                        Some("Percent."),
+                        Slot::Number,
+                        &self.beautify[5],
+                        |d| &d.beautify[5],
+                        cx,
                     )),
             )
     }
@@ -2705,7 +3146,8 @@ impl SettingsWindow {
         let services = &cx.global::<UiState>().services;
         let (now, host) = (services.clock.now(), services.host.clone());
         let preview = |input: &Entity<InputState>, cx: &App| present::name_preview(&Self::value(input, cx), now, &host);
-        let (p1, p2, p3) = (preview(&self.pattern, cx), preview(&self.window_pattern, cx), preview(&self.subfolder, cx));
+        let (p1, p2) = (preview(&self.pattern, cx), preview(&self.window_pattern, cx));
+        let p3 = present::subfolder_preview(&Self::value(&self.subfolder, cx), now, &host);
         let muted = cx.theme().muted_foreground;
         let token = |group: &'static str, items: &'static str| {
             div()
@@ -2720,7 +3162,7 @@ impl SettingsWindow {
                 widgets::section("Names", cx)
                     .child(self.input_row("pattern-reset", "File name", Some(format!("Preview: {p1}")), Slot::Field, &self.pattern, |d| &d.pattern, cx))
                     .child(self.input_row("window-pattern-reset", "File name for window captures", Some(format!("Preview: {p2}")), Slot::Field, &self.window_pattern, |d| &d.window_pattern, cx))
-                    .child(self.input_row("subfolder-reset", "Subfolder", Some(format!("Preview: {p3}")), Slot::Field, &self.subfolder, |d| &d.subfolder, cx)),
+                    .child(self.input_row("subfolder-reset", "Subfolder", Some(p3), Slot::Field, &self.subfolder, |d| &d.subfolder, cx)),
             )
             .child(
                 widgets::section("Tokens you can use", cx)
@@ -2828,6 +3270,24 @@ impl SettingsWindow {
                         |this, v| this.draft.defaults.capture.region.show_magnifier = v,
                         cx,
                     ))
+                    .child(self.input_row(
+                        "magnifier-pixels-reset",
+                        "Magnifier size",
+                        Some("Pixels of the screen it shows, 5 to 51."),
+                        Slot::Number,
+                        &self.magnifier_pixels,
+                        |d| &d.magnifier_pixels,
+                        cx,
+                    ))
+                    .child(self.input_row(
+                        "min-size-reset",
+                        "Smallest selection",
+                        Some("Pixels. A shorter drag counts as a click."),
+                        Slot::Number,
+                        &self.min_size,
+                        |d| &d.min_size,
+                        cx,
+                    ))
                     .child(self.sw(
                         "crosshair",
                         "Show crosshair lines",
@@ -2884,6 +3344,24 @@ impl SettingsWindow {
                         cx,
                     )),
             )
+    }
+    fn toast_actions(
+        &self,
+        current: ToastClickAction,
+        set: fn(&mut laqta_domain::workflow::ToastOptions, ToastClickAction),
+        cx: &mut Context<Self>,
+    ) -> Vec<widgets::Choice> {
+        [
+            (ToastClickAction::None, "Do nothing"),
+            (ToastClickAction::OpenFile, "Open the file"),
+            (ToastClickAction::OpenFolder, "Show it in the folder"),
+            (ToastClickAction::OpenUrl, "Open the link"),
+            (ToastClickAction::CopyUrl, "Copy the link"),
+            (ToastClickAction::Close, "Close"),
+        ]
+        .into_iter()
+        .map(|(a, l)| self.opt(l, current == a, move |this| set(&mut this.draft.defaults.general.toast, a), cx))
+        .collect()
     }
     fn mouse_actions(
         &self,
@@ -3050,14 +3528,15 @@ impl SettingsWindow {
                 None => base.border_dashed().child(div().text_size(text::SMALL).text_color(t.muted_foreground).child("Set shortcut")),
             }
         };
-        chip.on_click(cx.listener(move |this, _, window, cx| {
+        let record = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
             this.recording = Some(i);
             this.rec_error = None;
             window.focus(&this.rec_focus, cx);
             this.sync_key_hook(window, cx);
             cx.notify();
-        }))
-        .into_any_element()
+        });
+        // Its keys are what it records, so the recording chip is no button.
+        if recording { chip.on_click(record).into_any_element() } else { widgets::clickable(chip, record, cx).into_any_element() }
     }
 
     fn workflows_page(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -3333,7 +3812,7 @@ impl SettingsWindow {
                                 "Remove shortcut",
                                 false,
                                 cx.listener(move |this, _, window, cx| {
-                                    if this.collect(cx).is_ok() && i < this.draft.workflows.len() {
+                                    if i < this.draft.workflows.len() && this.collect_before_rebuild(cx) {
                                         this.draft.workflows.remove(i);
                                         this.recording = None;
                                         this.sync_key_hook(window, cx);
@@ -3369,7 +3848,7 @@ impl SettingsWindow {
             list = list.child(row);
         }
 
-        let add_opts = [
+        let common = [
             Action::RectangleRegion,
             Action::PrintScreen,
             Action::ActiveWindow,
@@ -3386,14 +3865,13 @@ impl SettingsWindow {
             Action::FileUpload,
             Action::OpenMainWindow,
             Action::OpenHistory,
-        ]
-        .into_iter()
-        .map(|action| {
+        ];
+        let mut add = |action: Action| {
             widgets::Choice::new(
                 crate::i18n::action_label(action),
                 false,
                 cx.listener(move |this, _, window, cx| {
-                    if this.collect(cx).is_ok() {
+                    if this.collect_before_rebuild(cx) {
                         let id = this.draft.workflows.iter().map(|w| w.id.0).max().unwrap_or(0) + 1;
                         this.draft.workflows.push(Workflow {
                             id: WorkflowId(id),
@@ -3413,8 +3891,15 @@ impl SettingsWindow {
                     cx.notify();
                 }),
             )
-        })
-        .collect();
+        };
+        let mut add_opts: Vec<_> = common.into_iter().map(&mut add).collect();
+        let mut group = None;
+        for &action in Action::ALL.iter().filter(|action| !common.contains(action)) {
+            if group.replace(action.category()) != Some(action.category()) {
+                add_opts.push(widgets::Choice::new("", false, |_, _, _| {}));
+            }
+            add_opts.push(add(action));
+        }
         page().child(status).child(
             widgets::section("Your shortcuts", cx).child(list).child(div().pt(space::S3).child(widgets::menu_button(
                 "wf-add",
@@ -3449,12 +3934,18 @@ impl Render for SettingsWindow {
         if self.page == Page::Recording {
             self.check_encoders(cx);
         }
+        // One scroll position per page: a page opens at its top, not where the last one was left.
+        let area = (!searching).then_some(self.page);
+        if self.scrolled.0 != area {
+            self.scrolled = (area, gpui::ScrollHandle::new());
+        }
+        let scroll = self.scrolled.1.clone();
         let (title, description, content) = if searching {
             let (heading, results) = self.search_results(window, cx);
             ("Search".to_owned(), heading, results)
         } else {
             let (title, description) = page_header(self.page);
-            let content = widgets::with_highlight(self.highlight.clone(), || self.page_content(self.page, window, cx));
+            let content = widgets::with_highlight(self.highlight.clone(), self.reveal_row(), || self.page_content(self.page, window, cx));
             (title.to_owned(), description.to_owned(), content)
         };
         let search_box = div()
@@ -3476,7 +3967,19 @@ impl Render for SettingsWindow {
             .rounded_br(crate::chrome::corners(window).bottom_right);
         let line = self.flash.render(cx.listener(|this, _, _, cx| crate::flash::Flash::dismiss(this, cx)), cx);
         footer = footer.child(div().flex_1().min_w_0().children(line));
-        footer = footer.child(widgets::pill("save", "Save", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx));
+        footer = footer.child(
+            widgets::pill(
+                "save",
+                "Save",
+                Pill::Primary,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.save(cx);
+                }),
+                cx,
+            )
+            .debug_selector(|| "save".into()),
+        );
         let settings_label =
             div().font_family(text::HEADING_FONT).font_weight(FontWeight::SEMIBOLD).text_size(text::SECTION).child("Settings");
         let body = div()
@@ -3485,27 +3988,33 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .child(
-                // One scroll position per page: a page opens at its top, not where the last one was left.
-                div().id("settings-scroll").flex_1().overflow_y_scrollbar().id(("settings-scroll", self.page as usize)).child(
-                    div()
-                        .max_w(px(780.))
-                        .mx_auto()
-                        .px(space::S8)
-                        .pt(space::S6)
-                        .pb(space::S10)
-                        .flex()
-                        .flex_col()
-                        .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div().id("settings-scroll").size_full().track_scroll(&scroll).overflow_y_scroll().child(
                             div()
+                                .max_w(px(780.))
+                                .mx_auto()
+                                .px(space::S8)
+                                .pt(space::S6)
+                                .pb(space::S10)
                                 .flex()
-                                .items_start()
-                                .gap(space::S4)
-                                .child(widgets::settings_header(title, description, cx).flex_1().min_w_0())
-                                .when(!searching, |d| d.children(self.page_reset(cx))),
-                        )
-                        .when(!searching, |d| d.children(self.override_note(cx)))
-                        .child(content),
-                ),
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(space::S4)
+                                        .child(widgets::settings_header(title, description, cx).flex_1().min_w_0())
+                                        .when(!searching, |d| d.children(self.page_reset(cx))),
+                                )
+                                .when(!searching, |d| d.children(self.override_note(cx)))
+                                .child(content),
+                        ),
+                    )
+                    .vertical_scrollbar(&scroll),
             )
             .child(footer);
         // Ctrl+F (Cmd+F on macOS) jumps to the search field; Escape there empties it.

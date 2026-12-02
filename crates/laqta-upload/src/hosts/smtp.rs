@@ -37,6 +37,18 @@ pub enum SmtpTls {
     None,
 }
 
+impl SmtpTls {
+    /// The mode the account field names, in any case. `tls` and `ssl` mean implicit TLS and `none` means
+    /// clear text; any other word, or none, asks for STARTTLS.
+    pub fn from_setting(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "tls" | "ssl" => SmtpTls::Tls,
+            "none" => SmtpTls::None,
+            _ => SmtpTls::StartTls,
+        }
+    }
+}
+
 /// One SMTP destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtpConfig {
@@ -210,4 +222,24 @@ struct Slot<R> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tls_word_in_any_case_picks_the_mode() {
+        for (text, expected) in [
+            ("", SmtpTls::StartTls),
+            ("StartTLS", SmtpTls::StartTls),
+            ("anything", SmtpTls::StartTls),
+            (" TLS ", SmtpTls::Tls),
+            ("ssl", SmtpTls::Tls),
+            ("None", SmtpTls::None),
+            (" NONE ", SmtpTls::None),
+        ] {
+            assert_eq!(SmtpTls::from_setting(text), expected, "{text:?}");
+        }
+    }
 }

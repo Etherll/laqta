@@ -20,6 +20,11 @@ pub fn find_ffmpeg(configured: &str, data_dir: &Path) -> Option<FfmpegPaths> {
     find_with(configured, data_dir, &path_var).or_else(|| first_pair(extra))
 }
 
+/// Whether the path in the settings leads to both binaries. One that doesn't is passed over for another FFmpeg.
+pub fn leads_to_ffmpeg(configured: &str) -> bool {
+    from_configured(Path::new(configured.trim())).is_some()
+}
+
 /// The first of `dirs` that holds both binaries.
 fn first_pair<P: AsRef<Path>>(dirs: &[P]) -> Option<FfmpegPaths> {
     dirs.iter().find_map(|dir| pair_in(dir.as_ref()))
@@ -79,6 +84,18 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
         std::fs::write(path, b"").expect("write file");
+    }
+
+    #[test]
+    fn a_path_leads_to_ffmpeg_only_with_both_binaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ffmpeg = dir.path().join(exe_name("ffmpeg"));
+        touch(&ffmpeg);
+        assert!(!leads_to_ffmpeg(&ffmpeg.display().to_string()), "ffprobe is missing");
+        touch(&dir.path().join(exe_name("ffprobe")));
+        assert!(leads_to_ffmpeg(&format!(" {} ", ffmpeg.display())));
+        assert!(leads_to_ffmpeg(&dir.path().display().to_string()));
+        assert!(!leads_to_ffmpeg("/nowhere/ffmpeg"));
     }
 
     #[test]

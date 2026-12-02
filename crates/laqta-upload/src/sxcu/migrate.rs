@@ -1,11 +1,13 @@
-//! Load-time migration of ShareX 12 text. A `$name:args$` marker becomes a `{name:args}` call,
+//! Load-time migration of ShareX 12 and 13 text. A `$name:args$` marker becomes a `{name:args}` call,
 //! and `$regex:N,G$` becomes `{regex:<RegexList[N-1]>|G}`. The old syntax had no braces, so
 //! the literal text around the markers is escaped.
 
 use super::SxcuError;
 
-/// The ShareX 12 marker names. Each one maps to the template function of the same name.
-const LEGACY_NAMES: [&str; 7] = ["json", "xml", "regex", "random", "response", "input", "filename"];
+/// The marker names of ShareX 12, then those ShareX 13 added. Each one maps to the template function of
+/// the same name.
+const LEGACY_NAMES: [&str; 12] =
+    ["json", "xml", "regex", "random", "response", "input", "filename", "responseurl", "header", "select", "prompt", "base64"];
 
 /// True when `text` holds a ShareX 12 marker such as `$json:data.link$` or `$input$`.
 pub(super) fn has_marker(text: &str) -> bool {
@@ -68,7 +70,8 @@ pub(super) fn convert(text: &str, regexes: &[String]) -> Result<String, SxcuErro
 /// the closing `$`, or `None` when no legacy marker starts here.
 fn marker(chars: &[char], start: usize, regexes: &[String]) -> Result<Option<(String, usize)>, SxcuError> {
     let name_start = start + 1;
-    let name_end = chars[name_start..].iter().position(|c| !c.is_ascii_lowercase()).map_or(chars.len(), |p| name_start + p);
+    let name_end =
+        chars[name_start..].iter().position(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit()).map_or(chars.len(), |p| name_start + p);
     let name: String = chars[name_start..name_end].iter().collect();
     if !LEGACY_NAMES.contains(&name.as_str()) {
         return Ok(None);
@@ -90,7 +93,8 @@ fn marker(chars: &[char], start: usize, regexes: &[String]) -> Result<Option<(St
 fn call(name: &str, args: &str, regexes: &[String]) -> Result<String, SxcuError> {
     match name {
         "regex" => {
-            let (index, group) = args.split_once(',').unwrap_or((args, ""));
+            // ShareX 12 separates the group with a comma, ShareX 13 with a bar.
+            let (index, group) = args.split_once([',', '|']).unwrap_or((args, ""));
             let pattern = index
                 .trim()
                 .parse::<usize>()
@@ -102,8 +106,7 @@ fn call(name: &str, args: &str, regexes: &[String]) -> Result<String, SxcuError>
             let group = if group.is_empty() { String::new() } else { format!("|{group}") };
             Ok(format!("{{regex:{}{group}}}", escape_pattern(pattern)))
         }
-        // `|` separates the options.
-        "random" => Ok(format!("{{random:{}}}", escape_braces(args))),
+        // A `|` separates the options of `random` and `select`.
         _ => Ok(format!("{{{name}:{}}}", escape_braces(args))),
     }
 }

@@ -4,7 +4,7 @@ use laqta_domain::Bitmap;
 use laqta_domain::color::Rgba;
 
 use crate::fx::{self, Img};
-use crate::geom::{PointF, RectF, segment_distance};
+use crate::geom::{self, PointF, RectF, segment_distance};
 
 /// The 22 editor tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -369,6 +369,30 @@ impl AnnotationKind {
         }
     }
 
+    /// The tool that draws it.
+    pub fn tool(&self) -> Tool {
+        match self {
+            AnnotationKind::Rectangle { .. } => Tool::Rectangle,
+            AnnotationKind::Ellipse { .. } => Tool::Ellipse,
+            AnnotationKind::Line { .. } => Tool::Line,
+            AnnotationKind::Arrow { .. } => Tool::Arrow,
+            AnnotationKind::Freehand { .. } => Tool::Freehand,
+            AnnotationKind::Highlight { .. } => Tool::Highlight,
+            AnnotationKind::Text { .. } => Tool::Text,
+            AnnotationKind::SpeechBalloon { .. } => Tool::SpeechBalloon,
+            AnnotationKind::Step { .. } => Tool::Step,
+            AnnotationKind::Image { .. } => Tool::Image,
+            AnnotationKind::Emoji { .. } => Tool::Emoji,
+            AnnotationKind::Cursor { .. } => Tool::Cursor,
+            AnnotationKind::SmartEraser { .. } => Tool::SmartEraser,
+            AnnotationKind::Blur { .. } => Tool::Blur,
+            AnnotationKind::Pixelate { .. } => Tool::Pixelate,
+            AnnotationKind::Magnify { .. } => Tool::Magnify,
+            AnnotationKind::Spotlight { .. } => Tool::Spotlight,
+            AnnotationKind::CloneStamp { .. } => Tool::Clone,
+        }
+    }
+
     /// Bounds of what the annotation covers (before border, shadow).
     pub fn bounds(&self) -> RectF {
         match self {
@@ -430,19 +454,31 @@ impl AnnotationKind {
         let rect = |r: RectF| {
             if clockwise { RectF::new(h - r.y - r.h, r.x, r.h, r.w) } else { RectF::new(r.y, w - r.x - r.w, r.h, r.w) }
         };
+        self.map(point, rect, |img| fx::rotate90(img, clockwise));
+    }
+
+    /// Mirrors the annotation with the base image, as `rotate90` turns it.
+    pub fn flip(&mut self, w: f32, h: f32, horizontal: bool) {
+        let point = |p: PointF| if horizontal { PointF::new(w - p.x, p.y) } else { PointF::new(p.x, h - p.y) };
+        let rect =
+            |r: RectF| RectF { x: if horizontal { w - r.x - r.w } else { r.x }, y: if horizontal { r.y } else { h - r.y - r.h }, ..r };
+        self.map(point, rect, |img| fx::flip(img, horizontal));
+    }
+
+    fn map(&mut self, point: impl Fn(PointF) -> PointF, rect: impl Fn(RectF) -> RectF, picture: impl Fn(&Img) -> Img) {
         // A box that keeps its width and height, centred where the turned box would be.
         let upright = |r: RectF| {
             let c = point(r.center());
             RectF::new(c.x - r.w / 2.0, c.y - r.h / 2.0, r.w, r.h)
         };
         let turn = |p: &mut Picture| {
-            p.0 = fx::rotate90(&Img::from_bitmap(&p.0), clockwise).to_bitmap();
+            p.0 = picture(&Img::from_bitmap(&p.0)).to_bitmap();
         };
         match self {
             AnnotationKind::Line { start, end, curve } | AnnotationKind::Arrow { start, end, curve } => {
                 *start = point(*start);
                 *end = point(*end);
-                *curve = curve.map(point);
+                *curve = curve.map(&point);
             }
             AnnotationKind::Freehand { points } | AnnotationKind::Highlight { points } => points.iter_mut().for_each(|p| *p = point(*p)),
             AnnotationKind::Step { center, .. } => *center = point(*center),
@@ -478,8 +514,14 @@ impl AnnotationKind {
     /// Whether `p` hits the annotation, with `tolerance` pixels of slack.
     pub fn hit(&self, p: PointF, tolerance: f32) -> bool {
         match self {
-            AnnotationKind::Line { start, end, .. } | AnnotationKind::Arrow { start, end, .. } => {
-                segment_distance(p, *start, *end) <= tolerance
+            AnnotationKind::Line { start, end, curve } | AnnotationKind::Arrow { start, end, curve } => {
+                let c = curve.unwrap_or(PointF::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0));
+                let at = |i: u8| {
+                    let (t, u) = (f32::from(i) / 16.0, 1.0 - f32::from(i) / 16.0);
+                    let mix = |a: f32, b: f32, z: f32| u * u * a + 2.0 * u * t * b + t * t * z;
+                    PointF::new(mix(start.x, c.x, end.x), mix(start.y, c.y, end.y))
+                };
+                (0..16).any(|i| segment_distance(p, at(i), at(i + 1)) <= tolerance)
             }
             AnnotationKind::Freehand { points } | AnnotationKind::Highlight { points } => match points.as_slice() {
                 [one] => one.distance(p) <= tolerance,
@@ -531,6 +573,33 @@ impl AnnotationKind {
                     hs.push((Handle::Control, *tail));
                 }
                 hs
+            }
+        }
+    }
+
+    /// `p` for a handle dragged with Shift: a corner keeps the proportions, a line's end its angle to 45°.
+    pub fn constrained(&self, handle: Handle, p: PointF) -> PointF {
+        match (self, handle) {
+            (AnnotationKind::Line { end, .. } | AnnotationKind::Arrow { end, .. }, Handle::Start) => geom::snap_45(*end, p),
+            (AnnotationKind::Line { start, .. } | AnnotationKind::Arrow { start, .. }, Handle::End) => geom::snap_45(*start, p),
+            (kind, corner) => {
+                let Some(r) = kind.rect().map(RectF::normalized) else { return p };
+                let anchor = match corner {
+                    Handle::NW => PointF::new(r.right(), r.bottom()),
+                    Handle::NE => PointF::new(r.x, r.bottom()),
+                    Handle::SW => PointF::new(r.right(), r.y),
+                    Handle::SE => PointF::new(r.x, r.y),
+                    _ => return p,
+                };
+                if r.w <= 0.0 || r.h <= 0.0 {
+                    return p;
+                }
+                let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+                let scale = (dx.abs() / r.w).max(dy.abs() / r.h);
+                // On the anchor's own row or column the box keeps the side it is on (0.0 has a sign of +1).
+                let side = |d: f32, toward: bool| if d == 0.0 { if toward { -1.0 } else { 1.0 } } else { d.signum() };
+                let (west, north) = (matches!(corner, Handle::NW | Handle::SW), matches!(corner, Handle::NW | Handle::NE));
+                PointF::new(anchor.x + r.w * scale * side(dx, west), anchor.y + r.h * scale * side(dy, north))
             }
         }
     }

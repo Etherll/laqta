@@ -1,12 +1,14 @@
 //! Editor output: encoding on the compute pool and file access, both off the UI thread.
 //!
 //! The views never call `std::fs` or wait on the pool (`tests/view_guards.rs`). They await
-//! [`encode`], and run the blocking file functions here from a background executor.
+//! [`encode`], and run the blocking file functions here through [`crate::runtime::blocking`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use laqta_domain::Bitmap;
+use laqta_domain::effects::{Draw, Effect};
+use laqta_domain::workflow::ImageSettings;
+use laqta_domain::{Bitmap, ImageFormat, PixelFormat};
 use laqta_imaging::{Codecs, EncodeOptions};
 use laqta_ports::BoxFuture;
 
@@ -27,17 +29,28 @@ pub async fn encode(
     }
 }
 
-/// Writes `bytes` to `path`, creating its folder. Blocks: call it from a background executor.
+/// The mouse pointer the Cursor tool places, its tip in the top left corner. Draws, so call it on the compute pool.
+pub fn pointer() -> Option<Bitmap> {
+    let (width, height) = (24, 32);
+    let clear = Bitmap::new(width, height, PixelFormat::Rgba8, vec![0; (width * height * 4) as usize].into()).ok()?;
+    let effect = Effect::Draw(Draw::FakeCursor { x: 1, y: 1, size: 28, shadow: false });
+    laqta_imaging::effects::apply(&clear, &effect, &laqta_imaging::effects::EffectContext::none()).ok()
+}
+
+/// How an image saved as `path` is encoded: in the format the file's name asks for, or in the
+/// default format when the name asks for none Laqta writes.
+pub fn options_for(path: &Path, image: &ImageSettings) -> EncodeOptions {
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let format = ImageFormat::from_extension(&extension).unwrap_or(image.format);
+    EncodeOptions { format, jpeg_quality: image.jpeg_quality }
+}
+
+/// Writes `bytes` to `path`, creating its folder. Blocks: run it through [`crate::runtime::blocking`].
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// Reads a whole file. Blocks: call it from a background executor.
-pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Temporary uploads older than this are removed when the next one is written.
@@ -46,7 +59,7 @@ const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Writes a temporary file for an upload as `<dir>/<stem>_<time>_<n>.<ext>`, with the first free `n`, and
 /// removes the files in `dir` older than a day. An upload reads its file later, so the file can't be
 /// removed when this returns. The time (in seconds) keeps a name from being used again once its file
-/// is gone, as history may still point at it. Blocks: call it from a background executor.
+/// is gone, as history may still point at it. Blocks: run it through [`crate::runtime::blocking`].
 pub fn write_temp(dir: &Path, stem: &str, ext: &str, bytes: &[u8], now: SystemTime) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -80,11 +93,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pointer_is_drawn_on_a_clear_picture() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pointer = pool.install(pointer).unwrap();
+        let alpha: Vec<u8> = pointer.pixels().chunks(4).map(|px| px[3]).collect();
+        assert!(alpha[0] > 0 || alpha[25] > 0, "the tip is in the corner");
+        assert_eq!(alpha[23], 0, "nothing is right of it");
+        assert!(pointer.pixels().chunks(4).any(|px| px == [255; 4]), "white inside");
+    }
+
+    #[test]
     fn write_file_creates_the_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("a/b/c.bin");
         write_file(&path, b"xy").unwrap();
-        assert_eq!(read_file(&path).unwrap(), b"xy");
+        assert_eq!(std::fs::read(&path).unwrap(), b"xy");
+    }
+
+    #[test]
+    fn a_saved_image_is_encoded_as_its_file_name_says() {
+        let image = ImageSettings { jpeg_quality: 70, ..ImageSettings::default() };
+        assert_eq!(image.format, ImageFormat::Png);
+        let of = |name: &str| options_for(Path::new(name), &image);
+        assert_eq!(of("a/photo.JPEG"), EncodeOptions { format: ImageFormat::Jpeg, jpeg_quality: 70 });
+        assert_eq!(of("shot.tiff").format, ImageFormat::Tiff);
+        assert_eq!(of("shot.webp").format, ImageFormat::WebP);
+        assert_eq!(of("shot").format, ImageFormat::Png);
+        assert_eq!(of("shot.v2").format, ImageFormat::Png);
     }
 
     #[test]
@@ -101,7 +136,7 @@ mod tests {
         let mut paths = std::collections::HashSet::new();
         for writer in writers {
             let (i, path) = writer.join().unwrap();
-            assert_eq!(read_file(&path).unwrap(), [i]);
+            assert_eq!(std::fs::read(&path).unwrap(), [i]);
             assert!(paths.insert(path));
         }
     }
@@ -113,13 +148,13 @@ mod tests {
         let first = write_temp(tmp.path(), "edit", "png", b"1", now).unwrap();
         let second = write_temp(tmp.path(), "edit", "png", b"2", now).unwrap();
         assert_ne!(first, second);
-        assert_eq!(read_file(&first).unwrap(), b"1");
+        assert_eq!(std::fs::read(&first).unwrap(), b"1");
         // Two days later both are stale: the next write removes them, and takes a name of its own (the
         // history entry of an upload still names the old file).
         let third = write_temp(tmp.path(), "edit", "png", b"3", now + Duration::from_secs(2 * 24 * 60 * 60)).unwrap();
         assert_ne!(third, first);
         assert!(!first.exists() && !second.exists());
-        assert_eq!(read_file(&third).unwrap(), b"3");
+        assert_eq!(std::fs::read(&third).unwrap(), b"3");
     }
 
     #[test]

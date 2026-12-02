@@ -108,6 +108,8 @@ pub enum Command {
     MoveDown,
     SelectAll,
     Deselect,
+    /// Types in the selected text or balloon again.
+    EditText,
     Nudge {
         dx: f32,
         dy: f32,
@@ -180,12 +182,15 @@ pub enum EditorRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chrome {
     pub tool: Tool,
+    /// The selected annotation's style, else the one new annotations get.
     pub style: Style,
+    /// The tool `style` belongs to: the one that drew the selected annotation, else `tool`.
+    pub style_tool: Tool,
     pub canvas: (u32, u32),
     /// Bounds of the selected annotation, or the box being dragged with the Object eraser.
     pub selection: Option<RectF>,
     pub handles: Vec<(Handle, PointF)>,
-    /// A crop or cut-out rect waiting for Enter.
+    /// The crop or cut-out rect being dragged, or waiting for Enter.
     pub pending: Option<RectF>,
     /// Where the text caret is, while typing.
     pub caret: Option<PointF>,
@@ -282,6 +287,8 @@ pub struct Editor {
     annotations: Vec<Annotation>,
     fonts: Fonts,
     style: Style,
+    /// The styles of the tools not in hand that keep their own (see `swap_style`).
+    styles: Vec<(Tool, Style)>,
     tool: Tool,
     tool_image: Option<Bitmap>,
     selected: Option<u64>,
@@ -315,6 +322,7 @@ impl Editor {
             annotations: Vec::new(),
             fonts,
             style: Style::default(),
+            styles: Vec::new(),
             tool: Tool::Rectangle,
             tool_image: None,
             selected: None,
@@ -372,12 +380,16 @@ impl Editor {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.modified
+        // Text typed into the open box is a change before it is recorded.
+        self.modified || self.editing.as_ref().is_some_and(|(id, before)| self.find(*id).is_some_and(|a| *a != **before))
     }
 
     /// Marks the image as saved: `is_modified` is false until the next edit.
     pub fn mark_saved(&mut self) {
+        // Text being typed is in the saved image: it is recorded first, so the saved point is an entry.
+        self.record_typing();
         self.modified = false;
+        self.history.saved = Some(self.history.undo.len());
     }
 
     /// Changes the undo snapshot cap (bytes); drops old entries if needed.
@@ -448,11 +460,12 @@ impl Editor {
         });
         Chrome {
             tool: self.tool,
-            style: self.style.clone(),
+            style: sel.map_or(&self.style, |a| &a.style).clone(),
+            style_tool: sel.map_or(self.tool, |a| a.kind.tool()),
             canvas: (self.base.w, self.base.h),
             selection: sel.map(Annotation::pick_box).or_else(|| self.rubber_band()),
             handles: sel.map(|a| a.kind.handles()).unwrap_or_default(),
-            pending: self.pending.map(|(_, r)| r),
+            pending: self.crop_drag().or(self.pending).map(|(tool, r)| self.removed_or_kept(tool, r)),
             caret,
             editing_text: self.editing.is_some(),
             can_undo: self.can_undo(),
@@ -520,6 +533,38 @@ impl Editor {
 
     // ---------------------------------------------------------------- commands
 
+    /// Text and balloons keep a style of their own between uses: their colour is the letters', and a box
+    /// that suits a rectangle doesn't suit them.
+    fn swap_style(&mut self, next: Tool) {
+        let own = |tool: Tool| match tool {
+            Tool::Text | Tool::SpeechBalloon => tool,
+            _ => Tool::Select,
+        };
+        let (from, to) = (own(self.tool), own(next));
+        if from == to {
+            return;
+        }
+        let kept = |tool: Tool| self.styles.iter().find(|(kept, _)| *kept == tool).map(|(_, style)| style.clone());
+        let style = kept(to).unwrap_or_else(|| {
+            // From the style of the shapes, also when the other of the two is in hand.
+            let shapes = if from == Tool::Select { None } else { kept(Tool::Select) };
+            let mut style = shapes.unwrap_or_else(|| self.style.clone());
+            style.font = FontStyle::default();
+            match to {
+                Tool::Text => {
+                    style.border_size = 0.0;
+                    style.fill_color = Rgba::TRANSPARENT;
+                    style.font.color = style.border_color;
+                }
+                // A balloon is white inside until it is filled.
+                _ => style.font.color = Rgba::rgb(0x11, 0x11, 0x11),
+            }
+            style
+        });
+        self.styles.retain(|(tool, _)| *tool != from);
+        self.styles.push((from, std::mem::replace(&mut self.style, style)));
+    }
+
     pub fn execute(&mut self, command: Command) -> EditorOutput {
         let before = self.state();
         self.apply_command(command);
@@ -530,6 +575,7 @@ impl Editor {
         match command {
             Command::SetTool(t) => {
                 self.finish_editing();
+                self.swap_style(t);
                 self.tool = t;
                 self.pending = None;
                 if t != Tool::Select {
@@ -537,12 +583,16 @@ impl Editor {
                 }
             }
             Command::SetStyle(s) => {
-                // Applies to new annotations and to the selected one.
+                // With `Select` it is the selected annotation's alone; else new annotations get it too.
                 if let Some(id) = self.selected {
                     let s2 = s.clone();
+                    self.record_typing();
                     self.modify(id, move |a| a.style = s2);
+                    self.restart_typing();
                 }
-                self.style = s;
+                if self.selected.is_none() || self.tool != Tool::Select {
+                    self.style = s;
+                }
             }
             Command::SetToolImage(b) => self.tool_image = Some(b),
             Command::Undo => self.undo(),
@@ -572,6 +622,15 @@ impl Editor {
                 self.finish_editing();
                 self.selected = None;
                 self.pending = None;
+            }
+            Command::EditText => {
+                self.finish_editing();
+                if let Some(a) = self.selected.and_then(|id| self.find(id)).cloned()
+                    && matches!(a.kind, AnnotationKind::Text { .. } | AnnotationKind::SpeechBalloon { .. })
+                {
+                    self.gesture = Gesture::Idle;
+                    self.editing = Some((a.id, Box::new(a)));
+                }
             }
             Command::Nudge { dx, dy } => {
                 if let Some(id) = self.selected {
@@ -608,7 +667,7 @@ impl Editor {
                 }
             }
             Command::Rotate90 { clockwise } => self.rotate(clockwise),
-            Command::Flip { horizontal } => self.destructive(|img| fx::flip(img, horizontal)),
+            Command::Flip { horizontal } => self.flip(horizontal),
             Command::AutoCrop => self.destructive(|img| img.crop(fx::auto_crop_rect(img))),
             Command::ApplyEffect(preset) => {
                 let fonts = self.fonts.clone();
@@ -655,6 +714,9 @@ impl Editor {
         }
         self.finish_editing();
         self.base = Arc::new(Img::from_bitmap(image));
+        // The picture changed with no entry of its own, so no saved point in the history is it any more.
+        self.modified = true;
+        self.history.saved = None;
         for a in &mut self.annotations {
             a.kind.translate(dx, dy);
         }
@@ -782,6 +844,18 @@ impl Editor {
         self.commit_base(turned, annotations);
     }
 
+    /// Mirrors the base and the annotations with it.
+    fn flip(&mut self, horizontal: bool) {
+        self.finish_editing();
+        let (w, h) = (self.base.w as f32, self.base.h as f32);
+        let mut annotations = self.annotations.clone();
+        for a in &mut annotations {
+            a.kind.flip(w, h, horizontal);
+        }
+        let mirrored = fx::flip(&self.base, horizontal);
+        self.commit_base(mirrored, annotations);
+    }
+
     /// Makes `result` the base and `annotations` the annotations, and records one undo step holding
     /// the old and the new base and annotations. An empty image changes nothing.
     fn commit_base(&mut self, result: Img, annotations: Vec<Annotation>) {
@@ -816,16 +890,21 @@ impl Editor {
         self.undo_entry(&e);
         self.history.redo.push(e);
         self.selected = self.selected.filter(|id| self.find(*id).is_some());
-        self.modified = true;
+        self.modified = !self.history.at_saved();
         self.cleanup_cache();
     }
 
     fn redo(&mut self) {
+        if self.history.redo.is_empty() {
+            return;
+        }
+        // The typing is recorded first, so the redone entry does not land under the box being typed.
+        self.finish_editing();
         let Some(e) = self.history.redo.pop() else { return };
         self.redo_entry(&e);
         self.history.undo.push(e);
         self.selected = self.selected.filter(|id| self.find(*id).is_some());
-        self.modified = true;
+        self.modified = !self.history.at_saved();
         self.cleanup_cache();
     }
 
@@ -1036,8 +1115,9 @@ impl Editor {
                     self.annotations[i].kind.translate(dx, dy);
                 }
             }
-            Gesture::Resizing { id, handle, .. } => {
+            Gesture::Resizing { id, handle, before } => {
                 let (id, handle) = (*id, *handle);
+                let p = if mods.shift { before.kind.constrained(handle, p) } else { p };
                 if let Some(i) = self.index_of(id) {
                     self.annotations[i].kind.drag_handle(handle, p);
                 }
@@ -1101,7 +1181,18 @@ impl Editor {
             Tool::Pixelate => AnnotationKind::Pixelate { rect: r },
             Tool::Magnify => AnnotationKind::Magnify { rect: r },
             Tool::Spotlight => AnnotationKind::Spotlight { rect: r },
-            Tool::Clone => AnnotationKind::CloneStamp { src: r, dst: PointF::new(r.right() + 10.0, r.y) },
+            Tool::Clone => {
+                // Beside the source, where the canvas has room for it.
+                let (right, left) = (r.right() + 10.0, r.x - 10.0 - r.w);
+                let x = match right + r.w > self.base.w as f32 {
+                    true if left >= 0.0 => left,
+                    true => (self.base.w as f32 - r.w).max(0.0),
+                    false => right,
+                };
+                // Kept on the canvas up and down as well.
+                let y = r.y.min(self.base.h as f32 - r.h).max(0.0);
+                AnnotationKind::CloneStamp { src: r, dst: PointF::new(x, y) }
+            }
             _ => return None,
         })
     }
@@ -1121,6 +1212,25 @@ impl Editor {
                 Some(Annotation { id: 0, kind: stroke_kind(points.clone(), *marker), style: self.style.clone() })
             }
             _ => None,
+        }
+    }
+
+    /// The box being dragged with Crop or Cut out.
+    fn crop_drag(&self) -> Option<(Tool, RectF)> {
+        match (&self.gesture, self.tool) {
+            (Gesture::Drawing { start, current, shift }, Tool::Crop | Tool::CutOut) => {
+                Some((self.tool, RectF::from_points(*start, self.constrained(*start, *current, *shift))))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the box `r` does: Crop keeps it, Cut out takes the whole columns or rows it crosses.
+    fn removed_or_kept(&self, tool: Tool, r: RectF) -> RectF {
+        match tool {
+            Tool::CutOut if r.w >= r.h => RectF::new(r.x, 0.0, r.w, self.base.h as f32),
+            Tool::CutOut => RectF::new(0.0, r.y, self.base.w as f32, r.h),
+            _ => r,
         }
     }
 
@@ -1187,9 +1297,35 @@ impl Editor {
 
     fn type_text(&mut self, s: &str) {
         let Some((id, _)) = &self.editing else { return };
-        let Some(i) = self.index_of(*id) else { return };
-        if let Some(t) = self.annotations[i].kind.text_mut() {
-            t.extend(s.chars().filter(|c| !c.is_control()));
+        let id = *id;
+        let Some(i) = self.index_of(id) else { return };
+        for (n, line) in s.lines().enumerate() {
+            if n > 0 {
+                self.type_newline(id);
+            }
+            if let Some(t) = self.annotations[i].kind.text_mut() {
+                t.extend(line.chars().filter(|c| !c.is_control()));
+            }
+        }
+    }
+
+    /// Records what was typed so far, so that a step in the middle of typing undoes on its own.
+    fn record_typing(&mut self) {
+        let Some((id, before)) = self.editing.take() else { return };
+        if let Some(a) = self.find(id).filter(|a| **a != *before).cloned() {
+            self.history.push(Entry::Modify { before: *before.clone(), after: a });
+            self.modified = true;
+        }
+        self.editing = Some((id, before));
+        self.restart_typing();
+    }
+
+    /// Counts the typing from here on.
+    fn restart_typing(&mut self) {
+        if let Some((id, _)) = self.editing
+            && let Some(a) = self.find(id).cloned()
+        {
+            self.editing = Some((id, Box::new(a)));
         }
     }
 
@@ -1198,10 +1334,15 @@ impl Editor {
     fn finish_editing(&mut self) -> bool {
         let Some((id, before)) = self.editing.take() else { return false };
         let Some(a) = self.find(id).cloned() else { return false };
-        let empty = matches!(&a.kind, AnnotationKind::Text { text, .. } | AnnotationKind::SpeechBalloon { text, .. } if text.is_empty());
-        let fresh = matches!(self.history.undo.last(), Some(Entry::Add { annotation, .. }) if annotation.id == id);
-        if empty && fresh {
-            self.history.undo.pop();
+        let blank = |a: &Annotation| matches!(&a.kind, AnnotationKind::Text { text, .. } | AnnotationKind::SpeechBalloon { text, .. } if text.is_empty());
+        // A style chosen before any typing follows the Add.
+        let styling = |e: &&Entry| matches!(e, Entry::Modify { after, .. } if after.id == id && blank(after));
+        let styled = self.history.undo.iter().rev().take_while(styling).count();
+        let added = self.history.undo.len().checked_sub(styled + 1);
+        let fresh = added.filter(|at| matches!(&self.history.undo[*at], Entry::Add { annotation, .. } if annotation.id == id));
+        if let Some(at) = fresh.filter(|_| blank(&a)) {
+            self.history.undo.truncate(at);
+            self.modified = !self.history.at_saved();
             if let Some(i) = self.index_of(id) {
                 self.annotations.remove(i);
             }

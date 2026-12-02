@@ -30,4 +30,6 @@ pub mod settings_search;
 pub mod space_lend;
 pub mod task_list;
 pub mod text_layer;
+pub mod tool_fields;
 pub mod tray;
+pub mod viewport;

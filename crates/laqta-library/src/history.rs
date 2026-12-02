@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::Duration;
@@ -180,6 +180,27 @@ impl History {
         }));
     }
 
+    /// Lists a recording that Laqta recovered at start (a crash or a kill ended it), as the file it is now: no task
+    /// made it, so no task event lists it.
+    pub fn add_recovered(&self, file: &Path, time: jiff::civil::DateTime) -> Result<i64, LibraryError> {
+        self.add(&NewHistoryItem {
+            time,
+            kind: HistoryKind::File,
+            file_name: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: Some(file.to_path_buf()),
+            url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            short_url: None,
+            host: None,
+            width: None,
+            height: None,
+            size_bytes: fs::metadata(file).ok().map(|meta| meta.len()),
+            thumbnail_path: None,
+            tags: Vec::new(),
+        })
+    }
+
     /// Stores an entry with its tags and returns its id.
     pub fn add(&self, item: &NewHistoryItem) -> Result<i64, LibraryError> {
         let path = item.path.as_deref().map(text_of).transpose()?;
@@ -233,24 +254,28 @@ impl History {
         let mut sql = format!("SELECT {COLUMNS} FROM history AS h WHERE 1 = 1");
         let mut params: Vec<Value> = Vec::new();
 
-        // Each word must match somewhere: a file-name prefix (FTS5), or a substring of the URL or host.
+        // Each word must match somewhere: a word of the file name (FTS5), or a part of the file name, the URL, the host
+        // or a tag.
         for word in q.text.as_deref().unwrap_or_default().split_whitespace() {
             sql.push_str(
                 " AND (h.id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) \
-                 OR h.url LIKE ? ESCAPE '\\' OR h.host LIKE ? ESCAPE '\\')",
+                 OR h.file_name LIKE ? ESCAPE '\\' OR h.url LIKE ? ESCAPE '\\' OR h.host LIKE ? ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM history_tags AS w WHERE w.item_id = h.id AND w.tag LIKE ? ESCAPE '\\'))",
             );
             let like = format!("%{}%", escape_like(word));
             params.push(Value::Text(fts_phrase(word)));
-            params.push(Value::Text(like.clone()));
-            params.push(Value::Text(like));
+            params.extend(std::iter::repeat_n(Value::Text(like), 4));
         }
         if let Some(kind) = q.kind {
             sql.push_str(" AND h.kind = ?");
             params.push(Value::Text(kind_text(kind).to_owned()));
         }
         if let Some(tag) = &q.tag {
-            sql.push_str(" AND EXISTS (SELECT 1 FROM history_tags AS t WHERE t.item_id = h.id AND t.tag = ?)");
+            sql.push_str(" AND EXISTS (SELECT 1 FROM history_tags AS t WHERE t.item_id = h.id AND t.tag = ? COLLATE NOCASE)");
             params.push(Value::Text(tag.clone()));
+        }
+        if q.uploaded {
+            sql.push_str(" AND h.url IS NOT NULL");
         }
         if let Some(from) = q.from {
             sql.push_str(" AND h.time >= ?");
@@ -401,7 +426,7 @@ const LINKABLE_SAVES: usize = 64;
 
 /// Writes a history entry for each `TaskEvent::Saved` and records each `TaskEvent::Uploaded` until
 /// the channel closes. An upload of a saved file fills in that file's entry; an upload of a file from
-/// disk adds an entry for that file; an upload with no file (text, a URL) adds an entry of kind `Url`. A failure is logged and that event is skipped.
+/// disk adds an entry for that file; an upload with no file adds one under the name it was sent. A failure is logged and that event is skipped.
 /// Each entry is timestamped with `clock.now()`.
 ///
 /// After each entry, the oldest entries beyond `max_items()` are deleted (the setting
@@ -432,7 +457,7 @@ pub async fn record_task_events(
                     tracing::warn!(%error, "history: could not remove the oldest entries");
                 }
             }
-            Ok(TaskEvent::Uploaded { id, url, thumbnail_url, deletion_url, path }) => {
+            Ok(TaskEvent::Uploaded { id, url, thumbnail_url, deletion_url, path, file_name }) => {
                 // A task can save twice (to its folder and through the dialog): the upload names the file it sent.
                 let at = match &path {
                     Some(path) => saves.iter().rposition(|(task, saved, _)| *task == id && saved == path),
@@ -448,7 +473,7 @@ pub async fn record_task_events(
                         Err(error) => tracing::warn!(path = %path.display(), %error, "history: could not record an uploaded file"),
                     }
                 }
-                match record_upload(&history, saved, &url, thumbnail_url.as_deref(), deletion_url.as_deref(), clock.now()) {
+                match record_upload(&history, saved, &file_name, &url, thumbnail_url.as_deref(), deletion_url.as_deref(), clock.now()) {
                     Ok(entry) => {
                         if uploads.len() == LINKABLE_SAVES {
                             uploads.pop_front();
@@ -497,7 +522,7 @@ fn record_saved(history: &History, path: &Path, now: jiff::civil::DateTime) -> R
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "saved path has no UTF-8 file name"))?;
     let kind = kind_for_path(path);
-    let (width, height) = match png_dimensions(path) {
+    let (width, height) = match image_dimensions(path) {
         Some((width, height)) if kind == HistoryKind::Image => (Some(width), Some(height)),
         _ => (None, None),
     };
@@ -547,10 +572,11 @@ fn record_short(history: &History, upload: Option<(i64, String)>, short_url: &st
 }
 
 /// Links an upload to the entry of its saved file when that entry still exists. Otherwise adds an
-/// entry of kind `Url`, named after the last segment of the URL. Returns the entry's id.
+/// entry named `file_name`. Returns the entry's id.
 fn record_upload(
     history: &History,
     saved: Option<(i64, PathBuf)>,
+    file_name: &str,
     url: &str,
     thumbnail_url: Option<&str>,
     deletion_url: Option<&str>,
@@ -564,8 +590,8 @@ fn record_upload(
     }
     history.add(&NewHistoryItem {
         time: now,
-        kind: HistoryKind::Url,
-        file_name: upload_file_name(url),
+        kind: kind_for_path(Path::new(file_name)),
+        file_name: file_name.to_owned(),
         path: None,
         url: Some(url.to_owned()),
         thumbnail_url: thumbnail_url.map(str::to_owned),
@@ -597,12 +623,75 @@ fn upload_file_name(url: &str) -> String {
     path.rsplit('/').find(|segment| !segment.is_empty()).unwrap_or(url).to_owned()
 }
 
-/// Width and height from the IHDR chunk of a PNG file. `None` for other files, or when the header
-/// does not read. Only the header is decoded.
-fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
-    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-        return None;
+/// Width and height from the header of a PNG, JPEG, GIF, BMP or WebP file. `None` for other files,
+/// or when the header does not read. Only the header is read.
+fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if extension == "png" {
+        return png_dimensions(path);
     }
+    let mut file = io::BufReader::new(fs::File::open(path).ok()?);
+    match extension.as_str() {
+        "jpg" | "jpeg" => jpeg_dimensions(&mut file),
+        "gif" => {
+            let h = header::<10>(&mut file)?;
+            h.starts_with(b"GIF8").then(|| (u16::from_le_bytes([h[6], h[7]]).into(), u16::from_le_bytes([h[8], h[9]]).into()))
+        }
+        "bmp" => {
+            let h = header::<26>(&mut file)?;
+            let side = |at: usize| i32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]).unsigned_abs();
+            (h.starts_with(b"BM") && h[14] >= 40).then(|| (side(18), side(22)))
+        }
+        "webp" => {
+            let h = header::<30>(&mut file)?;
+            let wide = |at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], 0]) + 1;
+            let side = |at: usize| u32::from(u16::from_le_bytes([h[at], h[at + 1]]) & 0x3fff);
+            match (&h[..4], &h[8..16]) {
+                (b"RIFF", b"WEBPVP8X") => Some((wide(24), wide(27))),
+                (b"RIFF", b"WEBPVP8 ") => Some((side(26), side(28))),
+                (b"RIFF", b"WEBPVP8L") => {
+                    let bits = u32::from_le_bytes([h[21], h[22], h[23], h[24]]);
+                    Some(((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn header<const N: usize>(file: &mut impl Read) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The size in the first frame header (SOF), past the segments before it.
+fn jpeg_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
+    (header::<2>(file)? == [0xff, 0xd8]).then_some(())?;
+    loop {
+        let [mark, mut kind] = header::<2>(file)?;
+        if mark != 0xff {
+            return None;
+        }
+        // Any number of 0xFF fill bytes may come before a marker.
+        while kind == 0xff {
+            [kind] = header::<1>(file)?;
+        }
+        let [high, low] = header::<2>(file)?;
+        match kind {
+            0xc0..=0xcf if !matches!(kind, 0xc4 | 0xc8 | 0xcc) => {
+                let h = header::<5>(file)?;
+                return Some((u16::from_be_bytes([h[3], h[4]]).into(), u16::from_be_bytes([h[1], h[2]]).into()));
+            }
+            0xda => return None,
+            _ => file.seek_relative(i64::from(u16::from_be_bytes([high, low])).checked_sub(2)?).ok()?,
+        }
+    }
+}
+
+/// Width and height from the IHDR chunk of a PNG file.
+fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
     let file = fs::File::open(path).ok()?;
     match png::Decoder::new(io::BufReader::new(file)).read_info() {
         Ok(reader) => {

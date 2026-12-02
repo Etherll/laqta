@@ -37,8 +37,7 @@ impl LibraryTab {
     }
 }
 
-/// The history query behind a tab. Uploads have no query filter, so that tab asks for more rows
-/// and [`keep`] drops the ones without a link.
+/// The history query behind a tab.
 pub fn query(tab: LibraryTab, search: &str, limit: u32) -> HistoryQuery {
     let text = search.trim();
     HistoryQuery {
@@ -48,14 +47,10 @@ pub fn query(tab: LibraryTab, search: &str, limit: u32) -> HistoryQuery {
             LibraryTab::Files => Some(HistoryKind::File),
             LibraryTab::Recent | LibraryTab::Uploads => None,
         },
-        limit: if tab == LibraryTab::Uploads { limit * 4 } else { limit },
+        uploaded: tab == LibraryTab::Uploads,
+        limit,
         ..Default::default()
     }
-}
-
-/// Whether an item belongs on the tab once fetched.
-pub fn keep(tab: LibraryTab, item: &HistoryItem) -> bool {
-    tab != LibraryTab::Uploads || item.url.is_some()
 }
 
 /// What a library list shows in place of its cards.
@@ -239,7 +234,10 @@ mod tests {
     fn tabs_filter_by_kind_and_link() {
         assert_eq!(query(LibraryTab::Images, "", 24).kind, Some(HistoryKind::Image));
         assert_eq!(query(LibraryTab::Recent, "  cat ", 24).text.as_deref(), Some("cat"));
-        assert_eq!(query(LibraryTab::Uploads, "", 24).limit, 96);
+        let uploads = query(LibraryTab::Uploads, "", 24);
+        assert!(uploads.uploaded);
+        assert_eq!(uploads.limit, 24);
+        assert!(!query(LibraryTab::Recent, "", 24).uploaded);
         let item = HistoryItem {
             id: 1,
             time: date(2026, 11, 8).at(0, 0, 0, 0),
@@ -257,8 +255,6 @@ mod tests {
             thumbnail_path: None,
             tags: vec![],
         };
-        assert!(!keep(LibraryTab::Uploads, &item));
-        assert!(keep(LibraryTab::Recent, &item));
         let c = card(&item, date(2026, 11, 8).at(12, 0, 0, 0));
         assert_eq!(c.meta, "10×5 · 2.0 KB");
         assert_eq!(c.when, "Today 00:00");

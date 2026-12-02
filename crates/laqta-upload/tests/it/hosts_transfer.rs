@@ -137,12 +137,29 @@ fn s3_object_urls_for_path_style_virtual_host_and_public_base() {
 
     config.public_url_base = Some("https://cdn.example.com/media".to_owned());
     assert_eq!(s3::object_url(&config, "shots/a b.png").unwrap(), "https://cdn.example.com/media/shots/a%20b.png");
+
+    // ShareX stores both without a scheme, and adds it as it uploads.
+    config.public_url_base = Some("cdn.example.com".to_owned());
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://cdn.example.com/a.png");
+    config.public_url_base = None;
+    config.endpoint = "s3.amazonaws.com".to_owned();
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://my-bucket.s3.amazonaws.com/a.png");
+    config.bucket = "img.example.com".to_owned();
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://s3.amazonaws.com/img.example.com/a.png");
+    config.bucket = "my-bucket".to_owned();
+    config.endpoint = "minio.lan:9000".to_owned();
+    config.use_path_style = true;
+    assert_eq!(s3::object_url(&config, "a.png").unwrap(), "https://minio.lan:9000/my-bucket/a.png");
 }
 
 #[test]
 fn ftp_file_urls_join_the_base_and_encode_the_name() {
-    assert_eq!(ftp::file_url("https://files.example.com/pub/", "Laqta 1#2.png"), "https://files.example.com/pub/Laqta%201%232.png");
-    assert_eq!(ftp::file_url("https://files.example.com", "a.png"), "https://files.example.com/a.png");
+    let url = |base, name| ftp::file_url(base, name).unwrap();
+    assert_eq!(url("https://files.example.com/pub/", "Laqta 1#2.png"), "https://files.example.com/pub/Laqta%201%232.png");
+    assert_eq!(url("https://files.example.com", "a.png"), "https://files.example.com/a.png");
+    assert_eq!(url("files.example.com/pub", "a.png"), "https://files.example.com/pub/a.png");
+    assert_eq!(url("ftp://files.example.com", "a.png"), "ftp://files.example.com/a.png");
+    assert_eq!(ftp::file_url(" ", "a.png"), None, "a name alone is no link");
 }
 
 #[test]

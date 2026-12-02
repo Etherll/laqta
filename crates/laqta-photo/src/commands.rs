@@ -44,6 +44,10 @@ pub enum Command {
     DuplicateLayer {
         layer: LayerId,
     },
+    /// Puts a group that holds the layer in the layer's place.
+    GroupLayer {
+        layer: LayerId,
+    },
     MoveLayer {
         layer: LayerId,
         direction: Direction,
@@ -185,6 +189,22 @@ impl PhotoEditor {
                     *last = index + 1;
                 }
                 Ok((vec![Change::Insert { path: new_path, layer: Box::new(copy) }], Some(new_id)))
+            }
+            Command::GroupLayer { layer } => {
+                let (path, before) = self.find_unlocked(layer)?;
+                // An adjustment changes what is under it, and a group has nothing under it inside.
+                if matches!(before.kind, LayerKind::Adjustment(_)) {
+                    return Err(PhotoError::Invalid("an adjustment layer can't be grouped on its own"));
+                }
+                let id = self.alloc_id();
+                // The group blends as the layer did, so the picture stays the same.
+                let mut inner = before.clone();
+                inner.blend = BlendMode::Normal;
+                inner.opacity = 1.0;
+                let mut after = Layer::new(id, "Group", LayerKind::Group(vec![inner]));
+                after.blend = before.blend;
+                after.opacity = before.opacity;
+                Ok((vec![Change::Replace { path, before: Box::new(before), after: Box::new(after) }], Some(id)))
             }
             Command::MoveLayer { layer, direction } => {
                 let (path, _) = self.find_unlocked(layer)?;

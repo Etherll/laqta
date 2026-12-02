@@ -38,6 +38,11 @@ mod manifest;
 mod ocr;
 #[cfg(target_os = "macos")]
 mod permissions;
+// Unix only, even in tests: it reads Unix bytes into an `OsString`.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+mod procargs;
+#[cfg(target_os = "macos")]
+pub mod process;
 #[cfg(target_os = "macos")]
 mod secrets;
 #[cfg(target_os = "macos")]

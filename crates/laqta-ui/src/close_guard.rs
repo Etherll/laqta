@@ -1,4 +1,4 @@
-//! Asks before a window with unsaved edits closes (the editor and the photo editor).
+//! Asks before a window with unsaved edits closes (the editors, Image effects and Settings).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ thread_local! {
 /// What a guarded window says in its prompt and does with each answer.
 pub(crate) struct Guard<T> {
     /// True while closing would lose edits.
-    pub dirty: fn(&T) -> bool,
+    pub dirty: fn(&T, &App) -> bool,
     pub message: fn(&T) -> &'static str,
     pub detail: fn(&T) -> &'static str,
     /// The first answer ("Save", "Use edits"). The window stays open until the save lands.
@@ -34,7 +34,7 @@ pub(crate) fn install<T: 'static>(guard: fn() -> Guard<T>, window: &mut Window, 
     let hook: Hook = Rc::new(move |window, cx| {
         let Some(view) = this.upgrade() else { return true };
         let guard = guard();
-        let prompt = texts(&guard, view.read(cx));
+        let prompt = texts(&guard, view.read(cx), cx);
         ask(prompt, guard.on_keep, this.clone(), window, cx)
     });
     let id = window.window_handle().window_id();
@@ -52,8 +52,8 @@ pub(crate) fn request_close(window: &mut Window, cx: &mut App) {
 }
 
 /// The prompt's message, detail and first answer, or `None` when nothing would be lost.
-fn texts<T>(guard: &Guard<T>, state: &T) -> Option<[&'static str; 3]> {
-    (guard.dirty)(state).then(|| [(guard.message)(state), (guard.detail)(state), (guard.keep)(state)])
+fn texts<T>(guard: &Guard<T>, state: &T, cx: &App) -> Option<[&'static str; 3]> {
+    (guard.dirty)(state, cx).then(|| [(guard.message)(state), (guard.detail)(state), (guard.keep)(state)])
 }
 
 /// True when the window may close now. Otherwise it shows the prompt and acts on the answer later.

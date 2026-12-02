@@ -129,8 +129,13 @@ pub struct App {
     pub(crate) last_recording_area: std::sync::Mutex<Option<PhysRect>>,
     /// The running auto capture's stop flag.
     pub(crate) auto_capture: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// Live watch-folder handles; replaced by `start_watch_folders`.
-    pub(crate) watches: std::sync::Mutex<Vec<laqta_ports::WatchHandle>>,
+    /// The running scrolling capture's stop flag.
+    pub(crate) scrolling: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Live watch-folder handles, each with its folder's settings; replaced by `start_watch_folders`.
+    pub(crate) watches: std::sync::Mutex<Vec<(laqta_domain::settings::WatchFolder, laqta_ports::WatchHandle)>>,
+    /// The folders the last `start_watch_folders` could not watch, with why: a save that changes nothing about
+    /// them does not tell the user again.
+    pub(crate) watch_refused: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
     /// What the borderless and top-most toggles switched on.
     pub(crate) window_toggles: crate::tools::WindowToggles,
     /// The history the windows edit, once `main` attaches it (`history.rs`).
@@ -164,7 +169,9 @@ impl App {
             finishing_recordings: 0.into(),
             last_recording_area: std::sync::Mutex::new(None),
             auto_capture: std::sync::Mutex::new(None),
+            scrolling: std::sync::Mutex::new(None),
             watches: std::sync::Mutex::new(Vec::new()),
+            watch_refused: std::sync::Mutex::new(Vec::new()),
             window_toggles: Default::default(),
             history: std::sync::OnceLock::new(),
             effects,
@@ -194,6 +201,16 @@ impl App {
 
     pub fn stop_all(&self) {
         self.task.stop_all();
+    }
+
+    /// The `%i` number the next saved file gets.
+    pub fn name_counter(&self) -> u64 {
+        self.task.name_counter()
+    }
+
+    /// Goes on from the number an earlier run ended with.
+    pub fn set_name_counter(&self, next: u64) {
+        self.task.set_name_counter(next);
     }
 
     /// Every task that is queued or running, lowest id first.
@@ -302,9 +319,13 @@ impl App {
 
     /// Submits one upload per file for `paths`, with each folder expanded to the files inside it, recursively. The
     /// file routes, the folder route, the clipboard, the CLI and Send To all come here. A declined or cancelled
-    /// confirmation submits nothing.
+    /// confirmation submits nothing, and folders with no file at all are an error.
     pub async fn upload_paths(self: &Arc<Self>, paths: Vec<PathBuf>, workflow: Option<WorkflowId>) -> Result<Vec<TaskId>, AppError> {
-        let files = files::files_under(self.ports.spawner.as_ref(), paths).await.map_err(|error| AppError::Io(error.to_string()))?;
+        let files =
+            files::files_under(self.ports.spawner.as_ref(), paths.clone()).await.map_err(|error| AppError::Io(error.to_string()))?;
+        if files.is_empty() && !paths.is_empty() {
+            return Err(AppError::Unsupported("the folder has no files".into()));
+        }
         self.confirm_upload_many(files, workflow).await
     }
 
@@ -313,18 +334,38 @@ impl App {
     async fn confirm_upload_many(self: &Arc<Self>, files: Vec<PathBuf>, workflow: Option<WorkflowId>) -> Result<Vec<TaskId>, AppError> {
         if files.len() > MULTI_UPLOAD_CONFIRM_ABOVE {
             let text = format!("Upload {} files?", files.len());
-            let confirmed = match self.ports.prompt.confirm("Upload files", &text).await {
-                Ok(confirmed) => confirmed,
-                Err(PortError::Cancelled) => false,
-                // No way to ask: upload, as ShareX does with its warning turned off.
-                Err(PortError::Unsupported(_)) => true,
-                Err(error) => return Err(AppError::from(error)),
-            };
-            if !confirmed {
+            if !self.confirmed("Upload files", &text).await? {
                 return Ok(Vec::new());
             }
         }
         Ok(self.upload_files(files, workflow))
+    }
+
+    /// Exit, after asking when a quit would drop what is being uploaded or saved, whichever way the exit was asked
+    /// for: a shortcut, the tray, the command line or another instance. A no changes nothing.
+    async fn may_exit(&self) -> Dispatched {
+        let text = match self.task.unfinished().len() {
+            0 => return Dispatched::Exit,
+            1 => "A capture or upload is not finished, and is lost if Laqta exits now. Exit?".to_owned(),
+            n => format!("{n} captures or uploads are not finished, and are lost if Laqta exits now. Exit?"),
+        };
+        match self.ports.prompt.confirm("Exit Laqta", &text).await {
+            Ok(true) => Dispatched::Exit,
+            Ok(false) | Err(PortError::Cancelled) => Dispatched::Done,
+            // No way to ask.
+            Err(_) => Dispatched::Exit,
+        }
+    }
+
+    /// Whether the user says yes to an upload.
+    async fn confirmed(&self, title: &str, text: &str) -> Result<bool, AppError> {
+        match self.ports.prompt.confirm(title, text).await {
+            Ok(confirmed) => Ok(confirmed),
+            Err(PortError::Cancelled) => Ok(false),
+            // No way to ask: upload, as ShareX does with its warning turned off.
+            Err(PortError::Unsupported(_)) => Ok(true),
+            Err(error) => Err(AppError::from(error)),
+        }
     }
 
     /// Submits one Upload job with the workflow's settings: text, a file, a URL to re-upload or a URL to
@@ -388,7 +429,7 @@ impl App {
 
     /// Reads the clipboard on the blocking pool, so the OS clipboard never stalls the async worker. A panic in the
     /// read resumes here, as it would have from the read itself.
-    async fn clipboard_get(&self) -> Result<Option<ClipboardContent>, PortError> {
+    pub async fn clipboard_get(&self) -> Result<Option<ClipboardContent>, PortError> {
         let clipboard = Arc::clone(&self.ports.clipboard);
         let (tx, rx) = oneshot::channel();
         self.ports
@@ -407,8 +448,21 @@ impl App {
 
     /// "Upload from clipboard": an image becomes a capture with the upload flag, each file is one upload, a URL
     /// is downloaded and uploaded, and other text is uploaded as text. An empty clipboard is an error.
-    async fn clipboard_upload(self: &Arc<Self>, mut ts: TaskSettings, workflow: Option<WorkflowId>) -> Result<Dispatched, AppError> {
-        match self.clipboard_get().await.map_err(AppError::from)? {
+    /// With `show` the user sees what it is first, and may keep it from being uploaded.
+    async fn clipboard_upload(
+        self: &Arc<Self>,
+        mut ts: TaskSettings,
+        workflow: Option<WorkflowId>,
+        show: bool,
+    ) -> Result<Dispatched, AppError> {
+        let content = self.clipboard_get().await.map_err(AppError::from)?;
+        if show
+            && let Some((title, text)) = content.as_ref().and_then(shown)
+            && !self.confirmed(title, &text).await?
+        {
+            return Ok(Dispatched::Done);
+        }
+        match content {
             Some(ClipboardContent::Image(image)) => {
                 ts.after_capture.insert(AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST);
                 Ok(self.submit(CaptureImage::Image(image), ts, None))
@@ -536,11 +590,18 @@ impl App {
                 }
                 Ok(self.upload(UploadSource::Text(text), ts))
             }
-            Action::ClipboardUpload | Action::ClipboardUploadWithContentViewer => self.clipboard_upload(ts, workflow).await,
+            Action::ClipboardUpload => self.clipboard_upload(ts, workflow, false).await,
+            Action::ClipboardUploadWithContentViewer => self.clipboard_upload(ts, workflow, true).await,
             Action::UploadUrl => {
                 let answer = match input {
                     ActionInput::Url(url) => url,
-                    _ => self.ports.prompt.ask_text("URL to upload", "").await.map_err(AppError::from)?,
+                    _ => {
+                        let copied = match self.clipboard_get().await {
+                            Ok(Some(ClipboardContent::Text(text))) => as_url(&text).map(str::to_owned),
+                            _ => None,
+                        };
+                        self.ports.prompt.ask_text("URL to upload", &copied.unwrap_or_default()).await.map_err(AppError::from)?
+                    }
                 };
                 let url = as_url(&answer).ok_or_else(not_a_url)?.to_owned();
                 Ok(self.upload(UploadSource::Url(url), ts))
@@ -576,12 +637,7 @@ impl App {
             }
             Action::FolderUpload => {
                 let Some(folder) = self.picked_folder().await? else { return Ok(Dispatched::Done) };
-                let paths =
-                    files::files_under(self.ports.spawner.as_ref(), vec![folder]).await.map_err(|error| AppError::Io(error.to_string()))?;
-                if paths.is_empty() {
-                    return Err(AppError::Unsupported("the folder has no files".into()));
-                }
-                Ok(first_task(self.confirm_upload_many(paths, workflow).await?))
+                Ok(first_task(self.upload_paths(vec![folder], workflow).await?))
             }
             Action::DragDropUpload => self.open(ToolWindow::Main),
             Action::ImageEditor => self.open(ToolWindow::Editor(one_file(input))),
@@ -611,7 +667,7 @@ impl App {
                 self.recording_abort();
                 Ok(Dispatched::Done)
             }
-            Action::ExitLaqta => Ok(Dispatched::Exit),
+            Action::ExitLaqta => Ok(self.may_exit().await),
             a if let Some(r) = self.guarded_tool_route(a, &ts, given.clone()).await => r,
             Action::ScrollingCapture => self.scrolling_capture(ts, workflow).await,
             Action::AutoCapture => self.auto_capture(None),
@@ -664,6 +720,28 @@ fn as_url(text: &str) -> Option<&str> {
     let lower = url.to_ascii_lowercase();
     let is_web = lower.starts_with("http://") || lower.starts_with("https://");
     (is_web && !url.contains(char::is_whitespace)).then_some(url)
+}
+
+/// What the user sees of the clipboard before it is uploaded: what is asked, and the content. `None` when it is empty.
+fn shown(content: &ClipboardContent) -> Option<(&'static str, String)> {
+    /// Longer text is cut: what it is shows long before this.
+    const LONGEST: usize = 4000;
+    match content {
+        ClipboardContent::Image(image) => Some(("Upload this image?", format!("{} × {} px", image.width(), image.height()))),
+        ClipboardContent::Files(paths) if !paths.is_empty() => {
+            let paths: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
+            Some(("Upload these files?", paths.join("\n")))
+        }
+        ClipboardContent::Text(text) if !text.is_empty() => {
+            let title = if as_url(text).is_some() { "Upload what this link points to?" } else { "Upload this text?" };
+            let mut cut: String = text.chars().take(LONGEST).collect();
+            if cut.len() < text.len() {
+                cut.push('…');
+            }
+            Some((title, cut))
+        }
+        _ => None,
+    }
 }
 
 fn not_a_url() -> AppError {

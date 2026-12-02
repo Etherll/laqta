@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use laqta_domain::workflow::{ToastClickAction, ToastOptions};
+use laqta_ports::Toast;
 use laqta_update::install::{self, Installer, Platform, Staging};
-use laqta_update::{HttpFetcher, Release, UpdateError, Version};
+use laqta_update::{HttpFetcher, ProgressCallback, Release, UpdateError, Version};
 
 fn current() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| unreachable!("the crate version parses"))
@@ -48,13 +51,13 @@ impl Updater {
         Ok((line, installable))
     }
 
-    /// Installs what the last check found, the way that check said it would. The caller quits Laqta on
-    /// `Ok`.
-    pub async fn install(&self) -> Result<(), String> {
+    /// Installs what the last check found, the way that check said it would. `progress` gets the download's bytes so
+    /// far and the total when known. The caller quits Laqta on `Ok`.
+    pub async fn install(&self, progress: ProgressCallback) -> Result<(), String> {
         let found = self.found.lock().ok().and_then(|slot| slot.clone()).ok_or("check for updates first")?;
         let installer = found.installer.ok_or("this copy doesn't update itself; download the new version instead")?;
         let _installing = self.begin().ok_or("an update is already being installed")?;
-        install(found.release, self.data.clone(), installer).await
+        install(found.release, self.data.clone(), installer, progress).await
     }
 
     /// Claims the one install slot; the guard frees it on every way out, a panic included.
@@ -68,6 +71,84 @@ struct Installing<'a>(&'a AtomicBool);
 impl Drop for Installing<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Where the daily check is noted (`laqta_update::CheckNote`).
+const NOTE: &str = "update-check";
+/// The first check waits for start-up to be over.
+const FIRST_LOOK: Duration = Duration::from_secs(60);
+/// A check that failed is tried again after this.
+const RETRY: Duration = Duration::from_secs(3600);
+
+/// Checks for an update once a day while `on` answers true, and passes each newer release to `tell` once. It wakes
+/// only when a check is due: while checks are off it waits for `changed`, which the settings save signals. Returns when
+/// `changed` has no sender left; until then it needs a thread of its own.
+pub fn watch(data: &Path, on: impl Fn() -> bool, changed: &std::sync::mpsc::Receiver<()>, tell: impl Fn(&Release)) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let note = data.join(NOTE);
+    let mut wait = FIRST_LOOK;
+    loop {
+        if !on() {
+            if changed.recv().is_err() {
+                return;
+            }
+            continue;
+        }
+        let due = Duration::from_secs(read(&note).due_in(jiff::Timestamp::now().as_second()));
+        match changed.recv_timeout(wait.max(due)) {
+            Ok(()) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !on() {
+            continue;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        let checked = daily(&note, now, || futures_lite::future::block_on(laqta_http::run(check())), &tell);
+        wait = if checked { Duration::ZERO } else { RETRY };
+    }
+}
+
+fn read(note: &Path) -> laqta_update::CheckNote {
+    laqta_update::CheckNote::parse(&std::fs::read_to_string(note).unwrap_or_default())
+}
+
+/// The daily check, when it is due. False when it failed, or its note can't be kept, to be tried again later: a
+/// check whose note is lost would otherwise be due again at once.
+fn daily(note: &Path, now: i64, check: impl FnOnce() -> Result<Option<Release>, String>, tell: &dyn Fn(&Release)) -> bool {
+    let mut noted = read(note);
+    if noted.due_in(now) > 0 {
+        return true;
+    }
+    let release = match check() {
+        Ok(release) => release,
+        Err(error) => {
+            tracing::info!(%error, "the daily update check failed");
+            return false;
+        }
+    };
+    let new = noted.record(now, release.as_ref()).cloned();
+    // Noted first: a note that can't be kept would tell of the same release at every check.
+    if let Err(error) = std::fs::write(note, noted.to_text()) {
+        tracing::warn!(%error, "the daily update check can't be noted");
+        return false;
+    }
+    if let Some(release) = new {
+        tell(&release);
+    }
+    true
+}
+
+/// The notice that `release` is out.
+pub fn notice(release: &Release, options: ToastOptions) -> Toast {
+    Toast {
+        title: format!("Laqta {} is available", release.tag),
+        body: "Click to see what's new. Settings has the update, under General.".to_owned(),
+        image: None,
+        path: None,
+        url: Some(release.url.clone()),
+        options: ToastOptions { duration_ms: options.duration_ms.max(8000), left_click: ToastClickAction::OpenUrl, ..options },
     }
 }
 
@@ -108,13 +189,13 @@ fn runs_from_appimage() -> bool {
 /// Downloads `release` and puts it in place. Only the downloads run on the HTTP runtime
 /// (`laqta_http::run`, which needs owned, `'static` work); staging, unpacking, swapping and the
 /// process starts block, so they stay on the caller's executor and never hold up uploads.
-async fn install(release: Release, data: PathBuf, installer: Installer) -> Result<(), String> {
+async fn install(release: Release, data: PathBuf, installer: Installer, progress: ProgressCallback) -> Result<(), String> {
     let text = |e: UpdateError| e.to_string();
     match installer {
         Installer::Velopack { update_exe } => {
             let dir = data.join("updates");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let package = laqta_http::run(async move { laqta_update::download_windows_update(&fetcher(), &release, &dir).await })
+            let package = laqta_http::run(async move { laqta_update::download_windows_update(&fetcher(), &release, &dir, progress).await })
                 .await
                 .map_err(text)?;
             let (program, args) = laqta_update::velopack_apply_command(&update_exe, &package);
@@ -122,14 +203,14 @@ async fn install(release: Release, data: PathBuf, installer: Installer) -> Resul
         }
         Installer::AppImage { image } => {
             let staging = Staging::beside(&image).map_err(text)?;
-            let new = download(release, laqta_update::APPIMAGE_ASSET, staging.path()).await?;
+            let new = download(release, laqta_update::APPIMAGE_ASSET, staging.path(), progress).await?;
             install::replace_appimage(&new, &image).map_err(text)?;
             drop(staging);
             restart_after_exit(&image, None, false);
         }
         Installer::MacApp { bundle } => {
             let staging = Staging::beside(&bundle).map_err(text)?;
-            let zip = download(release, laqta_update::MAC_APP_ASSET, staging.path()).await?;
+            let zip = download(release, laqta_update::MAC_APP_ASSET, staging.path(), progress).await?;
             let (program, args) = install::unpack_command(&zip, staging.path());
             match Command::new(program).args(args).status() {
                 Ok(status) if status.success() => {}
@@ -145,9 +226,11 @@ async fn install(release: Release, data: PathBuf, installer: Installer) -> Resul
 }
 
 /// Downloads the release's `asset` into `dir` on the HTTP runtime, checked against `SHA256SUMS`.
-async fn download(release: Release, asset: &'static str, dir: &Path) -> Result<PathBuf, String> {
+async fn download(release: Release, asset: &'static str, dir: &Path, progress: ProgressCallback) -> Result<PathBuf, String> {
     let dir = dir.to_path_buf();
-    laqta_http::run(async move { laqta_update::download_asset(&fetcher(), &release, asset, &dir).await }).await.map_err(|e| e.to_string())
+    laqta_http::run(async move { laqta_update::download_asset(&fetcher(), &release, asset, &dir, progress).await })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn fetcher() -> HttpFetcher {
@@ -171,6 +254,8 @@ fn restart_after_exit(target: &Path, remove: Option<&Path>, bundle: bool) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn release() -> Release {
@@ -181,6 +266,35 @@ mod tests {
             url: "https://example.invalid/v9".into(),
             assets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_release_is_told_once_and_a_failed_check_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join(NOTE);
+        let told = std::cell::RefCell::new(Vec::new());
+        let look = |now: i64, found: Result<Option<&str>, String>| {
+            let mut asked = false;
+            let found = found.map(|tag| tag.map(|tag| Release { tag: tag.into(), ..release() }));
+            let check = || {
+                asked = true;
+                found
+            };
+            let done = daily(&note, now, check, &|release| told.borrow_mut().push(release.tag.clone()));
+            (asked, done)
+        };
+        assert_eq!(look(1_000, Err("offline".into())), (true, false), "a failed check is tried again later");
+        let unwritable = dir.path().join("a-folder");
+        std::fs::create_dir(&unwritable).unwrap();
+        assert!(!daily(&unwritable, 1_000, || Ok(None), &|_| {}), "a note that can't be kept waits like a failure");
+        let look = |now, found| look(now, found).0;
+        assert!(look(2_000, Ok(Some("v9.0.0"))), "the failed check counted");
+        assert!(!look(2_000 + 3_600, Ok(Some("v9.0.0"))), "checked twice in a day");
+        assert!(look(2_000 + 86_400, Ok(Some("v9.0.0"))));
+        assert!(look(2_000 + 2 * 86_400, Ok(None)));
+        assert!(look(2_000 + 3 * 86_400, Ok(Some("v9.1.0"))));
+        assert_eq!(*told.borrow(), ["v9.0.0", "v9.1.0"]);
+        assert_eq!(notice(&release(), ToastOptions::default()).url.as_deref(), Some("https://example.invalid/v9"));
     }
 
     #[test]
@@ -198,10 +312,10 @@ mod tests {
     #[test]
     fn an_install_follows_what_the_check_found() {
         let updater = Updater::new(PathBuf::from("data"));
-        let none = futures_lite_block_on(updater.install());
+        let none = futures_lite_block_on(updater.install(std::sync::Arc::new(|_, _| {})));
         assert_eq!(none, Err("check for updates first".to_owned()));
         *updater.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found { release: release(), installer: None });
-        let refused = futures_lite_block_on(updater.install());
+        let refused = futures_lite_block_on(updater.install(std::sync::Arc::new(|_, _| {})));
         assert_eq!(refused, Err("this copy doesn't update itself; download the new version instead".to_owned()));
     }
 

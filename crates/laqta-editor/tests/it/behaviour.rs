@@ -30,6 +30,88 @@ fn undo_redo_round_trips() {
     });
 }
 
+/// Undoing back to the saved image leaves nothing to save; a new edit after that does.
+#[test]
+fn undo_back_to_the_saved_image_is_unmodified() {
+    in_pool(|| {
+        let mut e = editor();
+        drag(&mut e, (5.0, 5.0), (30.0, 30.0), Mods::default());
+        e.execute(Command::Undo);
+        assert!(!e.is_modified());
+        e.execute(Command::Redo);
+        assert!(e.is_modified());
+        e.mark_saved();
+        e.execute(Command::Undo);
+        assert!(e.is_modified(), "the saved image has the mark");
+        e.execute(Command::Redo);
+        assert!(!e.is_modified());
+        e.execute(Command::Undo);
+        drag(&mut e, (8.0, 8.0), (20.0, 20.0), Mods::default());
+        assert!(e.is_modified(), "as many edits as the saved image, but not the same");
+        e.execute(Command::Undo);
+        assert!(e.is_modified());
+    });
+}
+
+/// A bent arrow is picked on its curve, not on the straight line between its ends.
+#[test]
+fn a_bent_arrow_is_picked_on_its_curve() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Arrow));
+        drag(&mut e, (4.0, 10.0), (60.0, 10.0), Mods::default());
+        drag(&mut e, (32.0, 10.0), (32.0, 46.0), Mods::default());
+        assert!(e.annotation_at(32.0, 28.0), "halfway to the control point");
+        assert!(!e.annotation_at(32.0, 10.0));
+    });
+}
+
+/// The clone of an area at the right edge is put on its left, not off the canvas.
+#[test]
+fn a_clone_at_the_edge_stays_on_the_canvas() {
+    in_pool(|| {
+        let mut e = editor();
+        let (w, _) = e.canvas_size();
+        let w = w as f32;
+        e.execute(Command::SetTool(Tool::Clone));
+        drag(&mut e, (w - 12.0, 5.0), (w - 2.0, 15.0), Mods::default());
+        match &e.annotations()[0].kind {
+            laqta_editor::AnnotationKind::CloneStamp { dst, .. } => assert_eq!((dst.x, dst.y), (w - 32.0, 5.0)),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+/// A text mark is typed in again, and one undo brings the first text back.
+#[test]
+fn a_picked_text_is_typed_in_again() {
+    let text = |e: &Editor| match &e.annotations()[0].kind {
+        laqta_editor::AnnotationKind::Text { text, .. } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let escape = || EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() };
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (50.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("helo".into()));
+        e.handle(escape());
+        e.execute(Command::SetTool(Tool::Select));
+        e.execute(Command::Deselect);
+        e.execute(Command::EditText);
+        assert!(!e.chrome().editing_text, "nothing is picked");
+        drag(&mut e, (20.0, 20.0), (20.0, 20.0), Mods::default());
+        e.execute(Command::EditText);
+        assert!(e.chrome().editing_text);
+        e.handle(EditorInput::Key { key: EditorKey::Backspace, mods: Mods::default() });
+        e.handle(EditorInput::Text("lo".into()));
+        e.handle(escape());
+        assert_eq!(text(&e), "hello");
+        e.execute(Command::Undo);
+        assert_eq!(text(&e), "helo");
+    });
+}
+
 #[test]
 fn export_matches_view() {
     in_pool(|| {
@@ -192,6 +274,23 @@ fn resize_handle_and_dirty_rects() {
     });
 }
 
+/// Shift keeps the proportions a mark had when the drag of its corner began.
+#[test]
+fn shift_keeps_the_proportions_of_a_resized_mark() {
+    in_pool(|| {
+        let mut e = editor();
+        let shift = Mods { shift: true, ..Mods::default() };
+        drag(&mut e, (10.0, 10.0), (30.0, 20.0), Mods::default());
+        drag(&mut e, (30.0, 20.0), (50.0, 22.0), shift);
+        let r = e.annotations()[0].kind.rect().unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (10.0, 10.0, 40.0, 20.0));
+        // From the other side: the opposite corner stays.
+        drag(&mut e, (10.0, 10.0), (30.0, 12.0), shift);
+        let r = e.annotations()[0].kind.rect().unwrap();
+        assert_eq!((r.right(), r.bottom(), r.w, r.h), (50.0, 30.0, 36.0, 18.0));
+    });
+}
+
 #[test]
 fn style_applies_to_the_selection() {
     in_pool(|| {
@@ -200,6 +299,55 @@ fn style_applies_to_the_selection() {
         let s = Style { border_color: Rgba::rgb(0, 0, 255), ..Style::default() };
         e.execute(Command::SetStyle(s));
         assert_eq!(e.annotations()[0].style.border_color, Rgba::rgb(0, 0, 255));
+    });
+}
+
+/// Picking a mark shows its own style, and changing one thing changes nothing else about it.
+#[test]
+fn a_picked_mark_keeps_the_rest_of_its_style() {
+    in_pool(|| {
+        let mut e = editor();
+        let red = Rgba::rgb(255, 0, 0);
+        let blue = Rgba::rgb(0, 0, 255);
+        e.execute(Command::SetStyle(Style { border_color: red, ..Style::default() }));
+        drag(&mut e, (10.0, 10.0), (30.0, 30.0), Mods::default());
+        e.execute(Command::Deselect);
+        e.execute(Command::SetStyle(Style { border_color: blue, ..Style::default() }));
+        e.execute(Command::SetTool(Tool::Select));
+        drag(&mut e, (10.0, 20.0), (10.0, 20.0), Mods::default());
+        let mut style = e.chrome().style;
+        assert_eq!((style.border_color, e.chrome().style_tool), (red, Tool::Rectangle));
+        style.border_size = 9.0;
+        e.execute(Command::SetStyle(style));
+        let mark = &e.annotations()[0].style;
+        assert_eq!((mark.border_color, mark.border_size), (red, 9.0));
+        e.execute(Command::Deselect);
+        let next = e.chrome().style;
+        assert_eq!((next.border_color, next.border_size), (blue, 4.0), "the next mark's style stays");
+    });
+}
+
+/// Text starts in the colour in hand with no box, balloons in letters that show on white, and each keeps
+/// its own style between uses.
+#[test]
+fn text_and_balloons_keep_styles_of_their_own() {
+    in_pool(|| {
+        let mut e = editor();
+        let blue = Rgba::rgb(0, 0, 255);
+        let green = Rgba::rgb(0, 255, 0);
+        e.execute(Command::SetStyle(Style { border_color: blue, border_size: 6.0, ..Style::default() }));
+        e.execute(Command::SetTool(Tool::Text));
+        let mut text = e.chrome().style;
+        assert_eq!((text.font.color, text.border_size), (blue, 0.0));
+        text.font.color = green;
+        e.execute(Command::SetStyle(text));
+        e.execute(Command::SetTool(Tool::SpeechBalloon));
+        assert_ne!(e.chrome().style.font.color, Rgba::WHITE, "a balloon is white inside");
+        assert_eq!(e.chrome().style.border_size, 6.0, "and has the border of the shapes");
+        e.execute(Command::SetTool(Tool::Rectangle));
+        assert_eq!((e.chrome().style.border_color, e.chrome().style.border_size), (blue, 6.0));
+        e.execute(Command::SetTool(Tool::Text));
+        assert_eq!(e.chrome().style.font.color, green);
     });
 }
 

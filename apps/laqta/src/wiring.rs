@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use laqta_app::{App, Dispatched, Ports, UploadSource};
-use laqta_domain::settings::{AutoCaptureOptions, SETTINGS_VERSION};
+use laqta_domain::action::ActionCategory;
+use laqta_domain::settings::{Adjustment, AutoCaptureOptions, SETTINGS_VERSION};
 use laqta_domain::{Action, KeyChord, Settings, WorkflowId};
 use laqta_library::{History, SettingsStore};
 use laqta_ports::{
@@ -496,7 +497,14 @@ async fn run_request(
 ) -> Result<Option<Vec<laqta_ports::TaskId>>, String> {
     use crate::requests::Route;
     match crate::requests::route(request, &app.settings())? {
-        Route::Dispatch(action, workflow) => dispatched(app.dispatch(action, workflow).await),
+        Route::Dispatch(action, workflow) => {
+            let result = app.dispatch(action, workflow).await;
+            if matches!(result, Ok(Dispatched::HotkeysToggled(_))) {
+                // The save registers or releases the shortcuts, as it does for the tray.
+                persist_hotkey_toggle(app.settings(), &importer.save);
+            }
+            dispatched(result)
+        }
         Route::DispatchFile(action, path, workflow) => {
             dispatched(app.dispatch_with(action, laqta_app::ActionInput::Files(vec![path]), workflow).await)
         }
@@ -511,18 +519,18 @@ async fn run_request(
             };
             dispatched(app.dispatch_with(action, input, workflow).await)
         }
-        Route::ImportUploader(path) => importer.uploader(&path).map(|id| {
-            tracing::info!(%id, "custom uploader imported");
-            Some(vec![])
-        }),
-        Route::ImportBackup(path) => importer.sharex(&path).map(|summary| {
-            tracing::info!(%summary, "ShareX backup imported");
-            Some(vec![])
-        }),
-        Route::ImportEffect(path) => importer.effect(&path).map(|name| {
-            tracing::info!(%name, "effect preset imported");
-            Some(vec![])
-        }),
+        Route::UploadMany(paths) => dispatched(app.dispatch_with(Action::FileUpload, laqta_app::ActionInput::Files(paths), None).await),
+        Route::ImportUploader(path) => {
+            let added = importer.uploader(&path).map(|id| id.strip_prefix("custom:").unwrap_or(&id).to_owned());
+            importer.announce(&path, "Custom uploader added", added)
+        }
+        Route::ImportBackup(path) => {
+            if !importer.may_replace_settings(&path).await {
+                return Ok(Some(vec![]));
+            }
+            importer.announce(&path, "ShareX backup imported", importer.sharex(&path))
+        }
+        Route::ImportEffect(path) => importer.announce(&path, "Effect preset added", importer.effect(&path)),
     }
 }
 
@@ -596,12 +604,14 @@ fn repair_loaded(s: &mut Settings) {
     }
 }
 
-/// Holds a quit while a stopped recording's file is being made, and for a moment after, so Task can record the
-/// file. A second quit ends the wait.
+/// Stops a running recording, and holds a quit while its file is being made and for a moment after, so Task can
+/// record the file. A second quit ends the wait.
 fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
     const STEP: Duration = Duration::from_millis(100);
     const TASK_LIMIT: Duration = Duration::from_secs(10);
     let asked_again = || !matches!(quit.recv_timeout(STEP), Err(mpsc::RecvTimeoutError::Timeout));
+    // A recording still running is kept, like one that was stopped first.
+    app.recording_stop();
     if !app.is_finishing_recording() {
         return;
     }
@@ -651,69 +661,52 @@ fn encoder_works(
     })
 }
 
-/// Brings each bounded number of the defaults back inside its `limits` range, so a hand-edited or
-/// imported file cannot hand a reader a value the window would refuse.
+/// Brings the bounded numbers of the defaults back inside their `limits` range (see
+/// `Settings::bring_into_range`), and logs each one that was moved.
 fn clamp_limits(s: &mut Settings) {
-    use laqta_domain::record::Quality;
-    use laqta_domain::settings::limits;
-    fn clamp(name: &str, value: &mut u32, (min, max): (u32, u32)) {
-        let bounded = (*value).clamp(min, max);
-        if bounded != *value {
-            tracing::warn!(setting = name, was = *value, now = bounded, "a setting was out of bounds; adjusted");
-            *value = bounded;
+    for adjustment in s.bring_into_range() {
+        match adjustment {
+            Adjustment::Number { setting, was, now } => {
+                tracing::warn!(setting, was, now, "a setting was out of bounds; adjusted");
+            }
+            Adjustment::EmptyRegion => tracing::warn!("the custom region had no size; dropped"),
         }
     }
-    let d = &mut s.defaults;
-    clamp("fps", &mut d.recording.fps, limits::FPS);
-    clamp("gif_fps", &mut d.recording.gif_fps, limits::GIF_FPS);
-    if d.recording.gif_max_width != 0 {
-        clamp("gif_max_width", &mut d.recording.gif_max_width, limits::GIF_MAX_WIDTH);
+}
+
+/// The platform's `Processes` port for recording recovery. Where there is none, every recording is taken to run and
+/// left alone.
+fn processes() -> Box<dyn laqta_ports::Processes> {
+    #[cfg(target_os = "linux")]
+    return Box::new(laqta_platform_linux::process::LinuxProcesses);
+    #[cfg(target_os = "macos")]
+    return Box::new(laqta_platform_macos::process::MacProcesses);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Box::new(stubs::NoProcesses)
+}
+
+/// The toast of an action that could not start.
+fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
+    laqta_ports::Toast {
+        title: format!("{} failed", laqta_ui::i18n::action_label(action)),
+        body: error.to_string(),
+        image: None,
+        path: None,
+        url: None,
+        options,
     }
-    clamp("countdown_secs", &mut d.recording.countdown_secs, limits::COUNTDOWN_SECS);
-    clamp("fixed_duration_secs", &mut d.recording.fixed_duration_secs, limits::FIXED_DURATION_SECS);
-    clamp("toast.duration_ms", &mut d.general.toast.duration_ms, limits::TOAST_DURATION_MS);
-    clamp("delay_ms", &mut d.capture.delay_ms, limits::DELAY_MS);
-    clamp("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX);
-    clamp("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX);
-    clamp("retries", &mut d.upload.retries, limits::RETRIES);
-    // The window refuses an empty region, and an untouched one would block every later Save.
-    if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
-        tracing::warn!("the custom region had no size; dropped");
-        d.capture.custom_region = None;
+}
+
+/// The toast of a saved FFmpeg path that is passed over.
+fn ffmpeg_not_used(path: &str, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
+    laqta_ports::Toast {
+        title: "That FFmpeg isn't used".to_owned(),
+        body: format!("There is no ffmpeg with an ffprobe beside it at {path}. Laqta uses another one."),
+        image: None,
+        path: None,
+        url: None,
+        options,
     }
-    let o = &mut d.capture.scrolling;
-    clamp("scrolling.start_delay_ms", &mut o.start_delay_ms, limits::DELAY_MS);
-    clamp("scrolling.scroll_delay_ms", &mut o.scroll_delay_ms, limits::SCROLL_DELAY_MS);
-    clamp("scrolling.max_frames", &mut o.max_frames, limits::SCROLL_FRAMES);
-    clamp("scrolling.scroll_amount", &mut o.scroll_amount, limits::SCROLL_AMOUNT);
-    clamp("scrolling.ignore_top", &mut o.ignore_top, limits::IGNORE_ROWS);
-    clamp("scrolling.ignore_bottom", &mut o.ignore_bottom, limits::IGNORE_ROWS);
-    match &mut d.recording.quality {
-        Quality::Bitrate(kbps) => clamp("quality.bitrate", kbps, limits::BITRATE_KBPS),
-        Quality::Crf(crf) => {
-            let mut value = u32::from(*crf);
-            clamp("quality.crf", &mut value, limits::CRF);
-            *crf = u8::try_from(value).unwrap_or(u8::MAX);
-        }
-        _ => {}
-    }
-    let e = &mut d.recording.encode;
-    // Zero means no limit for these two, so only a set number is brought back into range.
-    if e.max_height != 0 {
-        clamp("encode.max_height", &mut e.max_height, limits::MAX_HEIGHT);
-    }
-    if e.target_size_mb != 0 {
-        clamp("encode.target_size_mb", &mut e.target_size_mb, limits::TARGET_SIZE_MB);
-    }
-    clamp("encode.keyframe_secs", &mut e.keyframe_secs, limits::KEYFRAME_SECS);
-    clamp("encode.audio_kbps", &mut e.audio_kbps, limits::AUDIO_KBPS);
-    // The clamp works on u32; the two fields below are narrower, and their bounds fit them.
-    let mut colors = u32::from(e.gif_colors);
-    clamp("encode.gif_colors", &mut colors, limits::GIF_COLORS);
-    e.gif_colors = u16::try_from(colors).unwrap_or(u16::MAX);
-    let mut webp = u32::from(e.webp_quality);
-    clamp("encode.webp_quality", &mut webp, limits::WEBP_QUALITY);
-    e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
 }
 
 /// Saves the settings after `Action::DisableHotkeys` flipped them in memory. False when the save failed: the
@@ -919,7 +912,7 @@ fn sync_autostart_kind(autostart: &dyn laqta_ports::Autostart, run_as_admin: boo
 /// The new copy waits for this one to let go of the single-instance pipe.
 #[cfg(windows)]
 fn restart_elevated(quit_tx: &mpsc::Sender<()>) {
-    let mut args = crate::without_startup_delay(std::env::args().skip(1).collect());
+    let mut args = crate::without_startup_delay(crate::arguments().collect());
     args.push("-Elevated".to_owned());
     match laqta_platform_windows::elevation::relaunch_elevated_now(&args) {
         Ok(true) => {
@@ -1063,6 +1056,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     let ffmpeg_path = Arc::new(std::sync::RwLock::new(settings.defaults.recording.ffmpeg_path.clone()));
     let model_options: crate::models::SharedModelOptions = Arc::new(std::sync::RwLock::new(settings.models.clone()));
     let system_ocr = platform.os_ocr.as_ref().and(system_ocr_name()).map(str::to_owned);
+    let notifier: Arc<dyn laqta_ports::Notifier> = Arc::new(crate::notifier::AppNotifier { ui: ui.clone() });
     let ports = Ports {
         screen: platform.screen,
         clipboard: platform.clipboard,
@@ -1115,7 +1109,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         watcher: Arc::new(laqta_library::NotifyWatcher::default()),
         uploaders: uploaders.clone(),
         hover: platform.hover,
-        notifier: Arc::new(crate::notifier::AppNotifier { ui: ui.clone() }),
+        notifier: notifier.clone(),
         rng,
         host: stubs::host_info(),
         codecs: laqta_imaging::Codecs::builtin(),
@@ -1153,12 +1147,19 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     spawner.spawn(Box::pin(async move {
         loop {
             match events.recv().await {
-                Ok(event) => tracing::info!(?event, "task event"),
+                // A tick per second, or per percent of an upload, would bury the rest.
+                Ok(event @ (laqta_ports::TaskEvent::Progress { .. } | laqta_ports::TaskEvent::RecordingTick { .. })) => {
+                    tracing::debug!(event = crate::event_log::describe(&event), "task event")
+                }
+                Ok(event) => tracing::info!(event = crate::event_log::describe(&event), "task event"),
                 Err(async_broadcast::RecvError::Overflowed(skipped)) => tracing::warn!(skipped, "task events were skipped"),
                 Err(async_broadcast::RecvError::Closed) => break,
             }
         }
     }));
+    let name_counter = data.join("name-counter");
+    app.set_name_counter(crate::name_counter::load(&name_counter));
+    spawner.spawn(Box::pin(crate::name_counter::keep(app.clone(), name_counter.clone(), spawner.clone())));
     if let Some(h) = &history {
         h.release_when_idle(clock.clone(), spawner.clone());
         app.attach_history(h.clone());
@@ -1197,6 +1198,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let hotkeys = hotkeys.clone();
         let registered = registered.clone();
         let slot = hotkey_slot.clone();
+        let notifier = notifier.clone();
         let save_slot = save_slot.clone();
         let app = app.clone();
         Arc::new(move |action: Action, workflow: Option<WorkflowId>| {
@@ -1207,6 +1209,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             let slot = slot.clone();
             let save_slot = save_slot.clone();
             let blocking = spawner.clone();
+            let notifier = notifier.clone();
             spawner.spawn(Box::pin(async move {
                 match app.dispatch(action, workflow).await {
                     Ok(Dispatched::Exit) => {
@@ -1233,7 +1236,16 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     Err(laqta_ports::AppError::Cancelled) => tracing::debug!(?action, "cancelled"),
                     // A second capture key while the selection screen is open: the open one carries on.
                     Err(laqta_ports::AppError::Busy) => tracing::info!(?action, "a selection is already open; request dropped"),
-                    Err(e) => tracing::warn!(?action, "action failed: {e}"),
+                    Err(e) => {
+                        tracing::warn!(?action, "action failed: {e}");
+                        // The shortcut or the tray has nowhere else to say it. A recording tells its own failures.
+                        if action.category() != ActionCategory::ScreenRecord {
+                            let toast = action_failed(action, &e, app.settings().defaults.general.toast.clone());
+                            if let Err(error) = notifier.toast(toast) {
+                                tracing::warn!(%error, "the failure notice was not shown");
+                            }
+                        }
+                    }
                 }
             }));
         })
@@ -1273,6 +1285,8 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
 
     // Sandbox mode writes no settings; `-NoHotkeys` registers none.
     let use_hotkeys = !args.no_hotkeys;
+    // The settings save tells the update watcher when its switch flips, so the watcher sleeps while it is off.
+    let (update_switch, update_watch) = std::sync::mpsc::channel::<()>();
     let save_settings: crate::imports::SaveSettings = {
         let model_options = model_options.clone();
         let cloud_options = cloud_options.clone();
@@ -1292,10 +1306,12 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let installed = own_file().is_some_and(|file| installed_copy(&args, &file));
         let autostart = platform.autostart.clone();
         let run_as_admin = run_as_admin.clone();
+        let notifier = notifier.clone();
         Arc::new(move |s: Settings| {
             // A value no process could read the same way is refused before anything is written or applied.
             // A problem the saved settings already have is not this save's (a theme click, the shortcuts
             // switch, an import of something else), so only what this save introduces blocks it.
+            let checked_updates = app.settings().check_updates;
             let before = laqta_domain::settings::validate(&app.settings());
             if let Some(issue) = laqta_domain::settings::validate(&s).into_iter().find(|issue| !before.contains(issue)) {
                 return Err(issue.to_string());
@@ -1314,19 +1330,33 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             if let Ok(mut c) = cloud_options.write() {
                 *c = s.cloud.clone();
             }
-            if let Ok(mut p) = ffmpeg_path.write() {
+            let mut new_ffmpeg = None;
+            if let Ok(mut p) = ffmpeg_path.write()
+                && *p != s.defaults.recording.ffmpeg_path
+            {
                 p.clone_from(&s.defaults.recording.ffmpeg_path);
+                new_ffmpeg = Some(p.clone()).filter(|path| !path.trim().is_empty());
             }
             app.set_settings(s.clone());
+            if s.check_updates != checked_updates {
+                let _ = update_switch.send(());
+            }
             // Keyring reads and the hotkey portal can each take seconds; the caller (often the UI
             // thread) returns at once. Hotkeys re-register only when the bindings changed.
             let (app_b, hotkeys, registered, hotkey_dispatch) = (app.clone(), hotkeys.clone(), registered.clone(), hotkey_dispatch.clone());
             let (uploaders, host_deps, accounts) = (uploaders.clone(), host_deps.clone(), accounts.clone());
             let blocking = spawner.clone();
             let autostart = autostart.clone();
+            let notifier = notifier.clone();
             spawner.spawn(Box::pin(async move {
                 blocking
                     .run_blocking(Box::new(move || {
+                        if let Some(path) = new_ffmpeg.filter(|path| !laqta_media::leads_to_ffmpeg(path)) {
+                            let toast = ffmpeg_not_used(&path, app_b.settings().defaults.general.toast.clone());
+                            if let Err(error) = notifier.toast(toast) {
+                                tracing::warn!(%error, "the FFmpeg notice was not shown");
+                            }
+                        }
                         // Only Windows has an elevated kind of entry. It is a process call, so it stays off the UI thread.
                         // Serialized, and from the latest settings: two quick saves that flip it back and forth
                         // must leave the entry of the last one, whichever thread runs first.
@@ -1366,6 +1396,9 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         uploaders_dir: data.join("uploaders"),
         secrets: platform.secrets.clone(),
         history: history.clone(),
+        notifier: notifier.clone(),
+        prompt: Arc::new(ui.clone()),
+        tools: Arc::new(ui.clone()),
     };
 
     // IPC: secondary instances and the native-messaging host; replies after the request has run.
@@ -1484,7 +1517,33 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         }
     }
 
-    app.start_watch_folders();
+    {
+        // It lists the folders' files, so it doesn't hold up the window.
+        let (app, blocking) = (app.clone(), spawner.clone());
+        spawner.spawn(Box::pin(async move { blocking.run_blocking(Box::new(move || app.start_watch_folders())).await }));
+    }
+
+    if !args.sandbox {
+        let (app, blocking) = (app.clone(), spawner.clone());
+        let (data, history, notifier, time) = (data.clone(), history.clone(), notifier.clone(), clock.now());
+        spawner.spawn(Box::pin(async move {
+            blocking
+                .run_blocking(Box::new(move || {
+                    let settings = app.settings();
+                    let options = settings.defaults.general.toast.clone();
+                    crate::recover::run(
+                        &data,
+                        &settings.screenshots_dir,
+                        time,
+                        history.as_deref(),
+                        notifier.as_ref(),
+                        options,
+                        processes().as_ref(),
+                    );
+                }))
+                .await;
+        }));
+    }
 
     // Startup requests run in order. `-autoclose` quits once they and the tasks they started are done.
     // Without `-silent`, a plain start opens the main window.
@@ -1507,7 +1566,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 }))
                 .await;
             let mut pending: std::collections::HashSet<laqta_ports::TaskId> = Default::default();
-            for request in startup {
+            for request in crate::requests::grouped(startup) {
                 match run_request(&app, &importer, request).await {
                     Ok(None) => {
                         let _ = quit_tx.send(());
@@ -1543,19 +1602,38 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     if std::env::var_os("LAQTA_NO_GPUI").is_some_and(|v| v == "1") {
         drop(ui_rx);
         let _ = quit_rx.recv();
+        crate::name_counter::save(&app, &name_counter);
     } else {
         // Quit from any source (tray, IPC, hotkey) reaches the GPUI loop.
         let ui_quit = ui.clone();
         let finishing = app.clone();
+        let counter = name_counter.clone();
         std::thread::Builder::new()
             .name("laqta-quit".into())
             .spawn(move || {
                 let _ = quit_rx.recv();
                 wait_for_recording(&finishing, &quit_rx);
+                // The last capture's number may not be written yet.
+                crate::name_counter::save(&finishing, &counter);
                 ui_quit.quit();
             })
             .map_err(|e| e.to_string())?;
         let updater = Arc::new(crate::updates::Updater::new(data.clone()));
+        if !args.sandbox && !args.autoclose {
+            let (app, data, notifier) = (app.clone(), data.clone(), notifier.clone());
+            let watch = move || {
+                let tell = |release: &laqta_update::Release| {
+                    let toast = crate::updates::notice(release, app.settings().defaults.general.toast.clone());
+                    if let Err(error) = notifier.toast(toast) {
+                        tracing::warn!(%error, "the update notice was not shown");
+                    }
+                };
+                crate::updates::watch(&data, || app.settings().check_updates, &update_watch, tell);
+            };
+            if let Err(error) = std::thread::Builder::new().name("laqta-updates".into()).spawn(watch) {
+                tracing::warn!(%error, "no daily update check");
+            }
+        }
         let quit_ui = quit_tx.clone();
         let services = UiServices {
             encoder_works: encoder_works(probe_media),
@@ -1614,7 +1692,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             clock: clock.clone(),
             host: stubs::host_info(),
             dispatch: dispatch.clone(),
-            save_settings,
+            save_settings: save_settings.clone(),
             data_dir: data.clone(),
             uploaders: uploaders.clone(),
             secrets: platform.secrets.clone(),
@@ -1631,6 +1709,23 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 let importer = importer.clone();
                 Arc::new(move |path: std::path::PathBuf| importer.sharex(&path))
             },
+            import_history: {
+                let history = history.clone();
+                Arc::new(move |path: &std::path::Path| {
+                    let history = history.as_deref().ok_or("History is turned off.")?;
+                    laqta_library::import_sharex_history_file(history, path).map_err(|e| e.to_string())
+                })
+            },
+            export_backup: {
+                let (data, history) = (data.clone(), history.clone());
+                Arc::new(move |to: &std::path::Path| {
+                    laqta_library::export_archive(&data, to, history.as_deref()).map_err(|e| e.to_string())
+                })
+            },
+            stage_backup: {
+                let data = data.clone();
+                Arc::new(move |from: &std::path::Path| laqta_library::stage_archive(from, &data).map_err(|e| e.to_string()))
+            },
             remote_storages: {
                 let app = app.clone();
                 let deps = host_deps.clone();
@@ -1646,10 +1741,10 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             },
             install_update: {
                 let quit = quit_ui.clone();
-                Arc::new(move || {
+                Arc::new(move |progress| {
                     let (updater, quit) = (updater.clone(), quit.clone());
                     Box::pin(async move {
-                        updater.install().await?;
+                        updater.install(progress).await?;
                         let _ = quit.send(());
                         Ok(())
                     })
@@ -1674,23 +1769,41 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     })
                 })
             },
-            sxie_read: Arc::new(|bytes: &[u8]| laqta_import::parse_sxie(bytes).map_err(|e| e.to_string())),
+            sxie_read: {
+                let assets = data.join(crate::imports::EFFECTS_DIR);
+                Arc::new(move |path: &std::path::Path| {
+                    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                    laqta_import::import_sxie(&bytes, &assets).map_err(|e| e.to_string())
+                })
+            },
             sxie_write: Arc::new(|preset: &laqta_domain::effects::Preset| laqta_import::write_sxie(preset).map_err(|e| e.to_string())),
             // A switch the user flips settles the first-run default: a retry must not undo their choice.
             autostart: Arc::new(UserAutostart { inner: platform.autostart.clone(), marker: data.join(AUTOSTART_MARKER) }),
             integration: platform.integration.clone(),
             add_custom_uploader: {
-                let uploaders = uploaders.clone();
+                let importer = importer.clone();
+                Arc::new(move |path: &std::path::Path| importer.uploader(path))
+            },
+            remove_custom_uploader: {
+                let (uploaders, app, save) = (uploaders.clone(), app.clone(), save_settings.clone());
                 let dir = data.join("uploaders");
-                Arc::new(move |json: String| crate::uploads::add_custom(&uploaders, &dir, &json))
+                Arc::new(move |id: String| {
+                    crate::uploads::remove_custom(&uploaders, &dir, &id)?;
+                    // Its file is gone, so the saved settings stop sending uploads to it now, saved or not in a window.
+                    let mut settings = app.settings();
+                    // The removal is done; a save that fails is retried by the window's own save, which forgets it too.
+                    if settings.forget_destination(&default_settings().defaults.upload, &id)
+                        && let Err(error) = save(settings)
+                    {
+                        tracing::warn!(%error, "the settings still name a removed uploader");
+                    }
+                    Ok(())
+                })
             },
         };
         laqta_ui::run(services, ui_rx);
     }
     tracing::info!("Laqta exiting");
-    if args.sandbox {
-        let _ = std::fs::remove_dir_all(&data);
-    }
     #[cfg(windows)]
     laqta_platform_windows::shutdown(); // removes the tray icon, so Explorer leaves no ghost
     Ok(())
@@ -2091,35 +2204,5 @@ mod tests {
         assert!(!stored_key_allowed("https://api.example.com.evil.net/v1", saved));
         assert!(!stored_key_allowed("https://api.example.com/v1", ""));
         assert!(!stored_key_allowed("", ""));
-    }
-
-    #[test]
-    fn encoding_numbers_out_of_range_are_brought_back() {
-        use laqta_domain::record::{EncodeOptions, Quality};
-        let mut s = Settings::default();
-        s.defaults.recording.quality = Quality::Bitrate(9_000_000);
-        s.defaults.recording.encode = EncodeOptions {
-            max_height: 10,
-            keyframe_secs: 600,
-            audio_kbps: 9_999,
-            target_size_mb: 900_000,
-            gif_colors: 1,
-            webp_quality: 0,
-            ..EncodeOptions::default()
-        };
-        clamp_limits(&mut s);
-        let e = s.defaults.recording.encode;
-        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(200_000));
-        assert_eq!((e.max_height, e.keyframe_secs, e.audio_kbps), (144, 60, 320));
-        assert_eq!((e.target_size_mb, e.gif_colors, e.webp_quality), (100_000, 4, 1));
-
-        // Zero is no limit for the height and the target size, so it stays; a Crf above its range is brought back.
-        s.defaults.recording.quality = Quality::Crf(200);
-        s.defaults.recording.encode = EncodeOptions { max_height: 0, target_size_mb: 0, ..EncodeOptions::default() };
-        clamp_limits(&mut s);
-        let e = s.defaults.recording.encode;
-        assert_eq!(s.defaults.recording.quality, Quality::Crf(63));
-        assert_eq!((e.max_height, e.target_size_mb), (0, 0));
-        assert_eq!((e.gif_colors, e.webp_quality), (256, 75));
     }
 }

@@ -67,6 +67,7 @@ pub(crate) enum CustomKind {
     Text,
     File,
     UrlShortener,
+    UrlSharer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,21 @@ pub(crate) enum Destination {
     SameAsFile,
 }
 
+/// ShareX's sharing services. Two of them are also the names of upload destinations.
+const SHARERS: &[(&str, Destination)] = &[
+    ("Email", Destination::Id("email")),
+    ("Facebook", Destination::Id("facebook")),
+    ("Reddit", Destination::Id("reddit")),
+    ("Pinterest", Destination::Id("pinterest")),
+    ("Tumblr", Destination::Id("tumblr")),
+    ("LinkedIn", Destination::Id("linkedin")),
+    ("VK", Destination::Id("vk")),
+    ("Pushbullet", Destination::Id("pushbullet")),
+    ("GoogleImageSearch", Destination::Id("google-lens")),
+    ("BingVisualSearch", Destination::Id("bing-visual-search")),
+    ("CustomURLSharingService", Destination::Custom(CustomKind::UrlSharer)),
+];
+
 const DESTINATIONS: &[(&str, Destination)] = &[
     ("Imgur", Destination::Id("imgur")),
     ("Dropbox", Destination::Id("dropbox")),
@@ -87,6 +103,10 @@ const DESTINATIONS: &[(&str, Destination)] = &[
     ("AmazonS3", Destination::Id("s3")),
     ("FTP", Destination::Id("ftp")),
     ("SharedFolder", Destination::Id("shared-folder")),
+    ("OwnCloud", Destination::Id("nextcloud")),
+    ("AzureStorage", Destination::Id("azure-blob")),
+    ("BackblazeB2", Destination::Id("backblaze-b2")),
+    ("Email", Destination::Id("email")),
     ("BITLY", Destination::Id("bitly")),
     ("CustomImageUploader", Destination::Custom(CustomKind::Image)),
     ("CustomTextUploader", Destination::Custom(CustomKind::Text)),
@@ -96,6 +116,21 @@ const DESTINATIONS: &[(&str, Destination)] = &[
     ("Pastebin", Destination::Id("sxcu:pastebin")),
     ("Paste_ee", Destination::Id("sxcu:paste-ee")),
     ("Hastebin", Destination::Id("sxcu:hastebin")),
+    ("Paste2", Destination::Id("sxcu:paste2")),
+    ("Slexy", Destination::Id("sxcu:slexy")),
+    ("Upaste", Destination::Id("sxcu:upaste")),
+    ("OneTimeSecret", Destination::Id("sxcu:onetimesecret")),
+    ("Pastie", Destination::Id("sxcu:pastie")),
+    ("Chevereto", Destination::Id("sxcu:chevereto")),
+    ("Vgyme", Destination::Id("sxcu:vgy-me")),
+    ("Puush", Destination::Id("sxcu:puush")),
+    ("Immich", Destination::Id("sxcu:immich")),
+    ("Lambda", Destination::Id("sxcu:lambda")),
+    ("ImgFish", Destination::Id("sxcu:img-fish")),
+    ("Seafile", Destination::Id("sxcu:seafile")),
+    ("Streamable", Destination::Id("sxcu:streamable")),
+    ("Sul", Destination::Id("sxcu:s-ul")),
+    ("Plik", Destination::Id("sxcu:plik")),
     ("Pomf", Destination::Id("sxcu:pomf")),
     ("Uguu", Destination::Id("sxcu:uguu")),
     ("Transfersh", Destination::Id("sxcu:transfer-sh")),
@@ -105,6 +140,11 @@ const DESTINATIONS: &[(&str, Destination)] = &[
     ("YOURLS", Destination::Id("sxcu:yourls")),
     ("Polr", Destination::Id("sxcu:polr")),
     ("Kutt", Destination::Id("sxcu:kutt")),
+    ("TURL", Destination::Id("sxcu:turl")),
+    ("QRnet", Destination::Id("sxcu:qr-net")),
+    ("VURL", Destination::Id("sxcu:vurl")),
+    ("TwoGP", Destination::Id("sxcu:2-gp")),
+    ("ZeroWidthShortener", Destination::Id("sxcu:zero-width")),
 ];
 
 /// The task a hotkey runs. The name is `HotkeyType`'s, which is also the Laqta variant name except for
@@ -124,8 +164,10 @@ pub(crate) fn after_upload(text: &str, what: &str, warnings: &mut Vec<String>) -
     flags(text, AFTER_UPLOAD, AfterUploadTasks::empty(), what, "after-upload task", warnings)
 }
 
-pub(crate) fn destination(name: &str) -> Option<Destination> {
-    DESTINATIONS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, destination)| *destination)
+/// The destination ShareX calls `name` under the settings key `key`.
+pub(crate) fn destination(key: &str, name: &str) -> Option<Destination> {
+    let known = if key == "URLSharingServiceDestination" { SHARERS } else { DESTINATIONS };
+    known.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, destination)| *destination)
 }
 
 /// A comma-separated list of ShareX flag names. Unknown names are reported and skipped.
@@ -167,9 +209,13 @@ mod tests {
 
     #[test]
     fn destinations_map_to_registry_ids() {
-        assert_eq!(destination("Imgur"), Some(Destination::Id("imgur")));
-        assert_eq!(destination("Paste_ee"), Some(Destination::Id("sxcu:paste-ee")));
-        assert_eq!(destination("CustomImageUploader"), Some(Destination::Custom(CustomKind::Image)));
-        assert_eq!(destination("nothing"), None);
+        assert_eq!(destination("FileDestination", "Imgur"), Some(Destination::Id("imgur")));
+        assert_eq!(destination("FileDestination", "Paste_ee"), Some(Destination::Id("sxcu:paste-ee")));
+        assert_eq!(destination("FileDestination", "Vgyme"), Some(Destination::Id("sxcu:vgy-me")));
+        assert_eq!(destination("FileDestination", "TwoGP"), Some(Destination::Id("sxcu:2-gp")));
+        assert_eq!(destination("FileDestination", "CustomImageUploader"), Some(Destination::Custom(CustomKind::Image)));
+        assert_eq!(destination("FileDestination", "nothing"), None);
+        assert_eq!(destination("URLSharingServiceDestination", "Pushbullet"), Some(Destination::Id("pushbullet")));
+        assert_eq!(destination("URLSharingServiceDestination", "StumbleUpon"), None);
     }
 }

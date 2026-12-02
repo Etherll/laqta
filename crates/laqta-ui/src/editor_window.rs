@@ -20,10 +20,11 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Root, Sizable as 
 use laqta_domain::color::Rgba;
 use laqta_domain::{Bitmap, ImageFormat};
 use laqta_editor::{Chrome, Command, Editor, EditorInput, EditorKey, EditorRequest, Mods, PointerButton, Tool};
-use laqta_ports::PortError;
+use laqta_ports::{ClipboardContent, PortError};
 
 use crate::assets::IconName;
 use crate::chrome;
+use crate::presenters::capture_toolbar;
 use crate::presenters::editor_interaction::{Batch, EditorInteraction, Step, Submitted, Work};
 use crate::presenters::editor_toolbar;
 use crate::presenters::notice::{AiTool, Notice};
@@ -46,9 +47,13 @@ const FOOTER_H: f32 = 60.0;
 const GUTTER: f32 = 10.0;
 /// Space around the image inside the stage. The bottom keeps the zoom controls off the image.
 const PAD: f32 = 28.0;
-/// The view's zoom limits (10% to 800%).
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
+use crate::presenters::editor_toolbar::{MAX_ZOOM, MIN_ZOOM};
+use crate::presenters::viewport::{Frame, Limits, Viewport};
+/// A picture is never drawn smaller than this, however large it is.
+const SMALLEST: f32 = 0.05;
+const LIMITS: Limits = Limits { smallest: SMALLEST, least: MIN_ZOOM, most: MAX_ZOOM };
+/// How far one notch of the wheel moves the view.
+const SCROLL_LINE: f32 = 48.0;
 const PAD_BOTTOM: f32 = 76.0;
 
 const EMOJI: [&str; 12] = ["😀", "😂", "😍", "👍", "👎", "🔥", "✅", "❌", "⚠️", "❤️", "👉", "💡"];
@@ -67,6 +72,7 @@ pub(crate) fn open(image: Option<Bitmap>, reply: Option<EditReply>, path: Option
                 Ok(image) => open(Some(image), reply, Some(p), cx),
                 Err(e) => {
                     tracing::warn!(path = %p.display(), "editor: cannot open the image: {e}");
+                    crate::toast::cannot_open(&p, &e, cx);
                     if let Some(r) = reply {
                         let _ = r.send(Err(PortError::Failed("no image to edit".into())));
                     }
@@ -142,7 +148,8 @@ struct EditorWindow {
     path: Option<PathBuf>,
     focus: FocusHandle,
     message: Option<Notice>,
-    zoom: f32,
+    /// The zoom, and how far the view has moved over a picture larger than the stage.
+    view: Viewport,
     emoji_open: bool,
     /// The stage's bounds from the last frame; the canvas is laid out inside them.
     stage: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -172,6 +179,8 @@ struct EditorWindow {
     reach: f32,
     /// The failure on show had its detail copied: its button says so.
     detail_copied: bool,
+    /// Ctrl+C copied a mark since the window was last left.
+    mark_copied: bool,
 }
 
 /// An output that reads the image, so it waits for queued edits.
@@ -184,7 +193,7 @@ enum Deferred {
     Smart(Smart),
 }
 
-/// The editor's AI tools, run on the whole current image.
+/// The editor's AI tools and effect presets, run on the whole current image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Smart {
     CopyText,
@@ -192,6 +201,8 @@ enum Smart {
     /// Fill the box (image pixels) with what the model thinks is behind it.
     Erase(laqta_domain::geometry::PhysRect),
     Describe,
+    /// The effect preset at this place in the settings. Through the app, so its image files are read.
+    Effect(usize),
 }
 
 impl Smart {
@@ -202,6 +213,7 @@ impl Smart {
             Smart::RemoveBackground => AiTool::RemoveBackground,
             Smart::Erase(_) => AiTool::Erase,
             Smart::Describe => AiTool::Describe,
+            Smart::Effect(_) => AiTool::Effect,
         }
     }
 }
@@ -256,7 +268,7 @@ impl EditorWindow {
             path,
             focus,
             message: None,
-            zoom: 1.0,
+            view: Viewport::default(),
             emoji_open: false,
             stage: Rc::new(Cell::new(None)),
             toast_for: None,
@@ -271,11 +283,14 @@ impl EditorWindow {
             space: SpaceLend::new(Tool::Select),
             reach: 0.0,
             detail_copied: false,
+            mark_copied: false,
         };
         // Space let go in another window never comes back as a key-up here: losing focus ends the
         // lend and any press.
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                // Something else may be copied meanwhile, so the next paste looks at the clipboard.
+                this.mark_copied = false;
                 // A drag whose release went to another window ends here, so the engine doesn't
                 // keep moving the mark (or lose its undo step) when the pointer comes back.
                 if this.pressed
@@ -474,7 +489,7 @@ impl EditorWindow {
             return;
         }
         let Some(reply) = self.reply.take() else {
-            window.remove_window();
+            window.defer(cx, crate::close_guard::request_close);
             return;
         };
         self.busy = Some("Finishing…");
@@ -490,7 +505,7 @@ impl EditorWindow {
 
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
-            dirty: |this: &Self| this.chrome.modified || this.save_missed,
+            dirty: |this: &Self, _| this.chrome.modified || this.save_missed,
             message: |this| if this.reply.is_some() { "Use your edits?" } else { "Save changes to this image?" },
             detail: |this| {
                 if this.reply.is_some() {
@@ -523,35 +538,42 @@ impl EditorWindow {
         // (`defer` said so), so the engine's lock is free. An after-capture edit stays unsaved: the
         // task still waits for the edits, so closing must still ask whether to use them.
         if self.reply.is_none() {
+            // A Save asked for in a batch saves the image as it was then; an edit later in the batch is not in it.
+            let mut saved = true;
             if let Ok(mut editor) = self.interaction.editor().lock() {
-                editor.mark_saved();
+                saved = snapshot.as_ref().is_none_or(|shot| editor.export().pixels() == shot.pixels());
+                if saved {
+                    editor.mark_saved();
+                }
             }
-            self.chrome.modified = false;
+            self.chrome.modified &= !saved;
         }
         let handle = window.window_handle();
-        let settings = cx.global::<UiState>().services.app.settings();
-        let format = settings.defaults.image.format;
-        let ext = format.extension();
+        let services = cx.global::<UiState>().services.clone();
+        let settings = services.app.settings();
+        let image_settings = settings.defaults.image.clone();
+        let ext = image_settings.format.extension();
         let image = self.image(snapshot, window, cx);
-        let encoded = self.encoded(format, image, cx);
+        let pool = self.compute.clone();
         let default_dir = settings.screenshots_dir.clone();
         let current = self.path.clone();
         let task = cx.background_spawn(async move {
-            let bytes = encoded.await?;
             let target = match (ask, current) {
                 (false, Some(p)) => Some(p),
-                _ => {
-                    let name = format!("Laqta_edit.{ext}");
-                    rfd::AsyncFileDialog::new()
-                        .set_directory(&default_dir)
-                        .set_file_name(name)
-                        .save_file()
-                        .await
-                        .map(|f| f.path().to_path_buf())
+                (_, current) => {
+                    let (folder, name) = match current.as_deref().and_then(|p| Some((p.parent()?, p.file_name()?.to_str()?))) {
+                        Some((folder, name)) => (folder.to_path_buf(), name.to_owned()),
+                        None => (default_dir, format!("Laqta_edit.{ext}")),
+                    };
+                    rfd::AsyncFileDialog::new().set_directory(&folder).set_file_name(name).save_file().await.map(|f| f.path().to_path_buf())
                 }
             };
             match target {
-                Some(p) => output::write_file(&p, &bytes).map(|()| Some(p)),
+                Some(p) => {
+                    let opts = output::options_for(&p, &image_settings);
+                    let bytes = output::encode(pool, services.codecs.clone(), image, opts).await?;
+                    crate::runtime::blocking(&services.spawner, move || output::write_file(&p, &bytes).map(|()| Some(p))).await
+                }
                 None => Ok(None),
             }
         });
@@ -560,11 +582,12 @@ impl EditorWindow {
             let _ = this.update(cx, |this, cx| {
                 this.save_missed = !matches!(r, Ok(Some(_)));
                 // An edit made while the file was written is not in it, so it keeps the window open.
-                if std::mem::take(&mut this.close_after_save) && !(Self::close_guard().dirty)(this) {
+                if std::mem::take(&mut this.close_after_save) && !(Self::close_guard().dirty)(this, cx) {
                     crate::close_guard::close(handle, cx);
                 }
                 this.message = Some(match r {
                     Ok(Some(p)) => {
+                        crate::thumbnails::forget(&p, cx);
                         let m = Notice::info(format!("Saved {}", p.display()));
                         this.path = Some(p);
                         m
@@ -582,6 +605,8 @@ impl EditorWindow {
         if self.defer(Deferred::Copy) {
             return;
         }
+        // The picture is the newest copy now, so Ctrl+V pastes it and not a mark copied before.
+        self.mark_copied = false;
         let export = self.export(window, cx);
         let app = cx.global::<UiState>().services.app.clone();
         cx.spawn(async move |this, cx| {
@@ -597,6 +622,57 @@ impl EditorWindow {
         .detach();
     }
 
+    /// Pastes the clipboard: text into the box being typed in, else a picture. A mark copied here comes first, as the
+    /// clipboard then still holds what was copied before it.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typing = self.chrome.editing_text;
+        let mark = EditorInput::Key { key: EditorKey::Char('v'), mods: Mods { ctrl: true, ..Mods::default() } };
+        if self.mark_copied && !typing {
+            self.input(mark, window, cx);
+            return;
+        }
+        let app = cx.global::<UiState>().services.app.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let content = app.clipboard_get().await;
+            let _ = this.update_in(cx, |this, window, cx| match content {
+                Ok(Some(ClipboardContent::Text(text))) if typing => this.input(EditorInput::Text(text), window, cx),
+                Ok(Some(ClipboardContent::Image(image))) if !typing => this.command(Command::Paste(image), window, cx),
+                // Text copied elsewhere is newer than a mark copied here, and there is no box to put it in.
+                _ if typing => {}
+                Ok(Some(ClipboardContent::Text(_))) => {}
+                _ => this.input(mark, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for a size and gives it to the picture, or to the canvas around it.
+    fn resize(&mut self, canvas: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A smart tool replaces the whole image when it lands, so a size typed now would be dropped.
+        if let Some(tool) = self.busy {
+            self.message = Some(Notice::error(format!("{tool} Resize when it is done.")));
+            cx.notify();
+            return;
+        }
+        let now = self.chrome.canvas;
+        let prompt = cx.global::<UiState>().services.prompt.clone();
+        let title = if canvas { "Resize canvas" } else { "Resize image" };
+        let answer = cx.background_spawn(async move { prompt.ask_text(title, &format!("{} × {}", now.0, now.1)).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(text) = answer.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match editor_toolbar::typed_size(&text, now) {
+                Some(size) if size == now => {}
+                Some((width, height)) if canvas => this.command(editor_toolbar::canvas_resize(now, (width, height)), window, cx),
+                Some((width, height)) => this.command(Command::ResizeImage { width, height }, window, cx),
+                None => {
+                    this.message = Some(Notice::error(format!("“{text}” isn't a size. Type one such as 800 × 600 or 50%.")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Saves a temporary PNG and hands it to Task as a file upload.
     fn upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.defer(Deferred::Upload) {
@@ -607,9 +683,10 @@ impl EditorWindow {
         let services = cx.global::<UiState>().services.clone();
         let dir = services.data_dir.join("edits");
         let stem = format!("Laqta_edit_{}", std::process::id());
+        let spawner = services.spawner.clone();
         let written = cx.background_spawn(async move {
             let bytes = encoded.await?;
-            output::write_temp(&dir, &stem, "png", &bytes, std::time::SystemTime::now())
+            crate::runtime::blocking(&spawner, move || output::write_temp(&dir, &stem, "png", &bytes, std::time::SystemTime::now())).await
         });
         cx.spawn(async move |this, cx| {
             // Submitted here, not in the view update: the upload goes ahead even if the editor was
@@ -660,6 +737,10 @@ impl EditorWindow {
                     let text = app.analyze(image.clone(), prompt).await?;
                     SmartResult::Description { image, text }
                 }
+                Smart::Effect(i) => match app.settings().effect_presets.get(i) {
+                    Some(preset) => SmartResult::Image(app.apply_preset(image, preset.clone()).await?),
+                    None => return Err(laqta_ports::AppError::Cancelled),
+                },
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -689,23 +770,27 @@ impl EditorWindow {
     }
 
     fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
+        let app = cx.global::<UiState>().services.app.clone();
         let task = cx.background_spawn(async move {
             let f = rfd::AsyncFileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
                 .pick_file()
                 .await?;
-            let bytes = output::read_file(f.path()).ok()?;
-            codecs.decode(&bytes).ok()
+            Some(app.decode_file(f.path().to_path_buf()).await)
         });
         let _ = window;
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(bmp) = task.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+            let Some(decoded) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match decoded {
+                Ok(bmp) => {
                     this.command(Command::SetToolImage(bmp), window, cx);
                     this.command(Command::SetTool(Tool::Image), window, cx);
-                });
-            }
+                }
+                Err(e) => {
+                    this.message = Some(Notice::failure("Couldn't open the image", &e));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -751,22 +836,45 @@ impl EditorWindow {
 
     /// Window position → image pixels.
     fn to_image(&self, pos: gpui::Point<Pixels>, window: &Window) -> (f32, f32) {
-        let (sx, sy, _, _) = self.stage_rect(window);
-        let (ox, oy, z) = self.layout(window);
-        ((f32::from(pos.x) - sx - ox) / z, (f32::from(pos.y) - sy - oy) / z)
+        self.view.to_image((f32::from(pos.x), f32::from(pos.y)), self.frame(window), LIMITS)
+    }
+
+    /// The room the picture is shown in: the stage less its padding.
+    fn frame(&self, window: &Window) -> Frame {
+        let (sx, sy, w, h) = self.stage_rect(window);
+        Frame {
+            left: sx + PAD,
+            top: sy + PAD,
+            width: (w - 2.0 * PAD).max(1.0),
+            height: (h - PAD - PAD_BOTTOM).max(1.0),
+            picture: (self.chrome.canvas.0, self.chrome.canvas.1),
+        }
     }
 
     /// The canvas origin inside the stage and the zoom: fit to the stage, times the user's zoom.
     fn layout(&self, window: &Window) -> (f32, f32, f32) {
-        let (_, _, w, h) = self.stage_rect(window);
-        let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
-        let avail_w = (w - 2.0 * PAD).max(1.0);
-        let avail_h = (h - PAD - PAD_BOTTOM).max(1.0);
-        let fit = (avail_w / cw).min(avail_h / ch).min(1.0);
-        let z = (fit * self.zoom).max(0.05);
-        let ox = PAD + (avail_w - cw * z).max(0.0) / 2.0;
-        let oy = PAD + (avail_h - ch * z).max(0.0) / 2.0;
-        (ox, oy, z)
+        let (sx, sy, _, _) = self.stage_rect(window);
+        let (ox, oy, z) = self.view.layout(self.frame(window), LIMITS);
+        (ox - sx, oy - sy, z)
+    }
+
+    /// The smallest zoom: the view's limit, or what shows the whole of a larger picture.
+    fn least(&self, window: &Window) -> f32 {
+        Viewport::least(self.frame(window), LIMITS)
+    }
+
+    /// Zooms to `z`, keeping what is at `at` (the stage's middle when `None`) in its place.
+    fn zoom_to(&mut self, z: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let (sx, sy, w, h) = self.stage_rect(window);
+        let at = at.map_or((sx + w / 2.0, sy + h / 2.0), |at| (f32::from(at.x), f32::from(at.y)));
+        self.view.zoom_to(z, Some(at), self.frame(window), LIMITS);
+        cx.notify();
+    }
+
+    /// Moves the view by `by`, as far as the picture goes.
+    fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.view.scroll((f32::from(by.x), f32::from(by.y)), self.frame(window), LIMITS);
+        cx.notify();
     }
 
     fn pick_tool(&mut self, t: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -776,8 +884,27 @@ impl EditorWindow {
                 self.emoji_open = !self.emoji_open;
                 cx.notify();
             }
+            Tool::Cursor => self.pick_cursor(window, cx),
             _ => self.select_tool(t, window, cx),
         }
+    }
+
+    /// Gives the Cursor tool its pointer: the picture the last image or emoji left is not one.
+    fn pick_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn = crate::presenters::render_gate::compute(&self.compute, output::pointer);
+        let tool = self.chrome.tool;
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(pointer) = drawn.await.flatten() else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another tool picked while the pointer was drawn wins.
+                if this.chrome.tool != tool {
+                    return;
+                }
+                this.command(Command::SetToolImage(pointer), window, cx);
+                this.select_tool(Tool::Cursor, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Switches tools on the UI thread when the engine is free: `SetTool` only changes engine state,
@@ -1032,7 +1159,7 @@ impl EditorWindow {
 
     fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chrome = &self.chrome;
-        let controls = editor_toolbar::style_controls(chrome.tool);
+        let controls = editor_toolbar::style_controls(chrome.style_tool);
         let undo = widgets::icon_button_with(
             "undo",
             IconName::Undo2,
@@ -1069,11 +1196,12 @@ impl EditorWindow {
                 .child(editor_toolbar::label(chrome.tool)),
         );
         // The marker draws with its own colour and width, not the border's.
-        let marker = chrome.tool == Tool::Highlight;
+        let marker = chrome.style_tool == Tool::Highlight;
         if controls.color {
             let mut track =
                 div().flex().flex_none().items_center().gap(px(1.)).p(px(3.)).rounded(radius::PILL).bg(cx.theme().foreground.opacity(0.06));
-            let current = if marker { chrome.style.highlight_color } else { chrome.style.border_color };
+            let tool = chrome.style_tool;
+            let current = capture_toolbar::color_of(&chrome.style, tool);
             // The same named inks as the capture toolbar: bright ones for the marker.
             let inks: &'static [crate::presenters::ink::Ink] =
                 if marker { &crate::presenters::ink::MARKER } else { &crate::presenters::ink::INK };
@@ -1085,7 +1213,7 @@ impl EditorWindow {
                         rgba(c),
                         current == c,
                         cx.listener(move |this, _, window, cx| {
-                            this.set_style(|s| if marker { s.highlight_color = c } else { s.border_color = c }, window, cx)
+                            this.set_style(|s| *s = capture_toolbar::with_color(s, tool, c), window, cx)
                         }),
                         cx,
                     )
@@ -1138,6 +1266,49 @@ impl EditorWindow {
                 format!("{:.0}", chrome.style.font.size),
                 cx.listener(|this, _, w, cx| this.set_style(|s| s.font.size = (s.font.size - 2.0).max(8.0), w, cx)),
                 cx.listener(|this, _, w, cx| this.set_style(|s| s.font.size = (s.font.size + 2.0).min(200.0), w, cx)),
+                cx,
+            ));
+        }
+        if let Some(amount) = editor_toolbar::amount(chrome.style_tool, &chrome.style) {
+            let (less, more) = (amount.less, amount.more);
+            props = props.child(widgets::stepper(
+                "amount",
+                amount.label,
+                amount.tooltip,
+                amount.value,
+                cx.listener(move |this, _, w, cx| this.set_style(|s| *s = less.clone(), w, cx)),
+                cx.listener(move |this, _, w, cx| this.set_style(|s| *s = more.clone(), w, cx)),
+                cx,
+            ));
+        }
+        let (bold, heads, oval) = (chrome.style.font.bold, chrome.style.arrow_double, chrome.style.spotlight_ellipse);
+        if chrome.style_tool == Tool::Text {
+            props = props.child(widgets::toggle_chip(
+                "bold",
+                IconName::Bold,
+                "Bold",
+                bold,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.font.bold = !s.font.bold, w, cx)),
+                cx,
+            ));
+        }
+        if chrome.style_tool == Tool::Arrow {
+            props = props.child(widgets::toggle_chip(
+                "both-ends",
+                IconName::MoveHorizontal,
+                "Both ends",
+                heads,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.arrow_double = !s.arrow_double, w, cx)),
+                cx,
+            ));
+        }
+        if chrome.style_tool == Tool::Spotlight {
+            props = props.child(widgets::toggle_chip(
+                "oval",
+                IconName::Circle,
+                "Ellipse",
+                oval,
+                cx.listener(|this, _, w, cx| this.set_style(|s| s.spotlight_ellipse = !s.spotlight_ellipse, w, cx)),
                 cx,
             ));
         }
@@ -1248,6 +1419,18 @@ impl EditorWindow {
                         let _ = entity.update(cx, |this, cx| this.command(c, window, cx));
                     }
                 };
+                let resize = |canvas: bool| {
+                    let entity = entity.clone();
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = entity.update(cx, |this, cx| this.resize(canvas, window, cx));
+                    }
+                };
+                let effect = |i: usize| {
+                    let entity = entity.clone();
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = entity.update(cx, |this, cx| this.smart(Smart::Effect(i), window, cx));
+                    }
+                };
                 menu = menu
                     .item(
                         PopupMenuItem::new("Rotate left")
@@ -1270,6 +1453,8 @@ impl EditorWindow {
                             .on_click(run(Command::Flip { horizontal: false })),
                     )
                     .item(PopupMenuItem::new("Auto crop").icon(Icon::new(IconName::Scan)).on_click(run(Command::AutoCrop)))
+                    .item(PopupMenuItem::new("Resize image…").icon(Icon::new(IconName::Scaling)).on_click(resize(false)))
+                    .item(PopupMenuItem::new("Resize canvas…").icon(Icon::new(IconName::Frame)).on_click(resize(true)))
                     .separator()
                     .item(PopupMenuItem::label("Apply an effect preset"));
                 if presets.is_empty() {
@@ -1277,8 +1462,7 @@ impl EditorWindow {
                 }
                 for (i, p) in presets.iter().enumerate() {
                     let name = if p.name.is_empty() { format!("Preset {}", i + 1) } else { p.name.clone() };
-                    menu = menu
-                        .item(PopupMenuItem::new(name).icon(Icon::new(IconName::Sparkles)).on_click(run(Command::ApplyEffect(p.clone()))));
+                    menu = menu.item(PopupMenuItem::new(name).icon(Icon::new(IconName::Sparkles)).on_click(effect(i)));
                 }
                 menu
             },
@@ -1489,11 +1673,8 @@ impl EditorWindow {
                 IconName::ZoomOut,
                 "Zoom the view out",
                 false,
-                if z > MIN_ZOOM { Ok(()) } else { Err("Already at the smallest zoom".into()) },
-                cx.listener(|this, _, _, cx| {
-                    this.zoom = (this.zoom / 1.25).max(MIN_ZOOM);
-                    cx.notify();
-                }),
+                crate::presenters::editor_toolbar::zoom_out_reason(z, self.least(window)).map_err(SharedString::from),
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
                 cx,
             ))
             .child(
@@ -1509,11 +1690,8 @@ impl EditorWindow {
                 IconName::ZoomIn,
                 "Zoom the view in",
                 false,
-                if z < MAX_ZOOM { Ok(()) } else { Err("Already at the largest zoom".into()) },
-                cx.listener(|this, _, _, cx| {
-                    this.zoom = (this.zoom * 1.25).min(MAX_ZOOM);
-                    cx.notify();
-                }),
+                crate::presenters::editor_toolbar::zoom_in_reason(z).map_err(SharedString::from),
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
                 cx,
             ))
             .child(widgets::divider_v(cx))
@@ -1521,9 +1699,10 @@ impl EditorWindow {
                 "zoom-fit",
                 IconName::Maximize,
                 "Fit to window",
-                self.zoom == 1.0,
+                self.view.zoom == 1.0,
                 cx.listener(|this, _, _, cx| {
-                    this.zoom = 1.0;
+                    this.view.zoom = 1.0;
+                    this.view.pan = (0.0, 0.0);
                     cx.notify();
                 }),
                 cx,
@@ -1542,6 +1721,18 @@ impl EditorWindow {
             .child(canvas)
             .child(zoom)
             .cursor(self.canvas_cursor(z))
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
+                let m = ev.modifiers;
+                let by = ev.delta.pixel_delta(px(SCROLL_LINE));
+                if m.control || m.platform {
+                    let z = this.layout(window).2 * 1.25f32.powf(f32::from(by.y) / SCROLL_LINE);
+                    this.zoom_to(z, Some(ev.position), window, cx);
+                } else if m.shift && by.x == px(0.) {
+                    this.scroll(gpui::point(by.y, px(0.)), window, cx);
+                } else {
+                    this.scroll(by, window, cx);
+                }
+            }))
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if let Some(b) = button(ev.button) {
                     // Another button mid-drag is ignored; the same one again means its release was lost.
@@ -1661,6 +1852,15 @@ impl Render for EditorWindow {
                 if let Some(b) = button(ev.button) {
                     let (x, y) = this.to_image(ev.position, window);
                     this.input(EditorInput::PointerUp { x, y, button: b, mods: mods(&ev.modifiers) }, window, cx);
+                    // Not while a smart tool runs: it takes no edits.
+                    if ev.click_count == 2
+                        && b == PointerButton::Left
+                        && this.pressed
+                        && this.chrome.tool == Tool::Select
+                        && this.busy.is_none()
+                    {
+                        this.submit(Work::Command(Command::EditText), window, cx);
+                    }
                 }
                 this.pressed = false;
                 // Space came up during the drag: the drawing tool comes back now it is over.
@@ -1707,6 +1907,13 @@ impl Render for EditorWindow {
                     this.select_tool(t, window, cx);
                     return;
                 }
+                match key {
+                    "v" if m.ctrl => return this.paste(window, cx),
+                    // With no mark to copy, Ctrl+C copies the picture.
+                    "c" if m.ctrl && this.chrome.selection.is_none() && !this.chrome.editing_text => return this.copy(window, cx),
+                    "c" | "x" if m.ctrl && this.chrome.selection.is_some() && !this.chrome.editing_text => this.mark_copied = true,
+                    _ => {}
+                }
                 if let Some(key) = editor_key(key) {
                     this.input(EditorInput::Key { key, mods: m }, window, cx);
                 }
@@ -1716,9 +1923,195 @@ impl Render for EditorWindow {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use laqta_domain::effects::draw::{Placement, SizeMode};
+    use laqta_domain::effects::{Draw, Effect, EffectItem, Preset};
     use laqta_domain::geometry::PhysRect;
 
-    use super::rect_mask;
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(ui: crate::runtime::UiServices, cx: &mut TestAppContext) -> (Entity<EditorWindow>, VisualTestContext) {
+        install(cx, ui);
+        let image = Bitmap::new(400, 300, laqta_domain::PixelFormat::Rgba8, vec![255; 400 * 300 * 4].into()).expect("an image");
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(image, None, None, window, cx));
+                view = Some(editor.clone());
+                cx.new(|cx| Root::new(editor, window, cx))
+            })
+            .expect("a window")
+        });
+        (view.expect("the editor"), VisualTestContext::from_window(window.into(), cx))
+    }
+
+    /// Ctrl and the wheel zoom on what the pointer is over; the wheel alone moves over a picture larger than
+    /// the stage, to its edges.
+    #[gpui::test]
+    fn the_wheel_zooms_and_moves_the_view(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (view, mut vcx) = open(services(QueuedSpawner::default(), dir.path()), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx.update(|window, cx| {
+            let this = view.read(cx);
+            let ((sx, sy, _, _), (ox, oy, z)) = (this.stage_rect(window), this.layout(window));
+            gpui::point(px(sx + ox + 300.0 * z), px(sy + oy + 200.0 * z))
+        });
+        let wheel = |vcx: &mut VisualTestContext, x: f32, y: f32, control: bool| {
+            let delta = gpui::ScrollDelta::Lines(gpui::point(x, y));
+            let modifiers = gpui::Modifiers { control, ..Default::default() };
+            vcx.simulate_event(gpui::ScrollEvent { position: at, delta, modifiers, ..Default::default() });
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let under = |vcx: &mut VisualTestContext| vcx.update(|window, cx| view.read(cx).to_image(at, window));
+        let layout = |vcx: &mut VisualTestContext| vcx.update(|window, cx| view.read(cx).layout(window));
+
+        wheel(&mut vcx, 0.0, 8.0, true);
+        let (x, y) = under(&mut vcx);
+        assert!((x - 300.0).abs() < 0.5 && (y - 200.0).abs() < 0.5, "{x} {y}");
+        assert!(layout(&mut vcx).2 > 4.0);
+
+        wheel(&mut vcx, 1000.0, 1000.0, false);
+        assert_eq!((layout(&mut vcx).0, layout(&mut vcx).1), (PAD, PAD), "the top left corner");
+        wheel(&mut vcx, 0.0, -1.0, false);
+        assert_eq!((layout(&mut vcx).0, layout(&mut vcx).1), (PAD, PAD - SCROLL_LINE));
+        wheel(&mut vcx, 0.0, -1000.0, false);
+        let bottom = layout(&mut vcx).1;
+        wheel(&mut vcx, 0.0, 1.0, false);
+        assert_eq!(layout(&mut vcx).1, bottom + SCROLL_LINE, "what went past the edge isn't kept");
+    }
+
+    /// A double click on a text with Select types in it again.
+    #[gpui::test]
+    fn a_double_click_types_in_a_text_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(services(spawner.clone(), dir.path()), cx);
+        let drain = |vcx: &mut VisualTestContext| {
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                spawner.run_all();
+            }
+            vcx.run_until_parked();
+        };
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        drain(&mut vcx);
+        let spot = vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.select_tool(Tool::Text, window, cx);
+                let (x, y, z) = this.layout(window);
+                gpui::point(px(x + 100.0 * z), px(y + 100.0 * z))
+            })
+        });
+        let click = |vcx: &mut VisualTestContext, position, click_count| {
+            let (modifiers, button) = (gpui::Modifiers::default(), MouseButton::Left);
+            vcx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            vcx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+            drain(vcx);
+        };
+        click(&mut vcx, spot, 1);
+        vcx.simulate_input("hi");
+        vcx.simulate_keystrokes("escape");
+        drain(&mut vcx);
+        vcx.update(|window, cx| view.update(cx, |this, cx| this.select_tool(Tool::Select, window, cx)));
+        // The box's corner is a resize handle.
+        let inside = gpui::point(spot.x + px(30.), spot.y + px(20.));
+        click(&mut vcx, inside, 1);
+        assert!(!view.read_with(&vcx, |this, _| this.chrome.editing_text));
+        click(&mut vcx, inside, 2);
+        assert!(view.read_with(&vcx, |this, _| this.chrome.editing_text));
+    }
+
+    /// Ctrl+V takes a picture from the clipboard, or text while typing; a mark copied here comes first. Ctrl+C with no
+    /// mark copies the picture.
+    #[gpui::test]
+    fn the_clipboard_goes_in_and_out(cx: &mut TestAppContext) {
+        use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard};
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let clipboard = Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed));
+        let ui = crate::headless_tests::services_with_clipboard(spawner.clone(), dir.path(), clipboard.clone());
+        let (view, mut vcx) = open(ui, cx);
+        let press = |vcx: &mut VisualTestContext, keys: &str| {
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.simulate_keystrokes(keys);
+            for _ in 0..10 {
+                vcx.run_until_parked();
+                spawner.run_all();
+            }
+            vcx.run_until_parked();
+        };
+        let state = |vcx: &VisualTestContext| {
+            view.read_with(vcx, |this, _| (this.chrome.annotation_count, this.chrome.selection.map(|r| (r.w, r.h))))
+        };
+        let copied = || clipboard.images.lock().expect("the images").len();
+        let holds = |content| *clipboard.contents.lock().expect("the clipboard") = Some(content);
+        let picture = |w: u32| Bitmap::new(w, 10, laqta_domain::PixelFormat::Rgba8, vec![9; w as usize * 40].into()).expect("a picture");
+
+        press(&mut vcx, "secondary-c");
+        assert_eq!(copied(), 1, "the picture is copied");
+        holds(ClipboardContent::Image(picture(20)));
+        press(&mut vcx, "secondary-v");
+        assert_eq!(state(&vcx), (1, Some((20.0, 10.0))));
+        press(&mut vcx, "secondary-c");
+        assert_eq!(copied(), 1, "the mark is copied, not the picture");
+        holds(ClipboardContent::Image(picture(30)));
+        press(&mut vcx, "secondary-v");
+        assert_eq!(state(&vcx), (2, Some((20.0, 10.0))), "the mark comes first");
+
+        let spot = vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.select_tool(Tool::Text, window, cx);
+                let (x, y, z) = this.layout(window);
+                gpui::point(px(x + 100.0 * z), px(y + 100.0 * z))
+            })
+        });
+        vcx.simulate_event(MouseDownEvent { position: spot, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        vcx.simulate_event(MouseUpEvent { position: spot, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        holds(ClipboardContent::Text("two\r\nlines".into()));
+        press(&mut vcx, "secondary-v");
+        view.update(&mut vcx, |this, _| this.mark_copied = false);
+        press(&mut vcx, "secondary-c");
+        assert!(!view.read_with(&vcx, |this, _| this.mark_copied), "nothing is copied while typing");
+        press(&mut vcx, "escape");
+        // A box left empty goes with the typing.
+        assert_eq!(state(&vcx).0, 3);
+    }
+
+    /// A preset whose image can't be read changes nothing: the marks stay marks, and the window says why.
+    #[gpui::test]
+    fn an_effect_preset_that_fails_leaves_the_edit_alone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let spawner = QueuedSpawner::default();
+        let ui = services(spawner.clone(), dir.path());
+        let mut settings = ui.app.settings();
+        let logo = Draw::Image {
+            path: dir.path().join("gone.png").display().to_string(),
+            placement: Placement::TopLeft,
+            offset: (0, 0),
+            size_mode: SizeMode::DontResize,
+            opacity: 1.0,
+        };
+        settings.effect_presets =
+            vec![Preset { name: "Logo".into(), effects: vec![EffectItem { effect: Effect::Draw(logo), enabled: true }] }];
+        ui.app.set_settings(settings);
+        let (view, mut vcx) = open(ui, cx);
+        vcx.update(|window, cx| view.update(cx, |this, cx| this.smart(Smart::Effect(0), window, cx)));
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        vcx.run_until_parked();
+        view.read_with(&vcx, |this, _| {
+            assert!(this.message.as_ref().is_some_and(|m| m.error), "it says so");
+            assert!(!this.chrome.can_undo, "nothing was changed");
+        });
+    }
 
     #[test]
     fn the_erase_mask_covers_the_box_clamped_to_the_image() {

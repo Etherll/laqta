@@ -263,7 +263,7 @@ fn current_bar(cx: &mut App) -> Option<Bar> {
 }
 
 /// The scale of a window that is already open: the best first guess for a new window's display.
-fn open_scale(cx: &mut App) -> f32 {
+pub(crate) fn open_scale(cx: &mut App) -> f32 {
     cx.windows().into_iter().find_map(|w| w.update(cx, |_, window, _| window.scale_factor()).ok()).unwrap_or(1.0)
 }
 

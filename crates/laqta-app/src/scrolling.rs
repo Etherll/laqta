@@ -1,7 +1,8 @@
 //! Scrolling capture: select a region, then capture it, scroll the window under it through
 //! `InputSynth`, and stitch each frame with `laqta_imaging::stitch` until the page stops moving.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use laqta_domain::geometry::PhysRect;
@@ -20,6 +21,32 @@ const MANUAL_NOTICE: &str = "Scroll the page yourself; capture stops when it sto
 const AUTO_END_UNCHANGED: u32 = 2;
 /// Unchanged frames in a row that end a manual scroll: the user has stopped.
 const MANUAL_END_UNCHANGED: u32 = 6;
+/// The same before the page has moved at all: the user is still reading the notice and reaching for the page.
+const MANUAL_START_UNCHANGED: u32 = 34;
+
+/// The scrolling capture a second press can stop. The slot is free again when it ends, however it ends.
+struct Running<'a> {
+    app: &'a App,
+    stop: Arc<AtomicBool>,
+}
+
+impl<'a> Running<'a> {
+    fn new(app: &'a App) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        *app.scrolling.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&stop));
+        Running { app, stop }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.app.scrolling.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 impl App {
     pub(crate) async fn scrolling_capture(
@@ -27,6 +54,13 @@ impl App {
         ts: TaskSettings,
         _workflow: Option<WorkflowId>,
     ) -> Result<Dispatched, AppError> {
+        // A second press ends the running one, which keeps what it has, as it does for a recording.
+        if let Some(running) = self.scrolling.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            running.store(true, Ordering::SeqCst);
+            return Ok(Dispatched::Done);
+        }
+        // Claimed before the region is picked, so a second press while picking stops this one and starts no other.
+        let running = Running::new(self);
         let frames = self.frames(&ts).await?;
         let sel = region::pick(&self.ports, frames, &ts.capture.region).await?;
         let rect = sel.rects.iter().copied().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no region selected".to_owned()))?;
@@ -51,7 +85,8 @@ impl App {
         let mut taken = 1;
         let mut unchanged = 0;
         let mut manual = false;
-        while taken < max_frames {
+        let mut moved = false;
+        while taken < max_frames && !running.stopped() {
             if !manual {
                 match self.ports.input.scroll(x, y, scrolling.method, scrolling.scroll_amount) {
                     Ok(()) => {}
@@ -59,19 +94,38 @@ impl App {
                         manual = true;
                         self.notify_manual(&ts);
                     }
-                    Err(error) => return Err(AppError::from(error)),
+                    Err(error) if !moved => return Err(AppError::from(error)),
+                    // What is stitched so far is kept.
+                    Err(error) => {
+                        tracing::warn!(frames = taken, %error, "scrolling capture: cannot scroll on, stopping");
+                        break;
+                    }
                 }
             }
             self.pause(scrolling.scroll_delay_ms).await;
-            let frame = self.capture_rect(rect, request).await?;
+            let frame = match self.capture_rect(rect, request).await {
+                Ok(frame) => frame,
+                Err(error) if !moved => return Err(error),
+                Err(error) => {
+                    tracing::warn!(frames = taken, %error, "scrolling capture: no further frame, stopping");
+                    break;
+                }
+            };
             let (next, step) = self.push_frame(stitcher, frame).await?;
             stitcher = next;
             taken += 1;
             match step {
-                StitchStep::Added { .. } => unchanged = 0,
+                StitchStep::Added { .. } => {
+                    unchanged = 0;
+                    moved = true;
+                }
                 StitchStep::NoChange => {
                     unchanged += 1;
-                    let limit = if manual { MANUAL_END_UNCHANGED } else { AUTO_END_UNCHANGED };
+                    let limit = match (manual, moved) {
+                        (false, _) => AUTO_END_UNCHANGED,
+                        (true, true) => MANUAL_END_UNCHANGED,
+                        (true, false) => MANUAL_START_UNCHANGED,
+                    };
                     if unchanged >= limit {
                         break;
                     }
@@ -84,6 +138,7 @@ impl App {
             }
         }
 
+        drop(running);
         let image = self.on_compute(move || stitcher.result()).await?;
         // Same job as `App::submit` for a region capture, so the after-capture tasks run.
         let info = sel

@@ -1,7 +1,14 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use std::time::Duration;
+
+use ashpd::zbus::Connection;
+use futures_lite::future;
 use laqta_ports::{PortError, Shell};
+
+/// How long the file manager may take to show a file.
+const SHOW_BUDGET: Duration = Duration::from_secs(5);
 
 /// Opens paths with `xdg-open`.
 #[derive(Debug)]
@@ -16,6 +23,34 @@ fn run_program(program: &Path, args: &[String]) -> laqta_ports::BoxFuture<'stati
     }))
 }
 
+/// Calls `ShowItems`, which opens the file's folder with the file selected.
+async fn show_in_file_manager(conn: &Connection, path: &Path) -> Result<(), PortError> {
+    conn.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(vec![file_uri(path)], ""),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| PortError::Failed(e.to_string()))
+}
+
+/// The `file://` address of `path`, its special characters percent-encoded.
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 impl Shell for XdgShell {
     /// Linux has no console window to hide, so the `hidden` flag is ignored.
     fn run(&self, program: &Path, args: &[String], _: bool) -> laqta_ports::BoxFuture<'_, Result<i32, PortError>> {
@@ -26,25 +61,27 @@ impl Shell for XdgShell {
         self.open_path(Path::new(url))
     }
 
+    /// Asks the file manager to select the file, in the background: one that has to start first can take seconds.
+    /// With no file manager on the bus, opens the folder.
     fn reveal(&self, path: &Path) -> Result<(), PortError> {
-        // The FileManager1 D-Bus "ShowItems" call selects the file; fall back to opening its folder.
-        let uri = format!("file://{}", path.display());
-        let ok = Command::new("dbus-send")
-            .args([
-                "--session",
-                "--dest=org.freedesktop.FileManager1",
-                "--type=method_call",
-                "/org/freedesktop/FileManager1",
-                "org.freedesktop.FileManager1.ShowItems",
-                &format!("array:string:{uri}"),
-                "string:",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok { Ok(()) } else { self.open_path(path.parent().unwrap_or(path)) }
+        let path = path.to_owned();
+        blocking::unblock(move || {
+            let show = async {
+                let conn = Connection::session().await.map_err(|e| PortError::Failed(e.to_string()))?;
+                show_in_file_manager(&conn, &path).await
+            };
+            if let Err(e) = future::block_on(future::or(show, async {
+                async_io::Timer::after(SHOW_BUDGET).await;
+                Err(PortError::Failed("no answer in time".into()))
+            })) {
+                tracing::info!("the file manager can't show the file ({e}); opening its folder");
+                if let Err(e) = XdgShell.open_path(path.parent().unwrap_or(&path)) {
+                    tracing::warn!("cannot open the folder: {e}");
+                }
+            }
+        })
+        .detach();
+        Ok(())
     }
 
     /// CUPS `lp` to the default printer.
@@ -74,5 +111,18 @@ impl Shell for XdgShell {
             })
             .map(|_| ())
             .map_err(|e| PortError::Failed(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_address_encodes_what_a_uri_reserves() {
+        assert_eq!(file_uri(Path::new("/home/me/a, b 100%#é.png")), "file:///home/me/a%2C%20b%20100%25%23%C3%A9.png");
+        for path in ["/tmp/a;b?c&d.png", "/tmp/スクリーン ショット.png", "/a-b_c.d~e"] {
+            assert_eq!(crate::wayland::capture_portal::file_path(&file_uri(Path::new(path))).as_deref(), Some(Path::new(path)));
+        }
     }
 }

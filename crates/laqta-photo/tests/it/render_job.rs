@@ -86,9 +86,21 @@ fn set_active_counts_as_a_change_and_rejects_an_unknown_layer() {
     assert!(matches!(err, PhotoError::NoSuchLayer(LayerId(999))));
     assert_eq!(ed.revision(), r0);
     assert_eq!(ed.document().active, Some(square));
+    let edits = ed.edits();
     ed.set_active(None).unwrap();
     assert!(ed.revision() > r0);
     assert_eq!(ed.document().active, None);
+    assert_eq!(ed.edits(), edits, "nothing to save");
+    ed.execute(Command::SetOpacity { layer: square, opacity: 0.5 }).unwrap();
+    let changed = ed.edits();
+    assert_ne!(changed, edits);
+    ed.undo();
+    assert_eq!(ed.edits(), edits, "back at what was saved");
+    ed.redo();
+    assert_eq!(ed.edits(), changed);
+    ed.undo();
+    ed.execute(Command::SetOpacity { layer: square, opacity: 0.25 }).unwrap();
+    assert!(ed.edits() != edits && ed.edits() != changed, "a new edit is neither");
 }
 
 #[test]
@@ -98,4 +110,42 @@ fn undo_and_redo_with_nothing_to_do_keep_the_revision() {
     assert!(!ed.undo());
     assert!(!ed.redo());
     assert_eq!(ed.revision(), r0);
+}
+
+#[test]
+fn a_group_takes_its_layer_s_place_in_one_step() {
+    in_pool(|| {
+        let (mut ed, square) = scene();
+        let paper = ed.document().layers[0].id;
+        let before = ed.render();
+        ed.execute(Command::GroupLayer { layer: paper }).unwrap();
+        let layers = &ed.document().layers;
+        assert_eq!((layers.len(), layers[0].name.as_str(), layers[1].id), (2, "Group", square));
+        assert_eq!(ed.document().active, Some(layers[0].id));
+        assert_eq!(ed.render().pixels(), before.pixels());
+        assert!(ed.undo());
+        assert_eq!(ed.document().layers.iter().map(|l| l.id).collect::<Vec<_>>(), [paper, square]);
+    });
+}
+
+/// A group keeps the picture: the layer's blend and opacity move to the group, and an adjustment, which
+/// changes the layers under it, stays out of one.
+#[test]
+fn grouping_a_layer_keeps_the_picture() {
+    use laqta_domain::effects::{Adjust, Effect};
+    use laqta_photo::BlendMode;
+    in_pool(|| {
+        let (mut ed, square) = scene();
+        ed.execute(Command::SetBlend { layer: square, blend: BlendMode::Multiply }).unwrap();
+        ed.execute(Command::SetOpacity { layer: square, opacity: 0.5 }).unwrap();
+        let before = ed.render();
+        ed.execute(Command::GroupLayer { layer: square }).unwrap();
+        assert!(ed.render().pixels() == before.pixels(), "grouping changed the picture");
+
+        ed.execute(Command::AddLayer { name: "invert".into(), kind: LayerKind::Adjustment(Effect::Adjust(Adjust::Inverse)) }).unwrap();
+        let invert = ed.document().active.unwrap();
+        let before = ed.render();
+        assert!(matches!(ed.execute(Command::GroupLayer { layer: invert }), Err(PhotoError::Invalid(_))));
+        assert!(ed.render().pixels() == before.pixels());
+    });
 }

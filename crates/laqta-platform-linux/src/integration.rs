@@ -12,11 +12,16 @@ use crate::autostart::{
     write_file, xdg_dir,
 };
 
-/// The native-messaging host name both browsers look up, and the callers it accepts.
-const HOST_NAME: &str = "com.laqta.nmh";
+/// The native-messaging host names the ShareX extension asks for, and the callers they accept. A browser finds a
+/// manifest by a file name that is the host's name.
+const CHROME_HOST: &str = "com.getsharex.sharex";
+const CHROME_MANIFEST: &str = "com.getsharex.sharex.json";
 const CHROME_ORIGIN: &str = "chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/";
-const FIREFOX_ID: &str = "ShareX@ShareX";
-const MANIFEST_FILE: &str = "com.laqta.nmh.json";
+const FIREFOX_HOST: &str = "ShareX";
+const FIREFOX_MANIFEST: &str = "ShareX.json";
+const FIREFOX_ID: &str = "firefox@getsharex.com";
+/// What Laqta wrote before; no extension asks for it.
+const OLD_MANIFEST: &str = "com.laqta.nmh.json";
 
 /// Named after the portal app id, so the visible entry and the portals' entry are one file.
 const DESKTOP_FILE: &str = "io.github.etherll.Laqta.desktop";
@@ -28,7 +33,7 @@ const SCRIPT_NAME: &str = "Upload with Laqta";
 pub struct LinuxShellIntegration {
     /// `$XDG_DATA_HOME`: holds `applications`, `kio/servicemenus` and `nautilus/scripts`.
     data_home: PathBuf,
-    /// The Chrome and Chromium `NativeMessagingHosts` directories.
+    /// The `NativeMessagingHosts` directories of Chrome, Chromium and the browsers made from it.
     chromium_hosts: Vec<PathBuf>,
     /// Firefox's `native-messaging-hosts` directory.
     firefox_hosts: PathBuf,
@@ -39,13 +44,16 @@ impl Default for LinuxShellIntegration {
         let home = std::env::home_dir().unwrap_or_default();
         Self {
             data_home: xdg_dir("XDG_DATA_HOME", ".local/share"),
-            chromium_hosts: vec![
-                home.join(".config/google-chrome/NativeMessagingHosts"),
-                home.join(".config/chromium/NativeMessagingHosts"),
-            ],
+            chromium_hosts: chromium_hosts(&home.join(".config")),
             firefox_hosts: home.join(".mozilla/native-messaging-hosts"),
         }
     }
+}
+
+/// The host directories below `config`: Chrome's and Chromium's always, the others' where that browser has run.
+fn chromium_hosts(config: &Path) -> Vec<PathBuf> {
+    let others = ["BraveSoftware/Brave-Browser", "microsoft-edge", "vivaldi"].into_iter().filter(|folder| config.join(folder).is_dir());
+    ["google-chrome", "chromium"].into_iter().chain(others).map(|folder| config.join(folder).join("NativeMessagingHosts")).collect()
 }
 
 impl LinuxShellIntegration {
@@ -105,10 +113,11 @@ impl ShellIntegration for LinuxShellIntegration {
             return Err(PortError::Failed(format!("the native host path must be absolute: {}", nmh.display())));
         }
         let host = &self.native_host(nmh, appimage(nmh).as_deref())?;
-        for dir in &self.chromium_hosts {
-            write_file(&dir.join(MANIFEST_FILE), &chrome_manifest(host), 0o644)?;
+        for (dir, file, manifest) in self.manifests() {
+            write_file(&dir.join(file), &manifest(host), 0o644)?;
+            remove_if_exists(&dir.join(OLD_MANIFEST))?;
         }
-        write_file(&self.firefox_hosts.join(MANIFEST_FILE), &firefox_manifest(host), 0o644)
+        Ok(())
     }
 
     fn repair(&self, executable: &Path) -> Result<(), PortError> {
@@ -159,6 +168,12 @@ impl LinuxShellIntegration {
         Ok(host)
     }
 
+    /// Each browser's host directory, its manifest's file name and the manifest for a host program.
+    fn manifests(&self) -> impl Iterator<Item = (&PathBuf, &'static str, fn(&Path) -> String)> {
+        let chromium = self.chromium_hosts.iter().map(|dir| (dir, CHROME_MANIFEST, chrome_manifest as fn(&Path) -> String));
+        chromium.chain([(&self.firefox_hosts, FIREFOX_MANIFEST, firefox_manifest as fn(&Path) -> String)])
+    }
+
     fn copied_host_dir(&self) -> PathBuf {
         self.data_home.join("Laqta").join("native-host")
     }
@@ -169,9 +184,17 @@ impl LinuxShellIntegration {
         let copied = self.copied_host_dir().join("laqta-nmh");
         // One manifest that can't be fixed must not keep the other browsers broken.
         let mut first_error = Ok(());
-        let manifests = self.chromium_hosts.iter().map(|dir| (dir, chrome_manifest as fn(&Path) -> String));
-        for (dir, manifest) in manifests.chain([(&self.firefox_hosts, firefox_manifest as fn(&Path) -> String)]) {
-            let path = dir.join(MANIFEST_FILE);
+        for (dir, file, manifest) in self.manifests() {
+            let path = dir.join(file);
+            let old = dir.join(OLD_MANIFEST);
+            if old.is_file() && !path.exists() {
+                let renamed = self
+                    .native_host(nmh, image)
+                    .and_then(|host| write_file(&path, &manifest(&host), 0o644))
+                    .and_then(|()| remove_if_exists(&old));
+                first_error = first_error.and(renamed);
+                continue;
+            }
             let Some(named) = std::fs::read_to_string(&path).ok().as_deref().and_then(manifest_program) else { continue };
             // The copy starts the AppImage linked beside it; with that gone it can't start Laqta.
             let linked = std::fs::read_link(copied.with_file_name("laqta"));
@@ -238,15 +261,18 @@ const MIME_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 const MIME_TYPES: &str = "application/x-sharex-custom-uploader;application/x-sharex-image-effect;application/x-sharex-backup;";
 
+/// The entry the packages install. The user's own hides it, so it says all that one does.
+const PACKAGED: &str = include_str!("../../../packaging/linux/io.github.etherll.Laqta.desktop");
+
 /// The application's desktop file. `Actions=upload` puts the upload action on the entry; the MIME
 /// types open ShareX's files in Laqta.
 fn desktop_file(executable: &Path) -> String {
-    format!(
-        "[Desktop Entry]\nType=Application\nName=Laqta\nIcon={}\nExec={}\nMimeType={MIME_TYPES}\nActions=upload;\n\n[Desktop Action upload]\nName=Upload with Laqta\nExec={}\n",
-        crate::app_id::APP_ID,
-        exec_value(executable, " %F"),
-        exec_value(executable, " %F"),
-    )
+    let exec = exec_value(executable, " %F");
+    let mut entry = String::new();
+    for line in PACKAGED.lines() {
+        entry.push_str(&if line.starts_with("Exec=") { format!("Exec={exec}\n") } else { format!("{line}\n") });
+    }
+    entry + &format!("MimeType={MIME_TYPES}\nActions=upload;\n\n[Desktop Action upload]\nName=Upload with Laqta\nExec={exec}\n")
 }
 
 /// A KDE service menu for every file type. KDE only lists an executable service menu.
@@ -292,17 +318,17 @@ fn sh_double_quoted(text: &str) -> String {
 }
 
 fn chrome_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
+    manifest(CHROME_HOST, nmh, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
 }
 
 fn firefox_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
+    manifest(FIREFOX_HOST, nmh, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
 }
 
-fn manifest(nmh: &Path, allowed: &str) -> String {
+fn manifest(name: &str, nmh: &Path, allowed: &str) -> String {
     format!(
         "{{\n  \"name\": {},\n  \"description\": \"Laqta\",\n  \"path\": {},\n  \"type\": \"stdio\",\n  {allowed}\n}}\n",
-        json_string(HOST_NAME),
+        json_string(name),
         json_string(&nmh.display().to_string()),
     )
 }
@@ -361,6 +387,8 @@ mod tests {
 
         let desktop = fs::read_to_string(dir.join("share/applications/io.github.etherll.Laqta.desktop")).expect("desktop");
         assert!(desktop.contains("Actions=upload;\n"));
+        assert!(desktop.contains("\nExec=\"/opt/laqta/laqta\" %F\n") && !desktop.contains("/usr/bin/laqta"), "{desktop}");
+        assert!(desktop.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"), "{desktop}");
         assert!(desktop.contains("MimeType=application/x-sharex-custom-uploader;"));
         let mime = fs::read_to_string(dir.join("share/mime/packages/laqta.xml")).expect("mime");
         assert!(mime.contains("<glob pattern=\"*.sxb\"/>"));
@@ -382,18 +410,32 @@ mod tests {
     }
 
     #[test]
+    fn the_other_chromium_browsers_get_a_host_where_they_have_run() {
+        let dir = scratch("integration-browsers");
+        fs::create_dir_all(dir.join("BraveSoftware/Brave-Browser")).expect("a Brave profile");
+        let hosts = [
+            dir.join("google-chrome/NativeMessagingHosts"),
+            dir.join("chromium/NativeMessagingHosts"),
+            dir.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+        ];
+        assert_eq!(super::chromium_hosts(&dir), hosts);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn native_messaging_writes_chrome_and_firefox_manifests() {
         let dir = scratch("integration-nmh");
         let integration = rooted(&dir);
         integration.install_native_messaging(Path::new("/opt/Laqta/nmh")).expect("register");
         for chrome in ["chrome", "chromium"] {
-            let text = fs::read_to_string(dir.join(chrome).join("com.laqta.nmh.json")).expect("chrome manifest");
-            assert!(text.contains("\"name\": \"com.laqta.nmh\""));
+            let text = fs::read_to_string(dir.join(chrome).join("com.getsharex.sharex.json")).expect("chrome manifest");
+            assert!(text.contains("\"name\": \"com.getsharex.sharex\""));
             assert!(text.contains("\"path\": \"/opt/Laqta/nmh\""));
             assert!(text.contains("\"allowed_origins\": [\"chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/\"]"));
         }
-        let firefox = fs::read_to_string(dir.join("firefox").join("com.laqta.nmh.json")).expect("firefox manifest");
-        assert!(firefox.contains("\"allowed_extensions\": [\"ShareX@ShareX\"]"));
+        let firefox = fs::read_to_string(dir.join("firefox").join("ShareX.json")).expect("firefox manifest");
+        assert!(firefox.contains("\"name\": \"ShareX\""));
+        assert!(firefox.contains("\"allowed_extensions\": [\"firefox@getsharex.com\"]"));
         assert!(!firefox.contains("allowed_origins"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -412,7 +454,7 @@ mod tests {
         assert_eq!(fs::read_link(host.with_file_name("laqta")).expect("link"), image);
 
         // An update, in a file of another name: the copy and the link follow.
-        write_file(&dir.join("firefox/com.laqta.nmh.json"), &firefox_manifest(&host), 0o644).expect("manifest");
+        write_file(&dir.join("firefox/ShareX.json"), &firefox_manifest(&host), 0o644).expect("manifest");
         write_file(&nmh, "v2", 0o755).expect("host");
         let renamed = dir.join("Laqta-2.AppImage");
         integration.repair_hosts(&nmh, Some(&renamed)).expect("refresh");
@@ -430,7 +472,7 @@ mod tests {
         let dir = scratch("integration-left-appimage");
         let integration = rooted(&dir);
         let (mounted, image) = (dir.join(".mount_x/usr/bin/laqta-nmh"), dir.join("Laqta.AppImage"));
-        let (packaged, manifest) = (dir.join("usr/bin/laqta-nmh"), dir.join("firefox/com.laqta.nmh.json"));
+        let (packaged, manifest) = (dir.join("usr/bin/laqta-nmh"), dir.join("firefox/ShareX.json"));
         for file in [&mounted, &image, &packaged] {
             write_file(file, "", 0o755).expect("program");
         }
@@ -458,10 +500,10 @@ mod tests {
         let managed = dir.join("managed");
         write_file(&managed.join("m.json"), &chrome_manifest(&gone), 0o444).expect("managed");
         fs::create_dir_all(dir.join("chrome")).expect("chrome");
-        std::os::unix::fs::symlink(managed.join("m.json"), dir.join("chrome/com.laqta.nmh.json")).expect("link");
-        write_file(&dir.join("firefox/com.laqta.nmh.json"), &firefox_manifest(&gone), 0o644).expect("manifest");
+        std::os::unix::fs::symlink(managed.join("m.json"), dir.join("chrome/com.getsharex.sharex.json")).expect("link");
+        write_file(&dir.join("firefox/ShareX.json"), &firefox_manifest(&gone), 0o644).expect("manifest");
         let _ = integration.repair_hosts(&nmh, None);
-        assert_eq!(fs::read_to_string(dir.join("firefox/com.laqta.nmh.json")).expect("firefox"), firefox_manifest(&nmh));
+        assert_eq!(fs::read_to_string(dir.join("firefox/ShareX.json")).expect("firefox"), firefox_manifest(&nmh));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -478,14 +520,14 @@ mod tests {
         let gone = dir.join("old/laqta");
         fs::create_dir_all(dir.join("old")).expect("old folder");
         integration.install(&gone).expect("install");
-        write_file(&dir.join("chrome/com.laqta.nmh.json"), &chrome_manifest(&dir.join("old/laqta-nmh")), 0o644).expect("manifest");
+        write_file(&dir.join("chrome/com.getsharex.sharex.json"), &chrome_manifest(&dir.join("old/laqta-nmh")), 0o644).expect("manifest");
         integration.repair(&program).expect("repair");
         let [desktop, menu, script, _] = integration.entries();
         assert_eq!(fs::read_to_string(&desktop).expect("desktop"), desktop_file(&program));
         assert_eq!(fs::read_to_string(&menu).expect("menu"), service_menu_file(&program));
         assert_eq!(fs::read_to_string(&script).expect("script"), nautilus_script(&program));
         assert_eq!(fs::metadata(&script).expect("metadata").permissions().mode() & 0o777, 0o755);
-        assert_eq!(fs::read_to_string(dir.join("chrome/com.laqta.nmh.json")).expect("chrome"), chrome_manifest(&nmh));
+        assert_eq!(fs::read_to_string(dir.join("chrome/com.getsharex.sharex.json")).expect("chrome"), chrome_manifest(&nmh));
         assert!(!dir.join("firefox").exists(), "only the manifests that are there");
 
         // Entries that work are left to the copy they start.
@@ -494,6 +536,22 @@ mod tests {
         integration.repair(&other).expect("keep");
         assert_eq!(fs::read_to_string(&desktop).expect("desktop"), desktop_file(&program));
         assert_eq!(fs::read_to_string(&script).expect("script"), nautilus_script(&program));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The name Laqta registered before is one no extension asks for.
+    #[test]
+    fn a_manifest_under_the_old_name_is_moved_to_the_extensions() {
+        let dir = scratch("integration-old-name");
+        let integration = rooted(&dir);
+        let (program, nmh) = (dir.join("bin/laqta"), dir.join("bin/laqta-nmh"));
+        write_file(&program, "", 0o755).expect("program");
+        write_file(&nmh, "", 0o755).expect("host");
+        write_file(&dir.join("firefox/com.laqta.nmh.json"), &firefox_manifest(&nmh), 0o644).expect("manifest");
+        integration.repair(&program).expect("repair");
+        assert_eq!(fs::read_to_string(dir.join("firefox/ShareX.json")).expect("firefox"), firefox_manifest(&nmh));
+        assert!(!dir.join("firefox/com.laqta.nmh.json").exists());
+        assert!(!dir.join("chrome").exists(), "only the browsers that had one");
         let _ = fs::remove_dir_all(&dir);
     }
 

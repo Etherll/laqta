@@ -83,6 +83,7 @@ pub fn answer_sign_in(shell: Arc<FakeShell>, query: impl FnOnce(&str) -> String 
             .unwrap();
         let mut reply = String::new();
         let _ = stream.read_to_string(&mut reply);
+        assert!(reply.contains("You can close this tab"), "the browser is left with a page that says what to do: {reply}");
         auth
     })
 }

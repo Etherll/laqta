@@ -135,8 +135,6 @@ impl MainWindow {
             history.query(&q).map(|items| {
                 items
                     .iter()
-                    .filter(|i| library::keep(tab, i))
-                    .take(LIBRARY_LIMIT as usize)
                     .map(|i| {
                         let mut card = library::card(i, now);
                         card.missing = card.path.as_ref().is_some_and(|p| !p.exists());
@@ -183,16 +181,18 @@ impl MainWindow {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Bitmap, &mut Context<Self>) + 'static,
     ) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
+        let services = &cx.global::<UiState>().services;
+        let (app, spawner) = (services.app.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
-            let bytes = std::fs::read(&path).map_err(|_| "Couldn't open the image. It may have been moved or deleted.")?;
-            codecs.decode(&bytes).map_err(|_| "Couldn't read the image. The file may be damaged or in a format Laqta can't open.")
+            let decoded = app.decode_file(path.clone()).await;
+            let there = crate::runtime::blocking(&spawner, move || Ok(path.try_exists().unwrap_or(true))).await.unwrap_or(true);
+            (decoded, there)
         });
         cx.spawn(async move |this, cx| {
-            let image = task.await;
+            let (image, there) = task.await;
             let _ = this.update(cx, |this, cx| match image {
                 Ok(image) => then(this, image, cx),
-                Err(why) => Flash::fail(this, why, cx),
+                Err(error) => Flash::fail(this, crate::presenters::notice::open_image_failure(&error, there), cx),
             });
         })
         .detach();
@@ -380,7 +380,7 @@ const CAPTURES: [CaptureCard; 8] = [
         id: "cap-monitor",
         glyph: IconName::SquareDashedMousePointer,
         title: "Monitor",
-        hint: "Under the cursor",
+        hint: "The active window's screen",
         action: Action::ActiveMonitor,
     },
     CaptureCard {
@@ -561,6 +561,19 @@ impl MainWindow {
                     .py(space::S3)
                     .child(text_col)
                     .child(widgets::badge(label, tone(r.status), cx))
+                    .when(r.uploading, |d| {
+                        let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
+                        d.child(widgets::icon_button(
+                            SharedString::from(format!("task-stop-{i}")),
+                            IconName::CircleStop,
+                            "Stop upload",
+                            false,
+                            move |_, _, _| {
+                                app.stop(id);
+                            },
+                            cx,
+                        ))
+                    })
                     .when(settled(r.status), |d| {
                         // A failed or stopped task stays until it is dismissed, so its reason can be read.
                         let (tasks, id) = (self.tasks.clone(), r.id);

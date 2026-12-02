@@ -27,10 +27,13 @@ pub struct LayerRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhotoView {
     pub revision: u64,
+    pub edits: u64,
     /// Bottom first, as the document stores them.
     pub layers: Vec<LayerRow>,
     /// An index into `layers`. `None` when no top-level layer is active.
     pub active: Option<usize>,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 fn view_of(editor: &PhotoEditor) -> PhotoView {
@@ -41,7 +44,14 @@ fn view_of(editor: &PhotoEditor) -> PhotoView {
         .map(|l| LayerRow { id: l.id, name: l.name.clone(), visible: l.visible, opacity: l.opacity, blend: l.blend, locked: l.locked })
         .collect();
     let active = doc.active.and_then(|id| layers.iter().position(|row| row.id == id));
-    PhotoView { revision: editor.revision(), layers, active }
+    PhotoView {
+        revision: editor.revision(),
+        edits: editor.edits(),
+        layers,
+        active,
+        can_undo: editor.can_undo(),
+        can_redo: editor.can_redo(),
+    }
 }
 
 /// An open photo editor: the engine, the cached panel view, the render gate and the compute pool.

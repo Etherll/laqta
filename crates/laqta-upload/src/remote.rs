@@ -69,6 +69,14 @@ fn start_or(path: String, start: &str) -> String {
     if path.is_empty() { start.to_owned() } else { path }
 }
 
+/// The part of a prefix before its first name token, up to the last `/`: "shots/%y/" starts at "shots/".
+pub(crate) fn literal_folder(prefix: &str) -> &str {
+    match prefix.find('%') {
+        Some(token) => prefix[..token].rfind('/').map_or("", |slash| &prefix[..=slash]),
+        None => prefix,
+    }
+}
+
 /// A folder path with its trailing `/` (S3 folders are prefixes). The root stays empty.
 fn with_slash(path: &str) -> String {
     if path.is_empty() || path.ends_with('/') { path.to_owned() } else { format!("{path}/") }
@@ -96,18 +104,8 @@ fn leaf(path: &Path) -> Result<String, UploadError> {
 /// The content type for an upload to remote storage, from the extension.
 #[cfg(feature = "host-s3")]
 fn mime_for(name: &str) -> &'static str {
-    match name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("txt" | "log" | "md") => "text/plain",
-        Some("html" | "htm") => "text/html",
-        Some("pdf") => "application/pdf",
-        Some("mp4") => "video/mp4",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.and_then(crate::media_types::mime_for_extension).unwrap_or("application/octet-stream")
 }
 
 /// One entry of a directory listing, as the line parsers read it.
@@ -144,7 +142,7 @@ fn s3_config(account: &HostAccount) -> crate::hosts::s3::S3Config {
         endpoint: account.get("endpoint").into(),
         region: account.get("region").into(),
         bucket: account.get("bucket").into(),
-        path_prefix: account.get("path_prefix").into(),
+        path_prefix: literal_folder(account.get("path_prefix")).into(),
         access_key_id: account.get("access_key_id").into(),
         use_path_style: account.flag("use_path_style"),
         public_url_base: None,
@@ -155,18 +153,14 @@ fn s3_config(account: &HostAccount) -> crate::hosts::s3::S3Config {
 #[cfg(feature = "host-ftp")]
 fn ftp_config(account: &HostAccount) -> crate::hosts::ftp::FtpConfig {
     use crate::hosts::ftp::FtpTls;
-    let tls = match account.get("tls").trim() {
-        "explicit" => FtpTls::Explicit,
-        "implicit" => FtpTls::Implicit,
-        _ => FtpTls::None,
-    };
+    let tls = FtpTls::from_setting(account.get("tls"));
     crate::hosts::ftp::FtpConfig {
         host: account.get("host").into(),
         port: account.get("port").trim().parse().unwrap_or(21),
         username: account.get("username").into(),
-        directory: account.get("directory").into(),
+        directory: literal_folder(account.get("directory")).into(),
         url_base: String::new(),
-        passive: true,
+        passive: !account.flag("active"),
         tls,
     }
 }
@@ -179,7 +173,7 @@ fn sftp_config(account: &HostAccount) -> crate::hosts::sftp::SftpConfig {
         port: account.get("port").trim().parse().unwrap_or(22),
         username: account.get("username").into(),
         key_path: (!key.is_empty()).then(|| PathBuf::from(key)),
-        directory: account.get("directory").into(),
+        directory: literal_folder(account.get("directory")).into(),
         url_base: String::new(),
     }
 }

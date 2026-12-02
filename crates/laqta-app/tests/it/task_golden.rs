@@ -195,7 +195,7 @@ fn describe(event: &TaskEvent, dir: &Path) -> (u64, String) {
         TaskEvent::Printed { id, path } => (id.0, format!("printed {}", relative(dir, path))),
         TaskEvent::TextFound { id, step, text } => (id.0, format!("text_found {step} {text:?}")),
         TaskEvent::Failed { id, error } => (id.0, format!("failed {}", error_kind(error))),
-        TaskEvent::UploadStarted { id, destination } => (id.0, format!("upload_started {destination}")),
+        TaskEvent::UploadStarted { id, destination, .. } => (id.0, format!("upload_started {destination}")),
         TaskEvent::Progress { id, sent, total } => (id.0, format!("progress {sent} {total:?}")),
         TaskEvent::UploadRetry { id, attempt, .. } => (id.0, format!("upload_retry {attempt}")),
         TaskEvent::Uploaded { id, .. } => (id.0, "uploaded".to_owned()),
@@ -708,6 +708,10 @@ fn upload_auth_fails_no_retry() {
         assert_eq!(trace, include_str!("../golden/upload_auth_fails_no_retry.trace"));
         assert_eq!(imgur.requests.lock().unwrap().len(), 1, "authentication errors are not retried");
         assert_eq!(rig.clock.now(), at_second(22), "no wait happened");
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        assert_eq!(toasts.len(), 1, "the failure is told even with no window open");
+        assert_eq!((toasts[0].title.as_str(), toasts[0].path.clone()), ("Upload failed", Some(saved_png(tmp.path()))));
+        assert!(toasts[0].body.contains("bad token"), "{}", toasts[0].body);
     });
 }
 
@@ -874,6 +878,24 @@ fn shorten_url_job() {
         assert_eq!(trace, include_str!("../golden/shorten_url_job.trace"));
         // A shortening job copies the URL it shortened to, so the default clipboard format `$url` is the short one.
         assert_eq!(*rig.clipboard.texts.lock().unwrap(), vec!["https://example.com/long/s".to_owned()]);
+    });
+}
+
+#[test]
+fn a_shorten_url_job_that_cannot_shorten_fails() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let mut settings = settings_in(tmp.path());
+        settings.defaults.upload.url_shortener = "gone".into();
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), settings);
+        *rig.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text("https://example.com/long".to_owned()));
+        let mut events = rig.app.events();
+
+        let trace = dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::ShortenUrl);
+
+        assert!(trace.ends_with("status Failed\n"), "{trace}");
+        assert!(rig.clipboard.texts.lock().unwrap().is_empty(), "the long URL is not copied as if it were short");
     });
 }
 
@@ -1077,6 +1099,45 @@ fn save_with_dialog() {
 }
 
 #[test]
+fn save_with_dialog_makes_a_thumbnail() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG | AfterCaptureTasks::SAVE_THUMBNAIL_IMAGE_TO_FILE;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        rig.prompt.save_paths.lock().unwrap().push_back(Ok(tmp.path().join("pick.png")));
+        let mut events = rig.app.events();
+
+        let trace = dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        assert!(trace.contains("thumbnail pick-thumbnail.png"), "{trace}");
+    });
+}
+
+/// The name typed in the dialog decides the format, as in ShareX.
+#[test]
+fn save_with_dialog_writes_the_format_the_name_asks_for() {
+    let typed_names =
+        [("pick.jpg", "pick.jpg", &[0xFF, 0xD8][..]), ("pick", "pick_2.png", b"\x89PNG"), ("pick.xyz", "pick.xyz.png", b"\x89PNG")];
+    for (typed, written, start) in typed_names {
+        in_compute_pool(|| {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("pick.png"), "another file").unwrap();
+            let spawner = Arc::new(InlineSpawner::default());
+            let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG;
+            let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+            rig.prompt.save_paths.lock().unwrap().push_back(Ok(tmp.path().join(typed)));
+            let mut events = rig.app.events();
+
+            dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+            assert!(std::fs::read(tmp.path().join(written)).unwrap().starts_with(start), "{typed}");
+            assert_eq!(std::fs::read(tmp.path().join("pick.png")).unwrap(), b"another file");
+        });
+    }
+}
+
+#[test]
 fn perform_action() {
     in_compute_pool(|| {
         let tmp = TempDir::new().unwrap();
@@ -1262,6 +1323,36 @@ fn pin_qr_ocr() {
         assert_eq!(rig.tools.pins.lock().unwrap().as_slice(), &[(8, 4)]);
         assert_eq!(rig.tools.texts.lock().unwrap().as_slice(), &[("Recognised text (copied)".to_owned(), "hello".to_owned())]);
         assert_eq!(rig.clipboard.texts.lock().unwrap().last().map(String::as_str), Some("hello"));
+    });
+}
+
+/// A capture read for text and codes that has none says so in its notification.
+#[test]
+fn nothing_to_read_is_said() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::COPY_IMAGE_TO_CLIPBOARD | AfterCaptureTasks::SCAN_QR_CODE | AfterCaptureTasks::DO_OCR;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        let mut events = rig.app.events();
+
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        let toast = toasts.last().unwrap();
+        assert_eq!((toast.title.as_str(), toast.body.as_str()), ("Screenshot copied", "No QR code found. No text found"));
+        assert!(rig.tools.texts.lock().unwrap().is_empty());
+        drop(toasts);
+
+        let spawner = Arc::new(InlineSpawner::default());
+        let flags = AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::DO_OCR;
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), flags));
+        let mut events = rig.app.events();
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        let toast = toasts.last().unwrap();
+        assert_eq!(toast.title, "Screenshot saved");
+        assert!(toast.body.starts_with("No text found. "), "{}", toast.body);
     });
 }
 

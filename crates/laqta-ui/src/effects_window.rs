@@ -19,6 +19,8 @@ use laqta_domain::effects::{Adjust, Draw, Effect, EffectItem, Filter, Manip, Pre
 
 use crate::assets::IconName;
 use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
+use crate::presenters::output;
+use crate::presenters::render_gate::RenderGate;
 use crate::runtime::UiState;
 use crate::theme::{self, radius, space, text};
 use crate::widgets::{self, Choice, Pill, Segment};
@@ -29,12 +31,13 @@ const PANE_W: f32 = 404.0;
 const PREVIEW_MIN_W: f32 = 300.0;
 /// The settings column inside a row: wide enough for a number stepper or a dropdown.
 const CONTROL_W: f32 = 176.0;
+const IMAGE_FILES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"];
 /// The header band every column shares, so their titles line up.
 const HEADER_H: f32 = 56.0;
 
 pub(crate) fn open(path: Option<PathBuf>, cx: &mut App) {
     let Some(p) = path else { return open_on(None, None, cx) };
-    // Read, decode and convert the file off the GPUI thread; a file that doesn't decode opens on the sample.
+    // Read, decode and convert the file off the GPUI thread; a file that doesn't decode opens nothing.
     let app = cx.global::<UiState>().services.app.clone();
     let file = p.clone();
     let task = cx.background_spawn(async move {
@@ -46,10 +49,13 @@ pub(crate) fn open(path: Option<PathBuf>, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let decoded = task.await;
-        if let Err(e) = &decoded {
-            tracing::warn!(path = %p.display(), "effects: cannot open the image: {e}");
-        }
-        cx.update(|cx| open_on(Some(p), decoded.ok(), cx));
+        cx.update(|cx| match decoded {
+            Ok(opened) => open_on(Some(p), Some(opened), cx),
+            Err(e) => {
+                tracing::warn!(path = %p.display(), "effects: cannot open the image: {e}");
+                crate::toast::cannot_open(&p, &e, cx);
+            }
+        });
     })
     .detach();
 }
@@ -102,6 +108,7 @@ struct FieldUi {
 }
 
 struct EffectsWindow {
+    focus: gpui::FocusHandle,
     /// `TaskSettings.effect_preset`: which preset the after-capture step applies (`*` = random).
     after_capture: String,
     presets: Vec<Preset>,
@@ -122,8 +129,11 @@ struct EffectsWindow {
     name: Entity<InputState>,
     sample: Bitmap,
     sample_name: String,
+    /// The user's image that is previewed; None on the built-in sample.
+    file: Option<PathBuf>,
     original: Option<Arc<RenderImage>>,
     preview: Option<Arc<RenderImage>>,
+    gate: RenderGate,
     show_original: bool,
     /// A message and whether it is good news.
     flash: crate::flash::Flash,
@@ -146,7 +156,7 @@ fn sample_image() -> Bitmap {
     Bitmap::new(w, h, laqta_domain::PixelFormat::Rgba8, px.into()).unwrap_or_else(|_| unreachable!("sample size"))
 }
 
-fn fmt_number(v: f64, integer: bool) -> String {
+pub(crate) fn fmt_number(v: f64, integer: bool) -> String {
     if integer {
         format!("{v:.0}")
     } else {
@@ -225,8 +235,12 @@ impl EffectsWindow {
             }
         })
         .detach();
+        crate::close_guard::install(Self::close_guard, window, cx);
         let saved = (presets.clone(), settings.defaults.effect_preset.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = EffectsWindow {
+            focus,
             after_capture: settings.defaults.effect_preset.clone(),
             presets,
             saved,
@@ -242,8 +256,10 @@ impl EffectsWindow {
             name,
             sample,
             sample_name,
+            file: path,
             original,
             preview: None,
+            gate: RenderGate::default(),
             show_original: false,
             flash: Default::default(),
         };
@@ -356,6 +372,26 @@ impl EffectsWindow {
         cx.notify();
     }
 
+    /// Asks for the image an effect draws.
+    fn browse_image(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.fields.get(idx).and_then(|ui| ui.input.clone()) else { return };
+        let task = cx.background_spawn(async move {
+            let file = rfd::AsyncFileDialog::new().add_filter("Images", &IMAGE_FILES).pick_file().await;
+            file.map(|f| f.path().to_string_lossy().into_owned())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another effect may be on screen by now.
+                if this.fields.get(idx).is_some_and(|ui| ui.input.as_ref() == Some(&input)) {
+                    input.update(cx, |input, cx| input.set_value(path.clone(), window, cx));
+                    this.set_field(idx, FieldValue::Text(path), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_json(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.selected_effect else { return };
         let text = self.params.read(cx).value().to_string();
@@ -410,7 +446,14 @@ impl EffectsWindow {
         cx.notify();
     }
 
+    /// Draws the preview. A change made while one is drawn is drawn after it, so the newest always ends on screen.
     fn render_preview(&mut self, cx: &mut Context<Self>) {
+        if self.gate.request() {
+            self.start_preview(cx);
+        }
+    }
+
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
         let preset = self.preset().clone();
         let sample = self.sample.clone();
         // Through the app, so the preview gets the text and image files a capture would.
@@ -418,6 +461,9 @@ impl EffectsWindow {
         cx.spawn(async move |this, cx| {
             let result = app.apply_preset(sample, preset).await;
             let _ = this.update(cx, |this, cx| {
+                if this.gate.finished() {
+                    return this.start_preview(cx);
+                }
                 match result {
                     Ok(img) => this.preview = crate::toast::render_image(&img),
                     Err(laqta_ports::AppError::Cancelled) => {}
@@ -431,31 +477,106 @@ impl EffectsWindow {
 
     /// Lets the user preview on one of their own images.
     fn open_sample(&mut self, cx: &mut Context<Self>) {
-        let codecs = cx.global::<UiState>().services.codecs.clone();
+        let app = cx.global::<UiState>().services.app.clone();
         let task = cx.background_spawn(async move {
-            let f = rfd::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"])
-                .pick_file()
-                .await?;
-            let bytes = crate::presenters::output::read_file(f.path()).ok()?;
-            let name = f.file_name();
-            codecs.decode(&bytes).ok().map(|b| (b, name))
+            let f = rfd::AsyncFileDialog::new().add_filter("Images", &IMAGE_FILES).pick_file().await?;
+            let path = f.path().to_path_buf();
+            Some(app.decode_file(path.clone()).await.map(|image| (image, path)))
         });
         cx.spawn(async move |this, cx| {
-            if let Some((bmp, name)) = task.await {
-                let _ = this.update(cx, |this, cx| {
+            let Some(opened) = task.await else { return };
+            let _ = this.update(cx, |this, cx| match opened {
+                Ok((bmp, path)) => {
                     this.original = crate::toast::render_image(&bmp);
                     this.sample = bmp;
-                    this.sample_name = name;
+                    this.sample_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    this.file = Some(path);
                     this.render_preview(cx);
                     cx.notify();
-                });
-            }
+                }
+                Err(e) => {
+                    let failure = crate::presenters::notice::Notice::failure("Couldn't open the image", &e);
+                    crate::flash::Flash::notice(this, failure, cx);
+                }
+            });
         })
         .detach();
     }
 
+    /// The user's image with the selected preset's effects as they are now, unsaved edits included: what a capture
+    /// would get once they are saved and the preset is the after-capture one.
+    fn result(&mut self, cx: &mut Context<Self>) -> laqta_ports::BoxFuture<'static, Result<Bitmap, String>> {
+        let (sample, preset) = (self.sample.clone(), self.preset().clone());
+        let app = cx.global::<UiState>().services.app.clone();
+        Box::pin(async move { app.apply_preset(sample, preset).await.map_err(|e| e.to_string()) })
+    }
+
+    fn copy_result(&mut self, cx: &mut Context<Self>) {
+        let result = self.result(cx);
+        let app = cx.global::<UiState>().services.app.clone();
+        cx.spawn(async move |this, cx| {
+            let copied = match result.await {
+                Ok(image) => app.copy_image(image).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            let said = match copied {
+                Ok(()) => ("Copied to the clipboard.".to_owned(), true),
+                Err(e) => (crate::presenters::notice::failure_line("Couldn't copy the image", &e), false),
+            };
+            let _ = this.update(cx, |this, cx| this.say(said, cx));
+        })
+        .detach();
+    }
+
+    fn save_result(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        let result = self.result(cx);
+        let services = cx.global::<UiState>().services.clone();
+        let image_settings = services.app.settings().defaults.image.clone();
+        let pool = crate::editor_window::compute_fn(services.spawner.clone());
+        let task = cx.background_spawn(async move {
+            let dialog = rfd::AsyncFileDialog::new().set_file_name(params::result_name(&file, image_settings.format));
+            let dialog = file.parent().map(|dir| dialog.clone().set_directory(dir)).unwrap_or(dialog);
+            let Some(to) = dialog.save_file().await.map(|f| f.path().to_path_buf()) else { return Ok(None) };
+            let image = result.await?;
+            let opts = output::options_for(&to, &image_settings);
+            let bytes = output::encode(pool, services.codecs.clone(), Box::pin(async move { Some(image) }), opts).await?;
+            crate::runtime::blocking(&services.spawner, move || output::write_file(&to, &bytes).map(|()| Some(to))).await
+        });
+        cx.spawn(async move |this, cx| {
+            let saved: Result<Option<PathBuf>, String> = task.await;
+            let said = match saved {
+                Ok(Some(to)) => (format!("Saved to {}.", to.display()), true),
+                Ok(None) => return,
+                Err(e) => (crate::presenters::notice::failure_line("Couldn't save the image", &e), false),
+            };
+            let _ = this.update(cx, |this, cx| this.say(said, cx));
+        })
+        .detach();
+    }
+
+    fn close_guard() -> crate::close_guard::Guard<Self> {
+        crate::close_guard::Guard {
+            dirty: |this, _| this.dirty(),
+            message: |_| "Save changes to the presets?",
+            detail: |_| "Your changes are lost if you don't save them.",
+            keep: |_| "Save",
+            on_keep: |this, window, cx| {
+                this.save(cx);
+                if !this.dirty() {
+                    crate::close_guard::close(window.window_handle(), cx);
+                }
+            },
+        }
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
+        if let Some(twice) = Preset::shared_name(&self.presets) {
+            let said = format!("Two presets are named “{twice}”. Give one another name, then save.");
+            self.say((said, false), cx);
+            cx.notify();
+            return;
+        }
         let services = cx.global::<UiState>().services.clone();
         let mut settings = services.app.settings();
         settings.effect_presets = self.presets.clone();
@@ -471,24 +592,23 @@ impl EffectsWindow {
         cx.notify();
     }
 
-    fn import_sxie(&mut self, cx: &mut Context<Self>) {
-        let read = cx.global::<UiState>().services.sxie_read.clone();
+    fn import_sxie(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let services = &cx.global::<UiState>().services;
+        let (read, spawner) = (services.sxie_read.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX effect", &["sxie"]).pick_file().await else { return Ok(None) };
-            let bytes = std::fs::read(file.path()).map_err(|e| e.to_string())?;
-            read(&bytes).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || read(&path).map(Some)).await
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match r {
                     Ok(Some(preset)) => {
                         this.say((format!("Imported \"{}\". Save to keep it.", preset.name), true), cx);
                         this.presets.retain(|p| p.name != preset.name);
                         this.presets.push(preset);
-                        this.selected = this.presets.len() - 1;
-                        this.selected_effect = None;
-                        this.render_preview(cx);
+                        this.select_preset(this.presets.len() - 1, window, cx);
                     }
                     Ok(None) => {}
                     Err(e) => this.say((crate::presenters::notice::failure_line("Couldn't import the effect", &e.to_string()), false), cx),
@@ -501,14 +621,17 @@ impl EffectsWindow {
 
     fn export_sxie(&mut self, cx: &mut Context<Self>) {
         let Some(preset) = self.presets.get(self.selected).cloned() else { return };
-        let write = cx.global::<UiState>().services.sxie_write.clone();
+        let services = &cx.global::<UiState>().services;
+        let (write, spawner) = (services.sxie_write.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
-            let bytes = write(&preset)?;
-            let Some(file) = rfd::AsyncFileDialog::new().set_file_name(format!("{}.sxie", preset.name)).save_file().await else {
+            let name = format!("{}.sxie", preset.name);
+            // The package reads the images its effects use, so it is made on the blocking pool too.
+            let bytes = crate::runtime::blocking(&spawner, move || write(&preset)).await?;
+            let Some(file) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await else {
                 return Ok(None);
             };
-            std::fs::write(file.path(), bytes).map_err(|e| e.to_string())?;
-            Ok::<_, String>(Some(file.path().display().to_string()))
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || output::write_file(&path, &bytes).map(|()| Some(path.display().to_string()))).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -524,8 +647,17 @@ impl EffectsWindow {
         .detach();
     }
 
-    fn defaults(&self) -> Vec<Effect> {
-        match self.category {
+    /// The effects the library offers: the open category's, or every one a search finds.
+    fn offered(&self, query: &str) -> Vec<Effect> {
+        if query.is_empty() {
+            return Self::defaults(self.category);
+        }
+        let found = |e: &Effect| params::display_name(e).to_lowercase().contains(query) || e.name().to_lowercase().contains(query);
+        Category::ALL.into_iter().flat_map(Self::defaults).filter(found).collect()
+    }
+
+    fn defaults(category: Category) -> Vec<Effect> {
+        match category {
             Category::Adjust => Adjust::defaults().into_iter().map(Effect::Adjust).collect(),
             Category::Draw => Draw::defaults().into_iter().map(Effect::Draw).collect(),
             Category::Filter => Filter::defaults().into_iter().map(Effect::Filter).collect(),
@@ -637,8 +769,7 @@ impl EffectsWindow {
                         "New preset",
                         false,
                         cx.listener(|this, _, w, cx| {
-                            let n = this.presets.len() + 1;
-                            this.presets.push(Preset { name: format!("Preset {n}"), effects: Vec::new() });
+                            this.presets.push(Preset { name: Preset::free_name(&this.presets), effects: Vec::new() });
                             let last = this.presets.len() - 1;
                             this.select_preset(last, w, cx);
                         }),
@@ -670,7 +801,7 @@ impl EffectsWindow {
                 "sxie-import",
                 IconName::FolderOpen,
                 "Import .sxie…",
-                Box::new(cx.listener(|this, _, _, cx| this.import_sxie(cx))),
+                Box::new(cx.listener(|this, _, window, cx| this.import_sxie(window, cx))),
             ))
             .child(ghost_row(
                 "sxie-export",
@@ -808,11 +939,8 @@ impl EffectsWindow {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut grid = div().flex().flex_wrap().gap(px(6.));
         let mut shown = 0;
-        for (i, e) in self.defaults().into_iter().enumerate() {
+        for (i, e) in self.offered(&query).into_iter().enumerate() {
             let name = params::display_name(&e);
-            if !query.is_empty() && !name.to_lowercase().contains(&query) && !e.name().to_lowercase().contains(&query) {
-                continue;
-            }
             shown += 1;
             let tile = div()
                 .id(("add", i))
@@ -864,11 +992,7 @@ impl EffectsWindow {
             .child(
                 Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted_foreground)).cleanable(true),
             );
-        body = if shown == 0 {
-            body.child(widgets::muted("No effects match your search in this category.", cx).py(space::S4))
-        } else {
-            body.child(grid)
-        };
+        body = if shown == 0 { body.child(widgets::muted("No effects match your search.", cx).py(space::S4)) } else { body.child(grid) };
         body
     }
 
@@ -906,6 +1030,13 @@ impl EffectsWindow {
                 true,
                 cx.listener(|this, _, w, cx| {
                     this.json = !this.json;
+                    if this.json
+                        && let Some(effect) = this.current_effect()
+                    {
+                        // The form may have changed it since it was selected.
+                        let json = params::to_text(effect);
+                        this.params.update(cx, |input, cx| input.set_value(json, w, cx));
+                    }
                     if !this.json
                         && let Some(i) = this.selected_effect
                     {
@@ -970,6 +1101,21 @@ impl EffectsWindow {
                     .prefix(div().size(px(16.)).rounded(radius::PILL).bg(swatch_color).border_1().border_color(t.foreground.opacity(0.25)))
                     .into_any_element()
             }
+            (FieldKind::Text(_), Some(input)) if params::is_image_path(&ui.field) => div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(space::S1)
+                .child(div().flex_1().min_w_0().child(Input::new(input).small().w_full()))
+                .child(widgets::icon_button(
+                    SharedString::from(format!("field-browse-{idx}")),
+                    IconName::FolderOpen,
+                    "Choose an image…",
+                    false,
+                    cx.listener(move |this, _, window, cx| this.browse_image(idx, window, cx)),
+                    cx,
+                ))
+                .into_any_element(),
             (FieldKind::Text(_), Some(input)) => Input::new(input).small().w_full().into_any_element(),
             (FieldKind::Toggle(on), _) => Switch::new(("field-switch", idx))
                 .checked(*on)
@@ -984,7 +1130,13 @@ impl EffectsWindow {
                         Choice::new(
                             params::choice_label(o),
                             i == *selected,
-                            cx.listener(move |this, _, _, cx| this.set_field(idx, FieldValue::Text(value.clone()), cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_field(idx, FieldValue::Text(value.clone()), cx);
+                                // A choice can bring fields of its own.
+                                if let Some(i) = this.selected_effect {
+                                    this.select_effect(i, window, cx);
+                                }
+                            }),
                         )
                     })
                     .collect();
@@ -1026,9 +1178,17 @@ impl EffectsWindow {
             .flex()
             .items_center()
             .gap(space::S2)
-            .child(div().flex_1().min_w_0().child(
-                Input::new(&self.name).appearance(false).text_size(px(22.)).font_family(text::HEADING_FONT).font_weight(FontWeight::MEDIUM),
-            ))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.name)
+                        .appearance(false)
+                        .h(px(36.))
+                        .line_height(px(30.))
+                        .text_size(px(22.))
+                        .font_family(text::HEADING_FONT)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+            )
             .when(can_delete, |d| {
                 d.child(widgets::icon_button(
                     "preset-delete",
@@ -1037,7 +1197,7 @@ impl EffectsWindow {
                     false,
                     cx.listener(|this, _, w, cx| {
                         if this.presets.len() > 1 {
-                            this.presets.remove(this.selected);
+                            Preset::remove(&mut this.presets, this.selected, &mut this.after_capture);
                             let i = this.selected.saturating_sub(1);
                             this.select_preset(i, w, cx);
                         }
@@ -1148,6 +1308,24 @@ impl EffectsWindow {
                     .gap(space::S3)
                     .child(widgets::segmented(segs, cx))
                     .child(div().flex_1())
+                    .when(self.file.is_some(), |d| {
+                        d.child(widgets::pill(
+                            "copy-result",
+                            "Copy",
+                            Pill::Default,
+                            true,
+                            cx.listener(|this, _, _, cx| this.copy_result(cx)),
+                            cx,
+                        ))
+                        .child(widgets::pill(
+                            "save-result",
+                            "Save as…",
+                            Pill::Default,
+                            true,
+                            cx.listener(|this, _, _, cx| this.save_result(cx)),
+                            cx,
+                        ))
+                    })
                     .child(widgets::pill(
                         "open-sample",
                         "Preview on an image…",
@@ -1192,21 +1370,107 @@ impl Render for EffectsWindow {
             .border_t_1()
             .border_color(t.border)
             .child(status)
-            .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, _| w.remove_window(), cx))
+            .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, cx| crate::close_guard::request_close(w, cx), cx))
             .child(widgets::pill("save", "Save presets", Pill::Primary, false, cx.listener(|this, _, _, cx| this.save(cx)), cx));
 
-        crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar).child(crate::chrome::TitleBar::new().title("Image effects")).child(
-            div().flex_1().min_h_0().flex().child(sidebar).child(
-                crate::chrome::sheet(window, cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(div().flex_1().min_h_0().flex().child(pane).child(preview))
-                    .child(footer),
-            ),
-        )
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Image effects"))
+            .child(
+                div().flex_1().min_h_0().flex().child(sidebar).child(
+                    crate::chrome::sheet(window, cx)
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(div().flex_1().min_h_0().flex().child(pane).child(preview))
+                        .child(footer),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(cx: &mut TestAppContext) -> (QueuedSpawner, Entity<EffectsWindow>, VisualTestContext, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        install(cx, services(spawner.clone(), dir.path()));
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let effects = cx.new(|cx| EffectsWindow::new(None, None, window, cx));
+                view = Some(effects.clone());
+                cx.new(|cx| Root::new(effects, window, cx))
+            })
+            .unwrap()
+        });
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        (spawner, view.unwrap(), vcx, dir)
+    }
+
+    #[gpui::test]
+    fn a_search_looks_in_every_category(cx: &mut TestAppContext) {
+        let (_spawner, view, vcx, _dir) = open(cx);
+        view.read_with(&vcx, |this, _| {
+            let offered = |query: &str| this.offered(query).iter().map(|e| e.name().to_owned()).collect::<Vec<_>>();
+            for category in Category::ALL {
+                let name = EffectsWindow::defaults(category)[0].name().to_owned();
+                assert!(offered(&name.to_lowercase()).contains(&name), "{name}");
+            }
+            assert_eq!(offered("").len(), EffectsWindow::defaults(this.category).len());
+        });
+    }
+
+    #[gpui::test]
+    fn two_presets_with_one_name_are_not_saved(cx: &mut TestAppContext) {
+        let (_spawner, view, mut vcx, _dir) = open(cx);
+        view.update(&mut vcx, |this, cx| {
+            let mut twin = this.presets[0].clone();
+            twin.effects.clear();
+            this.presets.push(twin);
+            this.save(cx);
+            assert!(this.dirty(), "nothing was saved");
+            this.presets.last_mut().unwrap().name = "Other".into();
+            this.save(cx);
+            assert!(!this.dirty(), "saved once the names differ");
+        });
+    }
+
+    #[gpui::test]
+    fn closing_asks_about_unsaved_presets(cx: &mut TestAppContext) {
+        let (_spawner, view, mut vcx, _dir) = open(cx);
+        assert!(vcx.simulate_close(), "nothing to lose");
+        view.update(&mut vcx, |this, _| this.preset().name = "Mine".into());
+        assert!(!vcx.simulate_close());
+        vcx.run_until_parked();
+        assert!(vcx.has_pending_prompt());
+        vcx.simulate_prompt_answer("Save");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |this, _| !this.dirty()));
+        assert!(vcx.windows().is_empty(), "saved, so it closes");
+    }
+
+    #[gpui::test]
+    fn the_newest_preview_is_drawn_last_and_never_beside_another(cx: &mut TestAppContext) {
+        let (spawner, view, mut vcx, _dir) = open(cx);
+        vcx.run_until_parked();
+        let first = spawner.calls();
+        for _ in 0..20 {
+            view.update(&mut vcx, |this, cx| this.render_preview(cx));
+            vcx.run_until_parked();
+        }
+        assert_eq!(spawner.calls(), first, "one is drawn; the rest wait for it");
+        spawner.run_all();
+        vcx.run_until_parked();
+        assert_eq!(spawner.calls(), first + 1, "then one more, with the newest settings");
     }
 }

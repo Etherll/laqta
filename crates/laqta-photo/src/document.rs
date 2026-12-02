@@ -48,6 +48,18 @@ impl Document {
         list_mut(&mut self.layers, parent)
     }
 
+    /// Where a layer's own pixel (0, 0) lies on the canvas.
+    pub fn origin(&self, id: LayerId) -> Option<(i32, i32)> {
+        self.path_of(id).map(|path| self.origin_of(&path))
+    }
+
+    /// The selection as a mask over a layer's own `width` by `height` pixels, wherever the layer lies. `None` when
+    /// nothing is selected.
+    pub fn selection_on(&self, id: LayerId, width: u32, height: u32) -> Option<Mask> {
+        let (x, y) = self.origin(id)?;
+        Some(self.selection.as_ref()?.resized(width, height, x.saturating_neg(), y.saturating_neg(), 0))
+    }
+
     /// The sum of the offsets of every layer on `path`, which places its content on the canvas.
     pub(crate) fn origin_of(&self, path: &[usize]) -> (i32, i32) {
         let mut origin = (0, 0);

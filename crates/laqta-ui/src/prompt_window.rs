@@ -9,7 +9,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Window, WindowKind, WindowOptions, div, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, Root};
 use laqta_ports::PortError;
@@ -43,6 +43,12 @@ fn confirm_height(text: &str) -> f32 {
     (36.0 + 80.0 + 60.0 + 22.0 * lines.max(1) as f32 + 16.0).min(520.0)
 }
 
+/// What a title that wraps adds to a prompt: about 34 characters fit a 28 px line.
+fn title_height(title: &str) -> f32 {
+    let lines: usize = title.lines().map(|l| l.chars().count().div_ceil(34).max(1)).sum();
+    28.0 * lines.saturating_sub(1).min(6) as f32
+}
+
 pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) {
     let (width, height) = match &kind {
         PromptKind::Choose { options } => (460.0, 120.0 + 36.0 * options.len().min(10) as f32),
@@ -52,6 +58,7 @@ pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) 
         PromptKind::Confirm { text } => (460.0, confirm_height(text)),
         _ => (460.0, 170.0),
     };
+    let height = height + title_height(&title);
     let options = WindowOptions {
         window_bounds: Some(crate::chrome::centered(width, height, cx)),
         titlebar: Some(crate::chrome::titlebar(SharedString::from(title.clone()))),
@@ -64,6 +71,7 @@ pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) 
     };
     let mut reply = Some(reply);
     let result = cx.open_window(options, |window, cx| {
+        crate::runtime::dismiss_on_escape(window, cx);
         let view = cx.new(|cx| PromptWindow::new(title, kind, reply.take(), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
@@ -80,6 +88,7 @@ struct PromptWindow {
     kind: PromptKind,
     input: Option<Entity<InputState>>,
     reply: Option<Reply>,
+    focus: gpui::FocusHandle,
 }
 
 impl PromptWindow {
@@ -87,10 +96,22 @@ impl PromptWindow {
         let input = match &kind {
             PromptKind::Text { default } => {
                 let d = default.clone();
-                Some(cx.new(|cx| InputState::new(window, cx).default_value(d)))
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(d));
+                cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.answer_text(window, cx);
+                    }
+                })
+                .detach();
+                input.update(cx, |input, cx| input.focus(window, cx));
+                Some(input)
             }
             _ => None,
         };
+        let focus = cx.focus_handle();
+        if input.is_none() {
+            focus.focus(window, cx);
+        }
         // The caller was dropped (a recording stopped while it asked): nobody is left to answer.
         if reply.is_some() {
             cx.spawn_in(window, async move |this, cx| {
@@ -104,7 +125,12 @@ impl PromptWindow {
             .detach();
         }
         // Closing the window without answering drops this view, which cancels (see Drop).
-        PromptWindow { title, kind, input, reply }
+        PromptWindow { title, kind, input, reply, focus }
+    }
+
+    fn answer_text(&mut self, window: &mut Window, cx: &App) {
+        let text = self.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.answer(Ok(Answer::Text(text)), window);
     }
 
     fn answer(&mut self, a: Result<Answer, PortError>, window: &mut Window) {
@@ -170,15 +196,7 @@ impl Render for PromptWindow {
                         cx.listener(|this, _, w, _| this.answer(Err(PortError::Cancelled), w)),
                         cx,
                     ))
-                    .child(widgets::pill_click(
-                        "ok",
-                        "OK",
-                        Pill::Primary,
-                        cx.listener(|this, _, w, cx| {
-                            let v = this.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-                            this.answer(Ok(Answer::Text(v)), w);
-                        }),
-                    ));
+                    .child(widgets::pill_click("ok", "OK", Pill::Primary, cx.listener(|this, _, w, cx| this.answer_text(w, cx))));
             }
             PromptKind::Choose { options } => {
                 let mut list = div().flex().flex_col().gap(px(4.));
@@ -242,18 +260,6 @@ impl Render for PromptWindow {
                             })),
                     );
                 }
-                let upload_bit = laqta_domain::workflow::AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST.bits();
-                flags = flags.child(
-                    gpui_component::checkbox::Checkbox::new("acw-upload")
-                        .label("Upload image to host")
-                        .checked(ac & upload_bit != 0)
-                        .on_click(cx.listener(move |this, v: &bool, _, cx| {
-                            if let PromptKind::AfterCapture { after_capture, .. } = &mut this.kind {
-                                if *v { *after_capture |= upload_bit } else { *after_capture &= !upload_bit }
-                            }
-                            cx.notify();
-                        })),
-                );
                 body = body.child(flags);
                 footer = footer
                     .child(widgets::pill(
@@ -337,7 +343,7 @@ impl Render for PromptWindow {
                     ));
             }
         }
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(self.title.clone()).flat())
             .child(body)
             .child(footer)
@@ -346,7 +352,14 @@ impl Render for PromptWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::confirm_height;
+    use super::{confirm_height, title_height};
+
+    #[test]
+    fn a_prompt_grows_with_its_title() {
+        assert_eq!(title_height("Image size"), 0.0);
+        assert!(title_height("Size of the picture, as 800 × 600, 800 or a share such as 50%") >= 28.0);
+        assert!(title_height(&"x".repeat(10_000)) <= 200.0);
+    }
 
     #[test]
     fn a_confirm_prompt_grows_with_its_text() {

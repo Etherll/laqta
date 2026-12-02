@@ -222,6 +222,11 @@ fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option
         if let Some(height) = spec.fit.as_ref().and_then(|fit| fit.height) {
             filters.push(format!("scale=-2:{height}:flags=lanczos"));
         }
+        // Half-size colour needs even sides: a clip from elsewhere, or a typed width, can be odd.
+        let scaled_even = spec.width.is_some_and(|width| width % 2 == 0) || spec.fit.as_ref().is_some_and(|fit| fit.height.is_some());
+        if !scaled_even {
+            filters.push("crop=trunc(iw/2)*2:trunc(ih/2)*2".to_owned());
+        }
         filters.extend(pixel_filters(codec).into_iter().map(String::from));
         if !filters.is_empty() {
             a.opt("-vf", filters.join(","));
@@ -245,7 +250,7 @@ fn transcode_run(spec: &TranscodeSpec, input: &Path, output: &Path, pass: Option
             // The last one counts: libvpx refuses a second pass in real time.
             a.flag(&["-deadline", "good"]);
         }
-        if spec.fit.is_some() && !first_pass {
+        if !first_pass {
             mp4_flags(&mut a, codec, output);
         }
         if first_pass {
@@ -279,12 +284,14 @@ pub fn transcode_codec(spec: &TranscodeSpec, output: &Path) -> VideoCodec {
     spec.codec.unwrap_or_else(|| codec_for_extension(output))
 }
 
-/// The codec for a transcode that names none: a `.gif` or `.webm` output must stay in its container's
+/// The codec for a transcode that names none: a `.gif`, `.webm`, `.webp` or `.apng` output must stay in its container's
 /// codec, or FFmpeg's muxer refuses it. Any other file gets H.264.
 fn codec_for_extension(output: &Path) -> VideoCodec {
     match output.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("gif") => VideoCodec::Gif,
         Some(ext) if ext.eq_ignore_ascii_case("webm") => VideoCodec::Vp9,
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => VideoCodec::WebP,
+        Some(ext) if ext.eq_ignore_ascii_case("apng") => VideoCodec::Apng,
         _ => VideoCodec::X264,
     }
 }
@@ -297,10 +304,11 @@ pub fn transcode_palette_args(spec: &TranscodeSpec, input: &Path, palette: &Path
     if let Some(start) = spec.start_secs {
         a.opt("-ss", seconds(start));
     }
-    a.flag(&["-i"]).push(input.to_string_lossy().into_owned());
+    // Before the input: after it, the length cuts the output, and the palette takes in the rest of the clip.
     if let Some(duration) = spec.duration_secs {
         a.opt("-t", seconds(duration));
     }
+    a.flag(&["-i"]).push(input.to_string_lossy().into_owned());
     a.opt("-vf", format!("{},palettegen=stats_mode=diff", gif_prefilter(spec)));
     a.flag(&["-update", "1"]).push(palette.to_string_lossy().into_owned());
     a.finish()
@@ -872,7 +880,9 @@ fn map_audio(a: &mut Argv, first: usize, count: usize, stdin_fed: bool) {
         _ => {
             let labels: String = (first..first + count).map(|index| format!("[{index}:a]")).collect();
             let shortest = if stdin_fed { ":duration=shortest" } else { "" };
-            a.flag(&["-filter_complex"]).push(format!("{labels}amix=inputs={count}{shortest}[aout]")).flag(&["-map", "[aout]"]);
+            // By itself amix halves two sources. The limiter keeps their loud moments together from clipping.
+            let mix = format!("{labels}amix=inputs={count}{shortest}:normalize=0,alimiter=limit=0.97:level=0[aout]");
+            a.flag(&["-filter_complex"]).push(mix).flag(&["-map", "[aout]"]);
         }
     }
 }
@@ -1592,7 +1602,10 @@ mod tests {
             &x11_target(),
             &[device("a", "A"), device("b", "B")],
         );
-        assert!(seq(&plain, &["-filter_complex", "[1:a][2:a]amix=inputs=2[aout]", "-map", "[aout]"]));
+        assert!(seq(
+            &plain,
+            &["-filter_complex", "[1:a][2:a]amix=inputs=2:normalize=0,alimiter=limit=0.97:level=0[aout]", "-map", "[aout]"]
+        ));
         assert!(!plain.iter().any(|arg| arg.contains("duration=shortest")));
 
         let with_pcm = record(
@@ -1602,7 +1615,15 @@ mod tests {
             &windows_target(),
             &[pcm(), device("m", "Mic")],
         );
-        assert!(seq(&with_pcm, &["-filter_complex", "[1:a][2:a]amix=inputs=2:duration=shortest[aout]", "-map", "[aout]"]));
+        assert!(seq(
+            &with_pcm,
+            &[
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=shortest:normalize=0,alimiter=limit=0.97:level=0[aout]",
+                "-map",
+                "[aout]"
+            ]
+        ));
     }
 
     #[test]
@@ -1650,7 +1671,7 @@ mod tests {
             assert!(!has_tags(&args), "{codec:?}: {args:?}");
             assert!(!video_filters(&args).is_some_and(|vf| vf.contains("bt709")), "{codec:?}: {args:?}");
         }
-        assert_eq!(video_filters(&transcode_to(VideoCodec::Vaapi)), Some("format=nv12,hwupload"));
+        assert_eq!(video_filters(&transcode_to(VideoCodec::Vaapi)), Some("crop=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload"));
         assert!(seq(&transcode_to(VideoCodec::X264), &["-pix_fmt", "yuv420p"]));
     }
 
@@ -2078,6 +2099,25 @@ mod tests {
     }
 
     #[test]
+    fn a_converted_hevc_mp4_plays_on_apple_devices() {
+        let spec = TranscodeSpec { codec: Some(VideoCodec::X265), ..TranscodeSpec::default() };
+        let args = transcode_args(&spec, Path::new("/in.mkv"), Path::new("/out.mp4"));
+        assert!(seq(&args, &["-movflags", "+faststart", "-tag:v", "hvc1"]), "{args:?}");
+        let mkv = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mkv"));
+        assert!(!mkv.iter().any(|arg| arg == "hvc1"));
+    }
+
+    #[test]
+    fn a_trim_keeps_an_animation_in_its_format() {
+        for (output, expected) in
+            [("/o.webp", "libwebp_anim"), ("/o.apng", "apng"), ("/o.GIF", "-filter_complex"), ("/o.webm", "libvpx-vp9")]
+        {
+            let args = transcode_args(&TranscodeSpec::default(), Path::new("/in"), Path::new(output));
+            assert!(args.iter().any(|arg| arg == expected), "{output}: {args:?}");
+        }
+    }
+
+    #[test]
     fn transcode_default_codec_is_x264() {
         let spec = TranscodeSpec::default();
         let args = transcode_args(&spec, Path::new("/in.mp4"), Path::new("/out.mp4"));
@@ -2121,7 +2161,7 @@ mod tests {
         };
         let palette = transcode_palette_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"));
         assert!(
-            seq(&palette, &["-ss", "1.500", "-i", "/in.mp4", "-t", "3.000", "-vf", "scale=480:-2,fps=10,palettegen=stats_mode=diff"]),
+            seq(&palette, &["-ss", "1.500", "-t", "3.000", "-i", "/in.mp4", "-vf", "scale=480:-2,fps=10,palettegen=stats_mode=diff"]),
             "{palette:?}"
         );
         let gif = transcode_gif_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"), Path::new("/out.gif"));

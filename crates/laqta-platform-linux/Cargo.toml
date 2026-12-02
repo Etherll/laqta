@@ -26,6 +26,7 @@ swayipc.workspace = true
 atspi.workspace = true
 oo7.workspace = true
 pipewire.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 laqta-ports.workspace = true

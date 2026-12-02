@@ -65,6 +65,29 @@ fn a_changed_switch_offers_its_reset_and_the_page_reset(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn closing_asks_about_unsaved_changes_only(cx: &mut TestAppContext) {
+    let (mut vcx, _dir) = open_with_defaults(cx, |d| d.history.enabled = false);
+    let window = vcx.update(|window, _| window.window_handle());
+    assert!(vcx.simulate_close(), "nothing to lose, so it closes");
+    assert!(!vcx.has_pending_prompt());
+
+    let reset = vcx.debug_bounds("history-reset").expect("the history row's reset button");
+    vcx.simulate_click(reset.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(!vcx.simulate_close(), "the change holds the window open");
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(vcx.windows().contains(&window), "Cancel keeps the settings open");
+
+    assert!(!vcx.simulate_close());
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Save");
+    vcx.run_until_parked();
+    assert!(!vcx.windows().contains(&window), "Save closes it");
+}
+
+#[gpui::test]
 fn settings_at_their_defaults_show_no_reset(cx: &mut TestAppContext) {
     let (mut vcx, _dir) = open_with_defaults(cx, |_| {});
     draw(&mut vcx);
@@ -139,6 +162,37 @@ fn a_chord_from_the_key_hook_ends_the_recording(cx: &mut TestAppContext) {
     assert!(stopped.load(Ordering::SeqCst), "the recorded chord ended the recording and its hook");
 }
 
+/// Switching to another app in the middle of a recording gives the global shortcuts back.
+#[gpui::test]
+fn leaving_the_window_ends_the_shortcut_recording(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    ui.hold_hotkeys = Arc::new({
+        let held = held.clone();
+        move |hold| held.store(hold, Ordering::SeqCst)
+    });
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.update(|window, _| window.activate_window());
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Shortcuts").expect("the Shortcuts page in the sidebar");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    let chip = vcx.debug_bounds("wf-key-0").expect("the first shortcut's key");
+    vcx.simulate_click(chip.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(held.load(Ordering::SeqCst), "shortcuts are off while recording");
+
+    vcx.deactivate_window();
+    vcx.run_until_parked();
+    assert!(!held.load(Ordering::SeqCst));
+}
+
 /// A shortcut with its own copy of a page's settings is named under that page's header, since
 /// changes on the page don't reach it (ADR 008).
 #[gpui::test]
@@ -202,5 +256,126 @@ fn the_recording_page_draws_for_every_format_and_quality(cx: &mut TestAppContext
             vcx.update(|window, _| window.remove_window());
             vcx.run_until_parked();
         }
+    }
+}
+
+/// Removing an account keeps what was typed in the others: their fields are made again from the draft.
+#[gpui::test]
+fn removing_an_account_keeps_the_text_typed_in_another(cx: &mut TestAppContext) {
+    use laqta_domain::hosts::{HostAccount, HostKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    ui.save_settings = {
+        let saved = saved.clone();
+        Arc::new(move |settings| {
+            *saved.lock().unwrap() = settings.hosts;
+            Ok(())
+        })
+    };
+    let mut settings = ui.app.settings();
+    settings.hosts = vec![HostAccount::new(HostKind::Imgur), HostAccount::new(HostKind::SharedFolder)];
+    ui.app.set_settings(settings);
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    // Tall enough to show the accounts, below everything else on the page.
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(3000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Uploads").expect("the Uploads page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    let row = vcx.debug_bounds("host-shared-folder-directory").expect("the folder field");
+    vcx.simulate_click(gpui::point(row.right() - gpui::px(60.), row.center().y), Modifiers::default());
+    vcx.simulate_input("/mnt/shots");
+    draw(&mut vcx);
+
+    let remove = vcx.debug_bounds("host-rm-0").expect("Imgur's Remove button");
+    vcx.simulate_click(remove.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(vcx.debug_bounds("host-rm-1").is_none(), "one account is left");
+    let save = vcx.debug_bounds("save").expect("the Save button");
+    vcx.simulate_click(save.center(), Modifiers::default());
+    draw(&mut vcx);
+
+    let hosts = saved.lock().unwrap().clone();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].get("directory"), "/mnt/shots");
+}
+
+/// A password typed in an account that is then removed never reaches the keyring, and one typed in
+/// another account is kept until Save stores it.
+#[gpui::test]
+fn a_removed_account_stores_no_password(cx: &mut TestAppContext) {
+    use laqta_domain::hosts::{HostAccount, HostKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let secrets = Arc::new(laqta_ports::fakes::FakeSecretStore::default());
+    ui.secrets = secrets.clone();
+    ui.save_settings = Arc::new(|_| Ok(()));
+    let mut settings = ui.app.settings();
+    settings.hosts = vec![HostAccount::new(HostKind::Ftp), HostAccount::new(HostKind::Sftp)];
+    ui.app.set_settings(settings);
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(4000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Uploads").expect("the Uploads page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    for (selector, text) in [("host-ftp-password", "ftp-pw"), ("host-sftp-password", "sftp-pw")] {
+        let row = vcx.debug_bounds(selector).expect("a password field");
+        vcx.simulate_click(gpui::point(row.right() - gpui::px(60.), row.center().y), Modifiers::default());
+        vcx.simulate_input(text);
+        draw(&mut vcx);
+    }
+
+    let remove = vcx.debug_bounds("host-rm-0").expect("FTP's Remove button");
+    vcx.simulate_click(remove.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert!(secrets.secrets.lock().unwrap().is_empty(), "nothing is stored before Save");
+    let save = vcx.debug_bounds("save").expect("the Save button");
+    vcx.simulate_click(save.center(), Modifiers::default());
+    draw(&mut vcx);
+
+    let stored = secrets.secrets.lock().unwrap().clone();
+    assert_eq!(stored.get("laqta/sftp/password").map(String::as_str), Some("sftp-pw"));
+    assert!(!stored.contains_key("laqta/ftp/password"), "the removed account's password is gone with it");
+}
+
+/// Start saves the page first, so a page that can't be saved starts nothing.
+#[gpui::test]
+fn timed_capture_does_not_start_on_settings_that_were_not_saved(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = services(QueuedSpawner::default(), dir.path());
+    let (fails, started) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    ui.save_settings = Arc::new({
+        let fails = fails.clone();
+        move |_| if fails.load(Ordering::SeqCst) { Err("the disk is full".into()) } else { Ok(()) }
+    });
+    ui.dispatch = Arc::new({
+        let started = started.clone();
+        move |_| started.store(true, Ordering::SeqCst)
+    });
+    install(cx, ui);
+    cx.update(crate::settings_window::open);
+    let window = *cx.windows().last().expect("the settings window");
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(3000.)));
+    draw(&mut vcx);
+    let nav = vcx.debug_bounds("nav-Automation").expect("the Automation page's entry");
+    vcx.simulate_click(nav.center(), Modifiers::default());
+    draw(&mut vcx);
+    for (failing, starts) in [(true, false), (false, true)] {
+        fails.store(failing, Ordering::SeqCst);
+        let start = vcx.debug_bounds("auto-toggle").expect("the Start button");
+        vcx.simulate_click(start.center(), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(started.load(Ordering::SeqCst), starts);
     }
 }

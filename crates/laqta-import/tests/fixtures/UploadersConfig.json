@@ -45,7 +45,7 @@
     "Endpoint": "s3.example.test",
     "Region": "eu-west-1",
     "Bucket": "shots",
-    "ObjectPrefix": "laqta/",
+    "ObjectPrefix": "laqta/%y",
     "CustomDomain": "https://cdn.example.test",
     "UsePathStyle": false,
     "SetPublicACL": true

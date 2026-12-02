@@ -96,6 +96,12 @@ fn encode_thumbnail(codecs: &Codecs, image: &Bitmap, settings: &ImageSettings, f
     Ok(Encoded { bytes, format })
 }
 
+/// The image in one format, with none of the settings' own choices.
+pub(super) fn in_format(codecs: &Codecs, image: &Bitmap, format: ImageFormat, jpeg_quality: u8) -> Result<Encoded, AppError> {
+    let bytes = encode_as(codecs, image, format, jpeg_quality).map_err(io_error)?;
+    Ok(Encoded { bytes, format })
+}
+
 fn encode_as(codecs: &Codecs, image: &Bitmap, format: ImageFormat, jpeg_quality: u8) -> Result<Vec<u8>, CodecError> {
     codecs.encode(image, &EncodeOptions { format, jpeg_quality })
 }

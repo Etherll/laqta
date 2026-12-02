@@ -4,16 +4,17 @@
 //! (text, file, URL to download, URL to shorten) share these steps.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_lite::future;
 use laqta_domain::hosts::HostKind;
 use laqta_domain::naming::{self, UploadInfo};
 use laqta_domain::workflow::{AfterUploadTasks, TaskSettings};
 use laqta_ports::{AppError, ProgressCallback, TaskEvent, TaskId, TaskStatus, UploadData, UploadKind, UploadRequest, UploadResult};
 
 use super::run::{Halt, Job, Step};
+use super::status::{Slot, StopFlag};
 use super::{CaptureInfo, Context, UploadSource, save};
 use crate::files;
 
@@ -50,11 +51,22 @@ pub(super) struct Sent {
 }
 
 /// Runs an Upload job. Its statuses follow a capture's: `Preparing`, `Working`, then the last step.
-pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<AtomicBool>) {
+pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings: TaskSettings, stop: Arc<StopFlag>, slot: Arc<Slot>) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
-    let mut job =
-        Job { cx, id, settings, info: CaptureInfo::default(), stop, file: None, upload_sound: Default::default(), save_error: None };
+    let mut job = Job {
+        cx,
+        id,
+        settings,
+        info: CaptureInfo::default(),
+        stop,
+        slot,
+        file: None,
+        upload_sound: Default::default(),
+        save_error: None,
+        copied: Default::default(),
+        not_found: Default::default(),
+    };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here.
     let _ = job.run_upload(source).await;
@@ -80,7 +92,7 @@ impl Job {
             UploadSource::File(path) => {
                 let size = match files::size(self.cx.ports.spawner.as_ref(), path.clone()).await {
                     Ok(size) => size,
-                    Err(error) => return Err(self.fail(AppError::Io(error.to_string()))),
+                    Err(error) => return Err(self.fail_upload(AppError::Io(error.to_string()))),
                 };
                 let name = file_name_of(&path);
                 let kind = kind_for_name(&name);
@@ -95,7 +107,7 @@ impl Job {
             UploadSource::Url(url) => {
                 let (bytes, name, mime) = match self.cx.ports.uploaders.download(&url).await {
                     Ok(downloaded) => downloaded,
-                    Err(error) => return Err(self.fail(AppError::from(error))),
+                    Err(error) => return Err(self.fail_upload(AppError::from(error))),
                 };
                 let kind = kind_for_name(&name);
                 let mime = if mime.is_empty() { mime_for_name(&name).to_owned() } else { mime };
@@ -117,13 +129,15 @@ impl Job {
 
     /// Uploads for an Upload job, then ends the job: `Completed`, or the failure or stop already reported.
     async fn send_job(&self, kind: UploadKind, request: UploadRequest, size: u64, sent: Sent) -> Step {
+        let (name, path) = (sent.name.clone(), sent.path.clone());
         match self.send(kind, request, size, sent, self.settings.after_upload).await {
-            Ok(_) => {
+            Ok(url) => {
+                self.notice("Uploaded", url.clone().unwrap_or(name), path, url);
                 self.complete();
                 Ok(())
             }
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 
@@ -147,6 +161,7 @@ impl Job {
             thumbnail_url: result.thumbnail_url.clone(),
             deletion_url: result.deletion_url.clone(),
             path: sent.path.clone(),
+            file_name: sent.name.clone(),
         });
         Ok(Some(self.after_upload(&result, &sent, flags).await?))
     }
@@ -170,22 +185,30 @@ impl Job {
         };
         self.checkpoint()?;
         if settings.large_file_warning_bytes > 0 && size > settings.large_file_warning_bytes {
-            // The title and text are the file and its size. The dialog's wording is the UI's to set.
-            let confirmed = self
-                .cx
-                .ports
-                .prompt
-                .confirm(&request.file_name, &format!("{size} bytes"))
-                .await
-                .map_err(|error| Ended::Failed(AppError::from(error)))?;
+            // The question gives the slot up, as the other prompts do, so captures go on while it is open.
+            let text = format!("This file is {}. Upload it?", size_text(size));
+            let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.confirm(&request.file_name, &text)).await;
+            let confirmed = answer.map_err(|error| Ended::Failed(AppError::from(error)))?;
+            // A stop asked for while the question was open wins over its Yes.
+            self.checkpoint()?;
             if !confirmed {
                 return Err(Ended::Failed(AppError::Cancelled));
             }
         }
-        self.emit(TaskEvent::UploadStarted { id: self.id, destination: destination_id.clone() });
+        self.emit(TaskEvent::UploadStarted { id: self.id, destination: destination_id.clone(), file_name: request.file_name.clone() });
         let mut retries = 0;
         loop {
-            match destination.upload(request.clone(), self.progress_callback()).await {
+            let upload = async { Some(destination.upload(request.clone(), self.progress_callback()).await) };
+            let stopped = async {
+                self.stop.wait().await;
+                None
+            };
+            // Dropping the upload ends the transfer.
+            let Some(sent) = future::or(upload, stopped).await else {
+                self.checkpoint()?;
+                return Err(Ended::Stopped);
+            };
+            match sent {
                 Ok(result) => return Ok(result),
                 Err(error) if error.is_retryable() && retries < settings.retries => {
                     retries += 1;
@@ -241,7 +264,12 @@ impl Job {
                     url = shortened.clone();
                     short = Some(shortened);
                 }
-                Err(reason) => self.step_failed("shorten", reason),
+                // Shortening is all the job does: the long URL is not a result.
+                Err(error) if sent.shorten_only => {
+                    self.notice("Shortening failed", error.to_string(), None, None);
+                    return Err(self.fail(error));
+                }
+                Err(error) => self.step_failed("shorten", error),
             }
         }
         if flags.contains(AfterUploadTasks::SHARE_URL) {
@@ -297,13 +325,13 @@ impl Job {
         Ok(url)
     }
 
-    /// Shortens `url` with the configured shortener. The error is the reason, for `StepFailed`.
-    async fn shorten(&self, url: &str) -> Result<String, String> {
+    /// Shortens `url` with the configured shortener.
+    async fn shorten(&self, url: &str) -> Result<String, AppError> {
         let id = &self.settings.upload.url_shortener;
         let Some(shortener) = self.cx.ports.uploaders.shortener(id) else {
-            return Err(format!("no shortener {id}"));
+            return Err(AppError::Unsupported(format!("no shortener {id}")));
         };
-        shortener.shorten(url).await.map_err(|error| error.to_string())
+        shortener.shorten(url).await.map_err(AppError::from)
     }
 
     /// Shares `url` with the configured sharing service: the page to open, or `None` when the
@@ -319,6 +347,16 @@ impl Job {
     /// A file name for an upload that has no file on disk: the naming pattern with `ext`.
     pub(super) fn generated_name(&self, ext: &str, size: Option<(u32, u32)>) -> String {
         save::generated_name(&self.cx, &self.settings, &self.info, size, ext)
+    }
+}
+
+/// A file size as people read it: `12.4 MB`, or whole kilobytes under a megabyte.
+fn size_text(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    match bytes {
+        0..KB => format!("{bytes} bytes"),
+        KB..1_048_576 => format!("{} KB", bytes / KB),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
     }
 }
 
@@ -375,6 +413,20 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("webp") => "image/webp",
         Some("tif" | "tiff") => "image/tiff",
+        Some("svg") => "image/svg+xml",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("apng") => "image/apng",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("flac") => "audio/flac",
         Some("txt" | "text" | "log") => "text/plain",
         Some("md") => "text/markdown",
         Some("csv") => "text/csv",
@@ -392,6 +444,14 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_is_read_in_the_unit_that_fits() {
+        assert_eq!(size_text(900), "900 bytes");
+        assert_eq!(size_text(1024), "1 KB");
+        assert_eq!(size_text(1_048_575), "1023 KB");
+        assert_eq!(size_text(13_000_000), "12.4 MB");
+    }
 
     #[test]
     fn progress_reports_the_first_value_then_each_percent() {
@@ -426,6 +486,8 @@ mod tests {
     #[test]
     fn mime_comes_from_the_extension() {
         assert_eq!(mime_for_name("a.jpeg"), "image/jpeg");
+        assert_eq!(mime_for_name("a.MP4"), "video/mp4");
+        assert_eq!(mime_for_name("a.webm"), "video/webm");
         assert_eq!(mime_for_name("a.unknown"), "application/octet-stream");
         assert_eq!(mime_for_name("a"), "application/octet-stream");
     }

@@ -99,6 +99,40 @@ fn a_non_png_image_name_gets_no_dimensions() {
     assert_eq!((items[0].width, items[0].height), (None, None));
 }
 
+/// The first bytes of 300 x 200 files.
+#[test]
+fn every_saved_format_gets_its_dimensions() {
+    let jpeg =
+        [&[0xff, 0xd8, 0xff, 0xe0, 0, 16][..], b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", &[0xff, 0xc2, 0, 17, 8, 0, 200, 1, 44, 3]].concat();
+    let bmp = [&b"BM"[..], &[0; 12], &[40, 0, 0, 0, 44, 1, 0, 0], &(-200i32).to_le_bytes()].concat();
+    let webp = |tail: &[u8]| [&b"RIFF\0\0\0\0WEBP"[..], tail].concat();
+    let files = [
+        ("a.jpg", jpeg.clone()),
+        ("a.JPEG", jpeg),
+        ("a.gif", b"GIF89a\x2c\x01\xc8\0".to_vec()),
+        ("a.bmp", bmp),
+        ("lossy.webp", webp(b"VP8 \0\0\0\0\x30\x01\0\x9d\x01\x2a\x2c\x01\xc8\0")),
+        ("lossless.webp", webp(b"VP8L\0\0\0\0\x2f\x2b\xc1\x31\0\0\0\0\0\0")),
+        ("alpha.webp", webp(b"VP8X\x0a\0\0\0\x10\0\0\0\x2b\x01\0\xc7\0\0")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let history = Arc::new(History::open_in_memory().unwrap());
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(date(2026, 11, 7).at(9, 0, 0, 0)));
+    let (sender, receiver) = async_broadcast::broadcast::<TaskEvent>(16);
+    for (n, (name, bytes)) in (1..).zip(&files) {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        block_on(sender.broadcast(TaskEvent::Saved { id: TaskId(n), path })).unwrap();
+    }
+    drop(sender);
+    block_on(record_task_events(Arc::clone(&history), receiver, clock, || 0));
+    let items = history.query(&HistoryQuery::default()).unwrap();
+    assert_eq!(items.len(), files.len());
+    for item in items {
+        assert_eq!((item.width, item.height), (Some(300), Some(200)), "{}", item.file_name);
+    }
+}
+
 #[test]
 fn max_items_keeps_only_the_newest_entries() {
     let dir = tempfile::tempdir().unwrap();
@@ -133,8 +167,14 @@ fn shortened_links_are_kept_with_their_upload() {
     block_on(async {
         let id = TaskId(1);
         sender.broadcast(TaskEvent::Saved { id, path: png_path.clone() }).await.unwrap();
-        let uploaded =
-            TaskEvent::Uploaded { id, url: "https://h.example/a.png".into(), thumbnail_url: None, deletion_url: None, path: None };
+        let uploaded = TaskEvent::Uploaded {
+            id,
+            url: "https://h.example/a.png".into(),
+            thumbnail_url: None,
+            deletion_url: None,
+            path: None,
+            file_name: "a.png".into(),
+        };
         sender.broadcast(uploaded).await.unwrap();
         sender.broadcast(TaskEvent::Shortened { id, url: "https://s.example/x".into() }).await.unwrap();
         sender.broadcast(TaskEvent::Shortened { id: TaskId(2), url: "https://s.example/y".into() }).await.unwrap();
@@ -169,6 +209,7 @@ fn a_file_uploaded_from_disk_gets_a_file_entry() {
             thumbnail_url: None,
             deletion_url: None,
             path: Some(png_path.clone()),
+            file_name: "shot.png".into(),
         };
         sender.broadcast(uploaded).await.unwrap();
         drop(sender);
@@ -184,7 +225,14 @@ fn a_file_uploaded_from_disk_gets_a_file_entry() {
 }
 
 fn uploaded(id: u64, url: &str, path: &Path) -> TaskEvent {
-    TaskEvent::Uploaded { id: TaskId(id), url: url.into(), thumbnail_url: None, deletion_url: None, path: Some(path.to_path_buf()) }
+    TaskEvent::Uploaded {
+        id: TaskId(id),
+        url: url.into(),
+        thumbnail_url: None,
+        deletion_url: None,
+        path: Some(path.to_path_buf()),
+        file_name: "a.png".into(),
+    }
 }
 
 /// A capture saved both to its folder and through the dialog uploads the folder's file: the link goes

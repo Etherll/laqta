@@ -4,12 +4,14 @@ use std::fmt;
 use std::path::PathBuf;
 
 use laqta_domain::Settings;
+use laqta_domain::color::Rgba;
 use laqta_domain::geometry::PhysRect;
 use laqta_domain::record::{Quality, VideoCodec};
 use laqta_domain::settings::{AutoCaptureOptions, limits};
+use laqta_domain::workflow::BeautifySettings;
 
 use crate::presenters::settings_numbers::{NumberError, parse_bounded, parse_bounded_or};
-use crate::presenters::settings_reset::InputTexts;
+use crate::presenters::settings_reset::{InputTexts, megabytes, shadow_percent};
 
 /// A field the settings window refuses: its name and what is wrong with its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,17 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     }
     d.image.thumbnail_width = bounded(&texts.thumb_w, "Thumbnail width", limits::THUMBNAIL_PX, 0)?;
     d.image.thumbnail_height = bounded(&texts.thumb_h, "Thumbnail height", limits::THUMBNAIL_PX, 0)?;
+    let b = &mut d.beautify;
+    b.padding = bounded(&texts.beautify[0], "Padding", limits::BEAUTIFY_PADDING, 0)?;
+    b.background = color(&texts.beautify[1], "Background color")?.unwrap_or(BeautifySettings::default().background);
+    b.background_end = color(&texts.beautify[2], "Second color")?;
+    b.corner_radius = bounded(&texts.beautify[3], "Corner radius", limits::BEAUTIFY_CORNERS, 0)?;
+    b.shadow_size = bounded(&texts.beautify[4], "Shadow size", limits::BEAUTIFY_SHADOW, 0)?;
+    let shadow = bounded(&texts.beautify[5], "Shadow strength", limits::BEAUTIFY_SHADOW_PERCENT, 0)?;
+    // The field shows whole percents: a stored opacity it rounds to the same number stays as it was.
+    if shadow != shadow_percent(b.shadow_opacity) {
+        b.shadow_opacity = shadow as f32 / 100.0;
+    }
     d.capture.delay_ms = bounded(&texts.delay, "Capture delay", limits::DELAY_MS, 0)?;
     d.capture.custom_window_title = texts.window_title.clone();
     d.capture.custom_region = parse_region(&texts.custom_region).map_err(|message| FieldError { field: "Custom region", message })?;
@@ -50,6 +63,16 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     d.general.custom_task_sound = path(&texts.sound_task);
     d.general.custom_error_sound = path(&texts.sound_error);
     d.general.toast.duration_ms = bounded(&texts.toast_ms, "Notification time", limits::TOAST_DURATION_MS, 3000)?;
+    d.general.toast.fade_ms = bounded(&texts.toast_fade, "Fade time", limits::TOAST_FADE_MS, 0)?;
+    // An ending that is already stored blocks no save of other settings.
+    // Refused on every system: a settings file goes with its user to Windows, which refuses these in a file name.
+    if texts.thumb_suffix != d.image.thumbnail_suffix && texts.thumb_suffix.contains(laqta_domain::naming::not_in_file_names) {
+        return Err(FieldError { field: "Thumbnail name ending", message: "It can't contain / \\ : * ? \" < > |".into() });
+    }
+    d.image.thumbnail_suffix = texts.thumb_suffix.clone();
+    let region = &mut d.capture.region;
+    region.magnifier_pixels = bounded(&texts.magnifier_pixels, "Magnifier size", limits::MAGNIFIER_PIXELS, 15)?;
+    region.min_size = bounded(&texts.min_size, "Smallest selection", limits::MIN_SELECTION, 5)?;
     let r = &mut d.recording;
     r.fps = bounded(&texts.rec_fps, "Frame rate", limits::FPS, 30)?;
     r.gif_fps = bounded(&texts.rec_gif_fps, "GIF frame rate", limits::GIF_FPS, 15)?;
@@ -102,6 +125,12 @@ pub fn apply(texts: &InputTexts, s: &mut Settings) -> Result<(), FieldError> {
     }
     s.auto_capture.count = whole(&texts.auto_count, "Auto-capture count")?;
     d.upload.clipboard_format = texts.clipboard_format.clone();
+    let mb = u64::from(bounded(&texts.large_file, "Ask before uploading more than", limits::LARGE_FILE_MB, 0)?);
+    let stored = d.upload.large_file_warning_bytes;
+    // The field shows whole megabytes: a stored size it rounds to the same number stays as it was.
+    if mb == 0 || stored == 0 || megabytes(stored) != mb {
+        d.upload.large_file_warning_bytes = mb * 1024 * 1024;
+    }
     d.upload.retries = bounded(&texts.retries, "Retries", limits::RETRIES, 2)?;
     Ok(())
 }
@@ -118,6 +147,15 @@ fn whole(text: &str, field: &'static str) -> Result<u32, FieldError> {
 
 fn refused(field: &'static str, e: NumberError) -> FieldError {
     FieldError { field, message: e.to_string() }
+}
+
+/// A typed color; an empty field is none.
+fn color(text: &str, field: &'static str) -> Result<Option<Rgba>, FieldError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let refused = || FieldError { field, message: "Type a color such as #6a5acd".into() };
+    laqta_app::parse_color(text).map(Some).ok_or_else(refused)
 }
 
 /// A file typed into the window; an empty field is no file.
@@ -162,6 +200,14 @@ mod tests {
         d.image.auto_jpeg_above_bytes = Some(512 * 1024);
         d.image.thumbnail_width = 200;
         d.image.thumbnail_height = 150;
+        d.beautify = BeautifySettings {
+            padding: 20,
+            background: Rgba { r: 1, g: 2, b: 3, a: 4 },
+            background_end: None,
+            corner_radius: 5,
+            shadow_size: 6,
+            shadow_opacity: 0.25,
+        };
         d.capture.delay_ms = 500;
         d.capture.custom_window_title = "Laqta".into();
         d.capture.custom_region = Some(PhysRect { x: -10, y: 20, width: 300, height: 400 });
@@ -169,8 +215,13 @@ mod tests {
         d.general.custom_task_sound = Some("/s/task.wav".into());
         d.general.custom_error_sound = Some("/s/error.wav".into());
         d.general.toast.duration_ms = 5000;
+        d.general.toast.fade_ms = 250;
+        d.image.thumbnail_suffix = "_small".into();
+        d.capture.region.magnifier_pixels = 21;
+        d.capture.region.min_size = 9;
         d.upload.clipboard_format = "png".into();
         d.upload.retries = 3;
+        d.upload.large_file_warning_bytes = 20 * 1024 * 1024;
         let r = &mut d.recording;
         r.fps = 60;
         r.gif_fps = 10;
@@ -205,7 +256,7 @@ mod tests {
     type Slot = fn(&mut InputTexts) -> &mut String;
 
     /// Each bounded field: its name in the message, the text it takes, and its bounds.
-    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 12] {
+    fn bounded_fields() -> [(&'static str, Slot, (u32, u32)); 20] {
         [
             ("JPEG quality", |t| &mut t.jpeg_quality, limits::JPEG_QUALITY),
             ("Notification time", |t| &mut t.toast_ms, limits::TOAST_DURATION_MS),
@@ -223,6 +274,14 @@ mod tests {
                 (AutoCaptureOptions::MIN_INTERVAL_MS / 1000, AutoCaptureOptions::MAX_INTERVAL_MS / 1000),
             ),
             ("Retries", |t| &mut t.retries, limits::RETRIES),
+            ("Ask before uploading more than", |t| &mut t.large_file, limits::LARGE_FILE_MB),
+            ("Fade time", |t| &mut t.toast_fade, limits::TOAST_FADE_MS),
+            ("Magnifier size", |t| &mut t.magnifier_pixels, limits::MAGNIFIER_PIXELS),
+            ("Smallest selection", |t| &mut t.min_size, limits::MIN_SELECTION),
+            ("Padding", |t| &mut t.beautify[0], limits::BEAUTIFY_PADDING),
+            ("Corner radius", |t| &mut t.beautify[3], limits::BEAUTIFY_CORNERS),
+            ("Shadow size", |t| &mut t.beautify[4], limits::BEAUTIFY_SHADOW),
+            ("Shadow strength", |t| &mut t.beautify[5], limits::BEAUTIFY_SHADOW_PERCENT),
         ]
     }
 
@@ -270,6 +329,36 @@ mod tests {
     }
 
     #[test]
+    fn a_background_takes_any_color_text_and_refuses_the_rest() {
+        let typed = |first: &str, second: &str| {
+            let mut texts = InputTexts::of(&Settings::default());
+            (texts.beautify[1], texts.beautify[2]) = (first.into(), second.into());
+            let mut s = Settings::default();
+            apply(&texts, &mut s).map(|()| (s.defaults.beautify.background, s.defaults.beautify.background_end))
+        };
+        assert_eq!(typed("rgb(1, 2, 3)", "").unwrap(), (Rgba::rgb(1, 2, 3), None));
+        assert_eq!(typed("#000", "white").unwrap(), (Rgba::BLACK, Some(Rgba::WHITE)));
+        assert_eq!(typed("#000", "soon").unwrap_err().to_string(), "Second color: Type a color such as #6a5acd");
+    }
+
+    #[test]
+    fn a_thumbnail_ending_stays_in_the_folder() {
+        for (ending, ok) in [
+            ("_small", true),
+            ("", true),
+            ("/up", false),
+            ("..\\up", false),
+            ("*thumb", false),
+            ("a:b", false),
+            ("x?", false),
+            ("tab\t", false),
+        ] {
+            let texts = InputTexts { thumb_suffix: ending.into(), ..InputTexts::of(&Settings::default()) };
+            assert_eq!(apply(&texts, &mut Settings::default()).is_ok(), ok, "{ending}");
+        }
+    }
+
+    #[test]
     fn a_webp_quality_that_is_not_shown_never_stops_a_save() {
         let texts = InputTexts { rec_webp_quality: "0".into(), ..InputTexts::of(&Settings::default()) };
         let mut s = Settings::default();
@@ -311,11 +400,13 @@ mod tests {
         s.defaults.recording.quality = Quality::Bitrate(8000);
         s.auto_capture.interval_ms = 1500;
         s.defaults.image.auto_jpeg_above_bytes = Some(1500);
+        s.defaults.upload.large_file_warning_bytes = 5000;
         let mut back = s.clone();
         apply(&InputTexts::of(&s), &mut back).unwrap();
         assert_eq!(back.defaults.recording.quality, Quality::Bitrate(8000));
         assert_eq!(back.auto_capture.interval_ms, 1500);
         assert_eq!(back.defaults.image.auto_jpeg_above_bytes, Some(1500));
+        assert_eq!(back.defaults.upload.large_file_warning_bytes, 5000);
     }
 
     #[test]

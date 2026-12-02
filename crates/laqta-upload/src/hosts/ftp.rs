@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -52,6 +53,18 @@ pub enum FtpTls {
     Explicit,
     /// FTPS over an implicit TLS port (990 when the config still has the plain FTP port 21).
     Implicit,
+}
+
+impl FtpTls {
+    /// The mode the account field names, in any case. A word it doesn't know asks for TLS: reading it as "none"
+    /// would send the password in clear text.
+    pub fn from_setting(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "no" | "off" | "false" => FtpTls::None,
+            "implicit" => FtpTls::Implicit,
+            _ => FtpTls::Explicit,
+        }
+    }
 }
 
 /// One FTP destination.
@@ -118,15 +131,27 @@ async fn transfer(
     let password = read_secret(secrets.as_ref(), PASSWORD_KEY)?.unwrap_or_default();
 
     let url = file_url(&config.url_base, &name);
-    let job = move || put(&config, &password, &name, request.data, progress);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(Arc::clone(&stopped));
+    let job = move || put(&config, &password, &name, request.data, progress, &stopped);
     on_worker(job).await??;
-    Ok(UploadResult { url: Some(url), ..UploadResult::default() })
+    Ok(UploadResult { url, ..UploadResult::default() })
 }
 
-/// The URL that users see for a file: the base plus the encoded file name.
-pub fn file_url(url_base: &str, name: &str) -> String {
-    let encoded = utf8_percent_encode(name, SEGMENT).to_string();
-    format!("{}/{encoded}", url_base.trim_end_matches('/'))
+/// Sets its flag when dropped: held by the upload's future, so dropping the future tells the worker.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The URL that users see for a file: the base plus the encoded file name. None without a base.
+pub fn file_url(url_base: &str, name: &str) -> Option<String> {
+    let base = url_base.trim();
+    let encoded = utf8_percent_encode(name, SEGMENT);
+    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::address::with_scheme(base.to_owned()).trim_end_matches('/')))
 }
 
 /// Characters that stay literal in a URL path segment.
@@ -148,24 +173,31 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'}');
 
 /// The blocking part: connect, secure the connection when configured, then transfer.
-fn put(config: &FtpConfig, password: &str, name: &str, data: UploadData, progress: ProgressCallback) -> Result<(), UploadError> {
+fn put(
+    config: &FtpConfig,
+    password: &str,
+    name: &str,
+    data: UploadData,
+    progress: ProgressCallback,
+    stopped: &AtomicBool,
+) -> Result<(), UploadError> {
     match config.tls {
         FtpTls::None => {
             let ftp: FtpStream = open_control(tcp_connect(config)?)?;
-            transfer_over(ftp, config, password, name, data, progress)
+            transfer_over(ftp, config, password, name, data, progress, stopped)
         }
         FtpTls::Explicit => {
             // Built before the connection, so a broken TLS setup fails without touching the server.
             let connector = connector()?;
             let ftp: TlsFtp = open_control(tcp_connect(config)?)?;
             let ftp = ftp.into_secure(connector, &config.host).map_err(ftp_error)?;
-            transfer_over(ftp, config, password, name, data, progress)
+            transfer_over(ftp, config, password, name, data, progress, stopped)
         }
         FtpTls::Implicit => {
             let connector = TimedTls(connector()?);
             let port = if config.port == FTP_PORT { FTPS_IMPLICIT_PORT } else { config.port };
             let ftp = TlsFtp::connect_secure_implicit((config.host.as_str(), port), connector, &config.host).map_err(ftp_error)?;
-            transfer_over(ftp, config, password, name, data, progress)
+            transfer_over(ftp, config, password, name, data, progress, stopped)
         }
     }
 }
@@ -179,6 +211,7 @@ fn transfer_over<T>(
     name: &str,
     data: UploadData,
     progress: ProgressCallback,
+    stopped: &AtomicBool,
 ) -> Result<(), UploadError>
 where
     T: TlsStream + Send + 'static,
@@ -191,12 +224,12 @@ where
     match data {
         UploadData::Bytes(bytes) => {
             let total = bytes.len() as u64;
-            store(&mut ftp, name, Cursor::new(bytes), total, progress)?;
+            store(&mut ftp, name, Cursor::new(bytes), total, progress, stopped)?;
         }
         UploadData::Path(path) => {
             let file = File::open(&path).map_err(|error| unreadable(&path, &error))?;
             let total = file.metadata().map_err(|error| unreadable(&path, &error))?.len();
-            store(&mut ftp, name, file, total, progress)?;
+            store(&mut ftp, name, file, total, progress, stopped)?;
         }
     }
     // The file is stored. A failed QUIT changes nothing for the user.
@@ -204,24 +237,51 @@ where
     Ok(())
 }
 
-fn store<T>(ftp: &mut ImplFtpStream<T>, name: &str, source: impl Read, total: u64, progress: ProgressCallback) -> Result<(), UploadError>
+fn store<T>(
+    ftp: &mut ImplFtpStream<T>,
+    name: &str,
+    source: impl Read,
+    total: u64,
+    progress: ProgressCallback,
+    stopped: &AtomicBool,
+) -> Result<(), UploadError>
 where
     T: TlsStream + Send + 'static,
 {
-    let mut reader = Counting { inner: source, sent: 0, total, progress };
-    ftp.put_file(name, &mut reader).map(|_| ()).map_err(ftp_error)
+    if stopped.load(Ordering::SeqCst) {
+        return Err(UploadError::Cancelled);
+    }
+    let mut reader = Counting { inner: source, sent: 0, total, progress, stopped, started: false };
+    let stored = ftp.put_file(name, &mut reader);
+    if stored.is_err() && stopped.load(Ordering::SeqCst) {
+        // Only a STOR the server accepted left a file here. A refused one leaves an older file of this name alone.
+        if reader.started {
+            let _ = ftp.rm(name);
+        }
+        let _ = ftp.quit();
+        return Err(UploadError::Cancelled);
+    }
+    stored.map(|_| ()).map_err(ftp_error)
 }
 
-/// Reports bytes read from the source to the caller's progress callback.
-struct Counting<R> {
+/// Reports bytes read from the source to the caller's progress callback, and ends when the upload is stopped.
+struct Counting<'a, R> {
     inner: R,
     sent: u64,
     total: u64,
     progress: ProgressCallback,
+    stopped: &'a AtomicBool,
+    /// Set by the first read, which only happens once the server has accepted STOR.
+    started: bool,
 }
 
-impl<R: Read> Read for Counting<R> {
+impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.started = true;
+        if self.stopped.load(Ordering::SeqCst) {
+            // `io::copy` reads on after an `Interrupted`.
+            return Err(io::Error::other("the upload was stopped"));
+        }
         let read = self.inner.read(buf)?;
         self.sent += read as u64;
         (self.progress)(self.sent, Some(self.total));
@@ -404,7 +464,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_tls_word_in_any_case_never_means_clear_text() {
+        for (text, expected) in
+            [("", FtpTls::None), ("None", FtpTls::None), ("Explicit", FtpTls::Explicit), (" IMPLICIT ", FtpTls::Implicit)]
+        {
+            assert_eq!(FtpTls::from_setting(text), expected, "{text:?}");
+        }
+        assert_eq!(FtpTls::from_setting("ftps"), FtpTls::Explicit);
+    }
 
     #[test]
     fn a_refused_certificate_is_auth_and_other_tls_failures_are_network() {
@@ -413,6 +484,97 @@ mod tests {
 
         let failed = network_error("TLS: received fatal alert: HandshakeFailure".to_owned());
         assert!(matches!(failed, UploadError::Network(_)), "{failed:?}");
+    }
+
+    /// A server for one upload: answers each command, reads the data until it ends, and returns the commands.
+    /// With `refuse`, it sets that flag when STOR arrives and answers STOR with 550.
+    fn server(refuse: Option<Arc<AtomicBool>>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let data = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = data.local_addr().unwrap().port();
+            let (mut stream, _) = control.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            let mut commands = Vec::new();
+            while let Some(Ok(line)) = lines.next() {
+                let word = line.split(' ').next().unwrap_or_default().to_owned();
+                let reply = match word.as_str() {
+                    "USER" => "331 password".to_owned(),
+                    "PASS" => "230 in".to_owned(),
+                    "PASV" => format!("227 here (127,0,0,1,{},{})", at >> 8, at & 0xff),
+                    "EPSV" => format!("229 here (|||{at}|)"),
+                    "STOR" => match &refuse {
+                        Some(flag) => {
+                            flag.store(true, Ordering::SeqCst);
+                            "550 refused".to_owned()
+                        }
+                        None => {
+                            stream.write_all(b"150 go on\r\n").unwrap();
+                            io::copy(&mut data.accept().unwrap().0, &mut io::sink()).unwrap();
+                            "226 stored".to_owned()
+                        }
+                    },
+                    "DELE" => "250 deleted".to_owned(),
+                    "QUIT" => "221 bye".to_owned(),
+                    _ => "200 ok".to_owned(),
+                };
+                commands.push(line);
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+                if word == "QUIT" {
+                    break;
+                }
+            }
+            commands
+        });
+        (port, thread)
+    }
+
+    fn upload(stop_after: u64, refuse: bool) -> (Result<(), UploadError>, Vec<String>, u64) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (port, server) = server(refuse.then(|| Arc::clone(&stopped)));
+        let config = FtpConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "user".into(),
+            directory: String::new(),
+            url_base: String::new(),
+            passive: true,
+            tls: FtpTls::None,
+        };
+        let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (flag, seen) = (Arc::clone(&stopped), Arc::clone(&read));
+        let progress: ProgressCallback = Arc::new(move |sent, _| {
+            seen.store(sent, Ordering::SeqCst);
+            flag.store(sent >= stop_after, Ordering::SeqCst);
+        });
+        let done = put(&config, "secret", "a.png", UploadData::Bytes(vec![7; 1 << 20]), progress, &stopped);
+        (done, server.join().unwrap(), read.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_stopped_upload_sends_no_more_and_leaves_no_part_of_the_file() {
+        let (done, commands, sent) = upload(1, false);
+        assert!(matches!(done, Err(UploadError::Cancelled)), "{done:?}");
+        assert!(sent < 1 << 20, "{sent}");
+        assert_eq!(commands[commands.len() - 2..], ["DELE a.png", "QUIT"], "{commands:?}");
+
+        let (done, commands, sent) = upload(u64::MAX, false);
+        done.unwrap();
+        assert_eq!(sent, 1 << 20);
+        assert!(!commands.iter().any(|command| command.starts_with("DELE")), "{commands:?}");
+    }
+
+    #[test]
+    fn a_stop_while_the_server_refuses_the_file_removes_nothing() {
+        let (done, commands, sent) = upload(u64::MAX, true);
+        assert!(matches!(done, Err(UploadError::Cancelled)), "{done:?}");
+        assert_eq!(sent, 0);
+        assert!(!commands.iter().any(|command| command.starts_with("DELE")), "{commands:?}");
     }
 
     #[test]

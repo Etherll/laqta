@@ -114,6 +114,32 @@ fn closing_after_an_edit_asks_first(cx: &mut TestAppContext) {
     assert!(!vcx.windows().contains(&window), "Don't save closes it");
 }
 
+/// Enter ends an edit nobody waits for, and Command+W closes the window: both ask like the ✕ does.
+#[gpui::test]
+fn enter_and_the_close_shortcut_ask_before_losing_an_edit(cx: &mut TestAppContext) {
+    let (spawner, mut vcx, _dir) = open(cx);
+    let window = vcx.update(|window, _| window.window_handle());
+    vcx.simulate_mouse_down(at(0), MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(at(80), Some(MouseButton::Left), Modifiers::default());
+    vcx.simulate_mouse_up(at(80), MouseButton::Left, Modifiers::default());
+    drain(&spawner, &mut vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    vcx.simulate_keystrokes("enter");
+    drain(&spawner, &mut vcx);
+    assert!(vcx.has_pending_prompt(), "Enter asks about the unsaved edit");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(vcx.windows().contains(&window), "the edit is still there");
+
+    vcx.cx.update(|cx| crate::runtime::close_window(window, cx));
+    vcx.run_until_parked();
+    assert!(vcx.has_pending_prompt(), "the close shortcut asks too");
+    vcx.simulate_prompt_answer("Don't save");
+    vcx.run_until_parked();
+    assert!(!vcx.windows().contains(&window));
+}
+
 /// An after-capture edit (the task waits on the reply) still asks to use the edits after a Save to a
 /// file: the save does not hand the edits to the task.
 #[gpui::test]
@@ -174,4 +200,36 @@ fn an_edit_made_while_saving_to_close_keeps_the_editor_open(cx: &mut TestAppCont
 
     assert!(path.is_file(), "the save went through");
     assert!(vcx.windows().contains(&window), "the newer edit keeps the editor open");
+}
+
+/// A file that isn't an image opens no window but the toast that says so: a photo editor on a blank canvas under
+/// the file's name would save that canvas over it.
+#[gpui::test]
+fn a_file_that_cannot_be_read_opens_no_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.png");
+    std::fs::write(&path, b"not an image").unwrap();
+    let spawner = QueuedSpawner::default();
+    install(cx, services(spawner.clone(), dir.path()));
+
+    let opens: [fn(std::path::PathBuf, &mut gpui::App); 3] = [
+        |path, cx| crate::editor_window::open(None, None, Some(path), cx),
+        |path, cx| crate::photo_window::open(None, Some(path), cx),
+        |path, cx| crate::effects_window::open(Some(path), cx),
+    ];
+    for (i, open) in opens.into_iter().enumerate() {
+        cx.update(|cx| open(path.clone(), cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            spawner.run_all();
+        }
+        cx.run_until_parked();
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1, "window {i}: only the toast");
+        let mut vcx = VisualTestContext::from_window(windows[0], cx);
+        let width = vcx.update(|window, _| window.bounds().size.width);
+        assert!(width <= px(600.), "window {i} is the toast, not an editor: {width:?}");
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
 }

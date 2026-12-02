@@ -71,6 +71,18 @@ fn files_in_a_folder_inside_the_backup_are_found() {
 }
 
 #[test]
+fn the_history_database_is_returned_from_a_backup_and_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let sxb = backup_file(&dir, &[("History.db", "SQLite format 3\0")]);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("History.db"), "SQLite format 3\0").unwrap();
+    for result in [import_backup(&sxb, base()).unwrap(), import_dir(folder.path(), base()).unwrap()] {
+        assert_eq!(result.history_db.as_deref(), Some(&b"SQLite format 3\0"[..]));
+        assert_eq!(result.history_json, None);
+    }
+}
+
+#[test]
 fn a_backup_without_configuration_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let sxb = backup_file(&dir, &[("readme.txt", "nothing")]);

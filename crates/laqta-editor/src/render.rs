@@ -225,11 +225,85 @@ fn draw_bitmap(pm: &mut Pixmap, b: &Bitmap, dst: RectF, t: Transform) {
     pm.draw_pixmap(0, 0, src.as_ref(), &paint, t.pre_translate(dst.x, dst.y).pre_scale(sx, sy), None);
 }
 
-fn key_of(a: &Annotation, base_generation: u64) -> u64 {
+/// The canvas area an effect reads its pixels from; `None` for a mark that is not an effect.
+fn source_area(kind: &AnnotationKind, style: &Style) -> Option<RectF> {
+    Some(match kind {
+        AnnotationKind::Blur { rect } => rect.normalized().inflate(style.blur_radius as f32 * 2.0),
+        AnnotationKind::Pixelate { rect } => rect.normalized(),
+        AnnotationKind::Magnify { rect } => magnify_source(rect.normalized(), style.magnify_zoom),
+        AnnotationKind::CloneStamp { src, .. } => src.normalized(),
+        _ => return None,
+    })
+}
+
+/// The part of the canvas a Magnify mark of `zoom` enlarges: the centre of `r`, `zoom` times smaller.
+fn magnify_source(r: RectF, zoom: f32) -> RectF {
+    let zoom = zoom.max(1.0);
+    let (sw, sh) = ((r.w / zoom).max(1.0), (r.h / zoom).max(1.0));
+    let c = r.center();
+    RectF::new(c.x - sw / 2.0, c.y - sh / 2.0, sw, sh)
+}
+
+/// Whether two rects share some area; rects that only touch do not count.
+fn overlaps(a: RectF, b: RectF) -> bool {
+    let (a, b) = (a.normalized(), b.normalized());
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// The earlier marks in `list` that the effect at `list[i]` reads: those whose paint meets its source area.
+fn reads(list: &[&Annotation], i: usize) -> Vec<usize> {
+    let a = list[i];
+    let Some(src) = source_area(&a.kind, &a.style) else { return Vec::new() };
+    (0..i).filter(|&j| overlaps(list[j].paint_bounds(), src)).collect()
+}
+
+/// Every mark the effect at `list[i]` reads, directly or through the effects it reads, in drawing order.
+fn read_closure(list: &[&Annotation], i: usize) -> Vec<usize> {
+    let mut seen = vec![false; i];
+    let mut todo = reads(list, i);
+    let mut out = Vec::new();
+    while let Some(j) = todo.pop() {
+        if !std::mem::replace(&mut seen[j], true) {
+            out.push(j);
+            todo.extend(reads(list, j));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Cache key of the effect at `list[i]`: its own settings, the base generation, and the marks it reads.
+fn key_of(list: &[&Annotation], i: usize, base_generation: u64) -> u64 {
+    let a = list[i];
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}|{:?}", a.kind, a.style).hash(&mut h);
     base_generation.hash(&mut h);
+    for j in read_closure(list, i) {
+        format!("{:?}|{:?}", list[j].kind, list[j].style).hash(&mut h);
+    }
     h.finish()
+}
+
+/// The canvas as the effect at `list[i]` reads it: the base with the marks `ids` drawn on the part it reads, in order.
+fn under(list: &[&Annotation], i: usize, ids: &[usize], base: &Img, fonts: &Fonts, cache: &mut EffectCache, generation: u64) -> Img {
+    let mut out = base.clone();
+    let canvas = PhysRect { x: 0, y: 0, width: base.w, height: base.h };
+    let Some(part) = source_area(&list[i].kind, &list[i].style).and_then(|r| crate::geom::intersect(r.inflate(1.0).to_phys(), canvas))
+    else {
+        return out;
+    };
+    let Some(mut pm) = img_to_pixmap(&base.crop(part)) else { return out };
+    let t = Transform::from_translate(-part.x as f32, -part.y as f32);
+    for &j in ids {
+        draw_annotation(&mut pm, list, j, base, fonts, cache, generation, t);
+    }
+    let drawn = Img::from_bitmap(&pixmap_to_bitmap(&pm));
+    let row = part.width as usize * 4;
+    for (y, pixels) in drawn.px.chunks_exact(row).enumerate() {
+        let start = ((part.y as usize + y) * base.w as usize + part.x as usize) * 4;
+        out.px[start..start + row].copy_from_slice(pixels);
+    }
+    out
 }
 
 /// The pixels of an effect annotation, computed from the base under it.
@@ -248,10 +322,7 @@ fn effect_pixels(a: &Annotation, base: &Img) -> Option<(i32, i32, Pixmap)> {
         AnnotationKind::SmartEraser { color, .. } => fx::solid(area.width, area.height, *color),
         AnnotationKind::Magnify { rect } => {
             let r = rect.normalized();
-            let zoom = a.style.magnify_zoom.max(1.0);
-            let (sw, sh) = ((r.w / zoom).max(1.0), (r.h / zoom).max(1.0));
-            let c = r.center();
-            let src = RectF::new(c.x - sw / 2.0, c.y - sh / 2.0, sw, sh).to_phys();
+            let src = magnify_source(r, a.style.magnify_zoom).to_phys();
             let full = fx::scale_nearest(&base.crop(src), r.w.round().max(1.0) as u32, r.h.round().max(1.0) as u32);
             full.crop(PhysRect { x: area.x - r.x.round() as i32, y: area.y - r.y.round() as i32, width: area.width, height: area.height })
         }
@@ -281,21 +352,39 @@ pub(crate) fn render(
         pm.draw_pixmap(0, 0, bp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     let t = Transform::from_translate(-view.x as f32, -view.y as f32);
-    for a in annotations {
-        draw_annotation(&mut pm, a, base, fonts, cache, base_generation, t);
+    for i in 0..annotations.len() {
+        draw_annotation(&mut pm, annotations, i, base, fonts, cache, base_generation, t);
     }
     pixmap_to_bitmap(&pm)
 }
 
-fn draw_annotation(pm: &mut Pixmap, a: &Annotation, base: &Img, fonts: &Fonts, cache: &mut EffectCache, generation: u64, t: Transform) {
+/// Draws `list[i]`; `list[..i]` are the marks below it, which an effect reads from.
+#[allow(clippy::too_many_arguments)]
+fn draw_annotation(
+    pm: &mut Pixmap,
+    list: &[&Annotation],
+    i: usize,
+    base: &Img,
+    fonts: &Fonts,
+    cache: &mut EffectCache,
+    generation: u64,
+    t: Transform,
+) {
+    let a = list[i];
     let s = &a.style;
     match &a.kind {
         kind if kind.is_effect() => {
-            let key = key_of(a, generation);
+            let key = key_of(list, i, generation);
             let fresh = cache.entries.get(&a.id).is_none_or(|e| e.key != key);
             if fresh {
                 cache.misses += 1;
-                match effect_pixels(a, base) {
+                let ids = reads(list, i);
+                let pixels = if ids.is_empty() {
+                    effect_pixels(a, base)
+                } else {
+                    effect_pixels(a, &under(list, i, &ids, base, fonts, cache, generation))
+                };
+                match pixels {
                     Some((x, y, pixmap)) => {
                         cache.entries.insert(a.id, CachedEffect { key, x, y, pixmap });
                     }

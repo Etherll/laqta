@@ -64,11 +64,22 @@ pub fn negotiate(requested: Option<&str>) -> &'static str {
         if let Some((t, _)) = available.iter().find(|(_, l)| l.language == want.language && l.region == want.region) {
             return t;
         }
+        // Hong Kong and Macau read Traditional Chinese, as a system that names the script does.
+        if want.language == "zh" && traditional(want) {
+            return "zh-TW";
+        }
         if let Some((t, _)) = available.iter().find(|(_, l)| l.language == want.language) {
             return t;
         }
     }
     "en"
+}
+
+fn traditional(chinese: &LanguageIdentifier) -> bool {
+    match chinese.script {
+        Some(script) => script == "Hant",
+        None => chinese.region.is_some_and(|region| region == "HK" || region == "MO"),
+    }
 }
 
 /// Switches the UI language; `None` follows the system. Returns the tag in use.
@@ -127,8 +138,10 @@ pub fn t(key: &str, fallback: &str) -> String {
 
 /// An action's name in the UI language: ShareX's `HotkeyType_<name>`.
 pub fn action(action: Action, fallback: &str) -> String {
+    // `load` renames ShareX to Laqta in the ids too, so `ExitShareX` is found as `ExitLaqta`.
     let name = match action {
-        Action::ExitLaqta => "ExitShareX".to_string(),
+        Action::RemoveBackground => "BackgroundRemover".to_string(),
+        Action::GifTrimmer => "AnimatedGifTrimmer".to_string(),
         other => format!("{other:?}"),
     };
     t(&format!("HotkeyType_{name}"), fallback)
@@ -154,11 +167,19 @@ mod tests {
         assert_eq!(negotiate(Some("de-AT")), "de");
         assert_eq!(negotiate(Some("pt-BR")), "pt-BR");
         assert_eq!(negotiate(Some("xx")), "en");
+        for tag in ["zh-HK", "zh-MO", "zh-Hant", "zh-Hant-HK"] {
+            assert_eq!(negotiate(Some(tag)), "zh-TW", "{tag}");
+        }
+        for tag in ["zh", "zh-SG", "zh-Hans-HK"] {
+            assert_eq!(negotiate(Some(tag)), "zh-CN", "{tag}");
+        }
         assert_eq!(set_language(Some("de")), "de");
         assert_eq!(action_label(Action::RectangleRegion), "Bereich aufnehmen");
         assert_eq!(action(Action::QrCode, "QR code"), t("HotkeyType_QRCode", "?"));
         assert_eq!(t("NoSuchKey", "Fallback"), "Fallback");
-        assert!(!action_label(Action::ExitLaqta).contains("ShareX"));
+        assert_eq!(action_label(Action::ExitLaqta), "Laqta beenden");
+        assert_eq!(action_label(Action::RemoveBackground), "Hintergrundentferner");
+        assert_eq!(action_label(Action::GifTrimmer), "Zuschnitt animierter GIFs");
         set_language(Some("en"));
         assert_eq!(action_label(Action::RectangleRegion), Action::RectangleRegion.label());
     }

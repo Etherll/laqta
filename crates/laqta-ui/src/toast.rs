@@ -27,7 +27,13 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
     let panel = if area == display.bounds() { 40.0 } else { 0.0 };
     let has_image = toast.image.is_some();
     let w = (toast.options.width as f32).clamp(240.0, 600.0);
-    let h = if has_image { (toast.options.height as f32).clamp(120.0, 500.0) } else { 72.0 };
+    let h = if has_image {
+        (toast.options.height as f32).clamp(120.0, 500.0)
+    } else if wraps(&toast.body, w) {
+        104.0
+    } else {
+        72.0
+    };
     let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
     let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
     let (x, y) = match toast.options.placement {
@@ -80,8 +86,24 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
     }
 }
 
+/// The most lines of a toast's text.
+const BODY_LINES: usize = 3;
+
+/// True when `body` likely needs more than one line of a toast `width` wide.
+fn wraps(body: &str, width: f32) -> bool {
+    body.contains('\n') || body.chars().count() as f32 * 6.5 > width - 32.0
+}
+
 /// How long the offer to restart as administrator stays when nobody answers it.
 const OFFER_SECONDS: u64 = 20;
+
+/// Says that `path` couldn't be opened as an image.
+pub(crate) fn cannot_open(path: &std::path::Path, error: &laqta_ports::AppError, cx: &mut App) {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    let options = cx.global::<UiState>().services.app.settings().defaults.general.toast;
+    let reason = crate::presenters::notice::Notice::failure("", error).reason.unwrap_or_default();
+    show(Toast { title: format!("Couldn't open {name}"), body: reason, image: None, path: None, url: None, options }, cx);
+}
 
 /// A toast-sized window at the bottom right with two buttons: restart Laqta as administrator, or
 /// not now. `app` is the program running as administrator that has the focus.
@@ -227,6 +249,11 @@ impl ToastView {
         let path = self.toast.path.clone();
         let result = match (action, path) {
             (ToastClickAction::OpenFile, Some(p)) => shell.open_path(&p),
+            // An upload of text or a picture that has no file: its link is what there is to open.
+            // Only a link with a scheme: a bare path from a host's answer is not a file of this upload.
+            (ToastClickAction::OpenFile, None) => {
+                self.toast.url.as_ref().filter(|url| url.contains("://")).map_or(Ok(()), |url| shell.open_url(url))
+            }
             (ToastClickAction::OpenFolder, Some(p)) => shell.reveal(&p),
             (ToastClickAction::OpenUrl, _) | (ToastClickAction::CopyUrl, _) => match &self.toast.url {
                 Some(u) if action == ToastClickAction::OpenUrl => shell.open_url(u),
@@ -280,6 +307,7 @@ impl Render for ToastView {
                     .child(img(image.clone()).size_full()),
             );
         }
+        let text = div().text_size(crate::theme::text::CAPTION).text_color(t.muted_foreground).child(self.toast.body.clone());
         body = body.child(
             div()
                 .px(px(4.))
@@ -287,9 +315,7 @@ impl Render for ToastView {
                 .flex_col()
                 .gap(px(2.))
                 .child(div().text_size(crate::theme::text::ROW).font_weight(gpui::FontWeight::MEDIUM).child(self.toast.title.clone()))
-                .child(
-                    div().text_size(crate::theme::text::CAPTION).text_color(t.muted_foreground).truncate().child(self.toast.body.clone()),
-                ),
+                .child(if self.image.is_some() { text.truncate() } else { text.line_clamp(BODY_LINES) }),
         );
         let (l, r, m) = (o.left_click, o.right_click, o.middle_click);
         let body = body

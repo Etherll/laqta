@@ -25,7 +25,7 @@ use laqta_domain::workflow::Workflow;
 use laqta_domain::{KeyChord, Settings};
 
 pub use backup::import_backup;
-pub use sxie::{parse_sxie, parse_sxie_with_warnings, write_sxie};
+pub use sxie::{import_sxie, parse_sxie, parse_sxie_with_warnings, write_sxie};
 
 /// What an import produced. `settings` is the base with ShareX's values applied.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +35,13 @@ pub struct ImportResult {
     pub custom_uploaders: Vec<String>,
     /// Secret values, keyed by `HostAccount::secret_key`.
     pub secrets: Vec<(String, String)>,
+    /// Secret keys of the imported accounts that the import has no value for. Secrets are kept per kind, so one
+    /// left from the account an import replaced would go with the new account: these are removed.
+    pub stale_secrets: Vec<String>,
     /// The text of `History.json`, when the folder has one.
     pub history_json: Option<String>,
+    /// The bytes of `History.db`, where current versions keep the history.
+    pub history_db: Option<Vec<u8>>,
     /// Image effect presets, also copied into `settings.effect_presets` when there are any.
     pub presets: Vec<Preset>,
     pub warnings: Vec<String>,
@@ -75,11 +80,16 @@ struct Files {
     hotkeys: Option<String>,
     uploaders: Option<String>,
     history: Option<String>,
+    history_db: Option<Vec<u8>>,
 }
 
 impl Files {
     fn is_empty(&self) -> bool {
-        self.application.is_none() && self.hotkeys.is_none() && self.uploaders.is_none() && self.history.is_none()
+        self.application.is_none()
+            && self.hotkeys.is_none()
+            && self.uploaders.is_none()
+            && self.history.is_none()
+            && self.history_db.is_none()
     }
 }
 
@@ -91,6 +101,7 @@ pub fn import_dir(sharex_dir: &Path, base: Settings) -> Result<ImportResult, Imp
         hotkeys: read_optional(&sharex_dir.join("HotkeysConfig.json"))?,
         uploaders: read_optional(&sharex_dir.join("UploadersConfig.json"))?,
         history: read_optional(&sharex_dir.join("History.json"))?,
+        history_db: read_optional_bytes(&sharex_dir.join("History.db"))?,
     };
     if files.is_empty() {
         return Err(ImportError::Invalid(format!("no ShareX configuration files in {}", sharex_dir.display())));
@@ -106,9 +117,17 @@ fn read_optional(path: &Path) -> Result<Option<String>, ImportError> {
     }
 }
 
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, ImportError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ImportError::Io { what: path.display().to_string(), source }),
+    }
+}
+
 /// Applies ShareX's files to `base`. Shared by the folder and backup readers.
 fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportError> {
-    let Files { application, hotkeys, uploaders, history } = files;
+    let Files { application, hotkeys, uploaders, history, history_db } = files;
     let mut warnings = Vec::new();
     let mut settings = base;
 
@@ -150,8 +169,19 @@ fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportErro
 
     let mut custom_uploaders = Vec::new();
     let mut secrets = Vec::new();
+    let mut stale_secrets = Vec::new();
     if let Some(found) = uploaders {
-        settings.hosts = found.hosts;
+        for host in &found.hosts {
+            for field in host.kind.fields().iter().filter(|field| field.secret) {
+                let key = host.secret_key(field.key);
+                if !found.secrets.iter().any(|(set, _)| *set == key) {
+                    stale_secrets.push(key);
+                }
+            }
+        }
+        // Laqta keeps one account per kind. Those of a kind ShareX doesn't have stay.
+        settings.hosts.retain(|kept| found.hosts.iter().all(|host| host.kind != kept.kind));
+        settings.hosts.extend(found.hosts);
         custom_uploaders = found.custom;
         secrets = found.secrets;
     }
@@ -160,7 +190,9 @@ fn import_files(files: Files, base: Settings) -> Result<ImportResult, ImportErro
         settings,
         custom_uploaders,
         secrets,
+        stale_secrets,
         history_json: history.map(|text| json::strip_bom(&text).to_owned()),
+        history_db,
         presets,
         warnings,
     })

@@ -213,6 +213,54 @@ fn parse_reads_short_forms_alpha_names_and_rejects_the_rest() {
 }
 
 #[test]
+fn parse_reads_the_hsv_cmyk_and_linear_forms_within_rounding() {
+    assert_eq!(parse_color("hsv(0, 100%, 100%)"), Some(Rgba::rgb(255, 0, 0)));
+    assert_eq!(parse_color("hsb(120deg, 100%, 100%)"), Some(Rgba::rgb(0, 255, 0)));
+    assert_eq!(parse_color("cmyk(100%, 0%, 0%, 0%)"), Some(Rgba::rgb(0, 255, 255)));
+    assert_eq!(parse_color("cmyk(0, 0, 0, 100)"), Some(Rgba::rgb(0, 0, 0)));
+    assert_eq!(parse_color("linear(1, 1, 1)"), Some(Rgba::WHITE));
+    assert_eq!(parse_color("linear(0, 0, 0)"), Some(Rgba::rgb(0, 0, 0)));
+
+    // The text rounds to whole percents, whole degrees and four decimals, so a read-back is close rather than exact.
+    let steps: Vec<u8> = (0..=16u32).map(|i| (i * 255 / 16) as u8).collect();
+    for &r in &steps {
+        for &g in &steps {
+            for &b in &steps {
+                let color = Rgba::rgb(r, g, b);
+                let formats = ColorFormats::from_rgba(color);
+                for text in [&formats.hsv, &formats.cmyk, &formats.linear] {
+                    let read = parse_color(text).unwrap_or_else(|| panic!("{text} is not read"));
+                    for (got, want) in [(read.r, r), (read.g, g), (read.b, b)] {
+                        assert!(got.abs_diff(want) <= 3, "{text} reads {read:?} for {color:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parse_rejects_malformed_hsv_cmyk_and_linear() {
+    for text in [
+        "hsv(210, 67%)",
+        "hsv(210, 150%, 60%)",
+        "hsv(nan, 50%, 50%)",
+        "hsb(x, 50%, 50%)",
+        "hsv(210, 50%, 50%, 0.5)",
+        "cmyk(10%, 20%, 30%)",
+        "cmyk(0%, 0%, 0%, 101%)",
+        "cmyk(1, 2, 3, 4, 5)",
+        "linear(0.1, 0.2)",
+        "linear(1.5, 0, 0)",
+        "linear(-0.1, 0, 0)",
+        "linear(50%, 0, 0)",
+        "linear(0.1, nan, 0)",
+    ] {
+        assert_eq!(parse_color(text), None, "{text}");
+    }
+}
+
+#[test]
 fn colour_history_keeps_the_newest_32_colours_once_each() {
     let mut history = ColorHistory::default();
     assert!(history.is_empty());
@@ -406,6 +454,11 @@ fn combine_joins_images_and_refuses_an_input_as_output() {
             let image = decode(&std::fs::read(&out).unwrap());
             assert_eq!((image.width(), image.height()), (7, 4));
 
+            let first = std::fs::read(&out).unwrap();
+            let again = combine_files(&h.ports, &[a.clone(), b.clone()], Orientation::Vertical, Align::Start, 0, &out).await.unwrap();
+            assert_ne!(again, out);
+            assert_eq!(std::fs::read(&out).unwrap(), first, "the first strip stays");
+
             assert!(combine_files(&h.ports, &[a.clone(), b], Orientation::Vertical, Align::Center, 0, &a).await.is_err());
             assert!(combine_files(&h.ports, &[a], Orientation::Vertical, Align::Center, 0, &dir.path().join("out.xyz")).await.is_err());
         })
@@ -453,6 +506,25 @@ fn resize_and_thumbnail_scale_into_named_outputs() {
             assert!(thumbs[0].ends_with("wide_thumb.png"));
             let image = decode(&std::fs::read(&thumbs[0]).unwrap());
             assert!(image.width() <= 4 && image.height() <= 4);
+        })
+    });
+}
+
+/// A file that isn't an image doesn't stop the files after it.
+#[test]
+fn a_bad_file_does_not_stop_the_batch() {
+    on_pool(|| {
+        block_on(async {
+            let h = harness(Vec::new());
+            let dir = TempDir::new().unwrap();
+            let one = write(dir.path().join("one.png"), &png(3, 3, [200, 100, 50, 255]));
+            let bad = write(dir.path().join("bad.png"), b"not an image");
+            let two = write(dir.path().join("two.png"), &png(3, 3, [200, 100, 50, 255]));
+
+            let error = convert_files(&h.ports, &[one, bad, two], ImageFormat::Jpeg, 80, dir.path()).await.unwrap_err().to_string();
+            assert!(error.contains("saved 2 of 3. bad.png: "), "{error}");
+            assert!(["one.jpg", "two.jpg"].iter().all(|name| error.contains(name)), "{error}");
+            assert!(dir.path().join("one.jpg").exists() && dir.path().join("two.jpg").exists());
         })
     });
 }
@@ -530,6 +602,7 @@ fn icon_writes_one_entry_per_size() {
             let sizes: Vec<(u32, u32)> =
                 decode_ico(&std::fs::read(&out).unwrap()).unwrap().iter().map(|i| (i.width(), i.height())).collect();
             assert_eq!(sizes, vec![(16, 16), (32, 32)]);
+            assert_ne!(make_icon(&h.ports, &src, &[16], &out).await.unwrap(), out, "the first icon stays");
             assert!(make_icon(&h.ports, &src, &[16], &src).await.is_err());
         })
     });
@@ -620,6 +693,24 @@ fn video_wrappers_send_the_specs_they_choose() {
             assert_eq!(calls[1].2, TranscodeSpec { start_secs: Some(1.5), duration_secs: Some(2.0), ..Default::default() });
             assert_eq!(calls[2].2, TranscodeSpec { codec: Some(VideoCodec::Gif), fps: Some(10), width: Some(320), ..Default::default() });
             assert_eq!(calls[3].2, TranscodeSpec { codec: Some(VideoCodec::Gif), fps: Some(12), width: None, ..Default::default() });
+        })
+    });
+}
+
+#[test]
+fn a_video_tool_never_writes_over_a_file() {
+    on_pool(|| {
+        block_on(async {
+            let h = harness(Vec::new());
+            let dir = TempDir::new().unwrap();
+            let clip = dir.path().join("clip.gif");
+            std::fs::write(&clip, b"the user's").unwrap();
+
+            let made = make_gif(&h.ports, &dir.path().join("clip.mp4"), &clip, 10, 0).await.unwrap();
+
+            assert_eq!(made, dir.path().join("clip_2.gif"));
+            assert_eq!(h.media.transcodes.lock().unwrap()[0].1, made);
+            assert_eq!(std::fs::read(&clip).unwrap(), b"the user's");
         })
     });
 }

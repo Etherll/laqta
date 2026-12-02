@@ -11,18 +11,19 @@
 use std::fmt::Display;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use futures_channel::oneshot;
 use futures_lite::FutureExt;
-use laqta_domain::Bitmap;
 use laqta_domain::effects::Preset;
 use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, TaskSettings};
+use laqta_domain::{Bitmap, ImageFormat};
 use laqta_ports::{AppError, Clipboard, PortError, TaskEvent, TaskId, TaskStatus, Toast, UploadData, UploadKind, UploadRequest};
 
 use super::encode::{self, Encoded, Plan, Prepared};
 use super::save::{self, Outcome, SavedFile};
+use super::status::{Slot, StopFlag};
 use super::upload::{self, Ended, Sent};
 use super::{CaptureImage, CaptureInfo, Context, compute};
 use crate::files;
@@ -43,11 +44,24 @@ pub(super) async fn capture(
     input: CaptureImage,
     settings: TaskSettings,
     info: CaptureInfo,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
+    slot: Arc<Slot>,
 ) {
     cx.reporter.status(id, TaskStatus::Preparing);
     cx.reporter.status(id, TaskStatus::Working);
-    let mut job = Job { cx, id, settings, info, stop, file: None, upload_sound: Default::default(), save_error: None };
+    let mut job = Job {
+        cx,
+        id,
+        settings,
+        info,
+        stop,
+        slot,
+        file: None,
+        upload_sound: Default::default(),
+        save_error: None,
+        copied: Default::default(),
+        not_found: Default::default(),
+    };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
     // failure that the caller reports (ADR 020), but the file still goes first.
@@ -72,7 +86,8 @@ pub(super) struct Job {
     pub(super) id: TaskId,
     pub(super) settings: TaskSettings,
     pub(super) info: CaptureInfo,
-    pub(super) stop: Arc<AtomicBool>,
+    pub(super) stop: Arc<StopFlag>,
+    pub(super) slot: Arc<Slot>,
     /// The file this job wrote and later steps use. `DELETE_FILE` removes it when the job ends, whatever the outcome.
     pub(super) file: Option<PathBuf>,
     /// An upload already played the task-completed sound (`play_sound_after_upload`), so the end of
@@ -80,6 +95,10 @@ pub(super) struct Job {
     pub(super) upload_sound: std::sync::atomic::AtomicBool,
     /// Why the save failed, when it did. The toast reports it, since there is no saved file to name.
     pub(super) save_error: Option<String>,
+    /// The image went on the clipboard, so the toast may say so.
+    pub(super) copied: AtomicBool,
+    /// What a text step looked for and did not find. The toast says so.
+    pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl Job {
@@ -105,7 +124,7 @@ impl Job {
         let flags = self.settings.after_capture;
         let plan = Plan {
             encode: needs_file(flags),
-            thumbnail: flags.contains(AfterCaptureTasks::SAVE_IMAGE_TO_FILE)
+            thumbnail: flags.intersects(AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG)
                 && flags.contains(AfterCaptureTasks::SAVE_THUMBNAIL_IMAGE_TO_FILE),
             preview: self.settings.general.show_toast,
         };
@@ -130,7 +149,7 @@ impl Job {
             _ => None,
         };
         if let Some(encoded) = for_dialog {
-            let chosen = self.save_with_dialog(size, encoded).await?;
+            let chosen = self.save_with_dialog(&image, encoded).await?;
             // With both saves set, both files are written. The plain save is the file the later steps use.
             saved_file = saved_file.or(chosen);
         }
@@ -212,7 +231,7 @@ impl Job {
         }
         self.checkpoint()?;
         let options: Vec<String> = QUICK_MENU.iter().map(|label| (*label).to_owned()).collect();
-        let answer = self.cx.ports.prompt.choose("What to do with this capture?", &options).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.choose("What to do with this capture?", &options)).await;
         match answer.ok().and_then(quick_menu_flags) {
             Some(flags) => {
                 self.settings.after_capture = flags;
@@ -255,7 +274,7 @@ impl Job {
         self.checkpoint()?;
         let flags = self.settings.after_capture.bits();
         let after = self.settings.after_upload.bits();
-        let answer = self.cx.ports.prompt.after_capture(image, flags, after).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.after_capture(image, flags, after)).await;
         match answer {
             Ok((flags, after)) => {
                 self.settings.after_capture = AfterCaptureTasks::from_bits_truncate(flags);
@@ -273,7 +292,7 @@ impl Job {
     /// The annotation editor. The image it returns replaces the capture. A closed editor keeps the original.
     async fn annotate(&self, image: Bitmap) -> Bitmap {
         let kept = image.clone();
-        let answer = self.cx.ports.editor.edit(image).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.editor.edit(image)).await;
         match answer {
             Ok(edited) => edited,
             Err(PortError::Cancelled) => kept,
@@ -376,11 +395,14 @@ impl Job {
 
     /// Asks where to save the image, then writes it there. Cancel saves nothing and the job goes on. The dialog
     /// is shown before the save slot is taken, so it does not hold up other saves.
-    async fn save_with_dialog(&self, size: (u32, u32), encoded: Encoded) -> Step<Option<SavedFile>> {
+    async fn save_with_dialog(&self, image: &Bitmap, encoded: Encoded) -> Step<Option<SavedFile>> {
         self.checkpoint()?;
+        let size = (image.width(), image.height());
         let dir = self.settings.screenshots_dir.clone().unwrap_or_default();
         let suggested = dir.join(self.generated_name(encoded.format.extension(), Some(size)));
-        let answer = self.cx.ports.prompt.save_path(&suggested).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.save_path(&suggested)).await;
+        // A stop asked for while the dialog was open wins over the path picked.
+        self.checkpoint()?;
         let path = match answer {
             Ok(path) => path,
             Err(PortError::Cancelled) => return Ok(None),
@@ -389,15 +411,32 @@ impl Job {
                 return Ok(None);
             }
         };
-        match save::chosen(&self.cx, path.clone(), encoded.bytes).await {
-            Ok(()) => {
-                self.emit(TaskEvent::Saved { id: self.id, path: path.clone() });
-                Ok(Some(SavedFile { path }))
+        let saved = match self.encoded_for(image, encoded, &path).await {
+            Ok(encoded) => save::chosen(&self.cx, path, encoded).await,
+            Err(error) => Err(error),
+        };
+        match saved {
+            Ok(saved) => {
+                self.emit(TaskEvent::Saved { id: self.id, path: saved.path.clone() });
+                Ok(Some(saved))
             }
             Err(error) => {
                 self.step_failed("save_dialog", error);
                 Ok(None)
             }
+        }
+    }
+
+    /// The image in the format `path` names: `encoded` as it is, unless its extension asks for another one.
+    async fn encoded_for(&self, image: &Bitmap, encoded: Encoded, path: &Path) -> Result<Encoded, AppError> {
+        let wanted = path.extension().and_then(|extension| ImageFormat::from_extension(&extension.to_string_lossy()));
+        let ports = Arc::clone(&self.cx.ports);
+        match wanted {
+            Some(format) if format != encoded.format && ports.codecs.can_encode(format) => {
+                let (image, quality) = (image.clone(), self.settings.image.jpeg_quality);
+                compute(self.cx.ports.spawner.as_ref(), move || encode::in_format(&ports.codecs, &image, format, quality)).await
+            }
+            _ => Ok(encoded),
         }
     }
 
@@ -456,7 +495,7 @@ impl Job {
         let (data, bytes) = match output {
             Some(path) => {
                 let answer = files::size(self.cx.ports.spawner.as_ref(), path.clone()).await;
-                let bytes = answer.map_err(|error| self.fail(AppError::Io(error.to_string())))?;
+                let bytes = answer.map_err(|error| self.fail_upload(AppError::Io(error.to_string())))?;
                 (UploadData::Path(path), bytes)
             }
             None => {
@@ -469,7 +508,7 @@ impl Job {
         match self.send(kind, request, bytes, sent, self.settings.after_upload).await {
             Ok(url) => Ok(url),
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 
@@ -480,6 +519,7 @@ impl Job {
         self.checkpoint()?;
         self.cx.counter.fetch_add(1, Ordering::SeqCst);
         let saved = SavedFile { path };
+        self.file = Some(saved.path.clone());
         self.emit(TaskEvent::Saved { id: self.id, path: saved.path.clone() });
         let flags = self.settings.after_capture;
         // One clipboard copy, as for an image: the file wins over its path, the path over its folder.
@@ -512,7 +552,7 @@ impl Job {
         }
         let size = match files::size(self.cx.ports.spawner.as_ref(), saved.path.clone()).await {
             Ok(size) => size,
-            Err(error) => return Err(self.fail(AppError::Io(error.to_string()))),
+            Err(error) => return Err(self.fail_upload(AppError::Io(error.to_string()))),
         };
         let request = UploadRequest {
             file_name: name.clone(),
@@ -524,7 +564,7 @@ impl Job {
         match self.send(kind, request, size, sent, self.settings.after_upload).await {
             Ok(url) => Ok(url),
             Err(Ended::Stopped) => Err(Halt),
-            Err(Ended::Failed(error)) => Err(self.fail(error)),
+            Err(Ended::Failed(error)) => Err(self.fail_upload(error)),
         }
     }
 
@@ -534,7 +574,7 @@ impl Job {
         self.checkpoint()?;
         let destinations = self.cx.ports.uploaders.destination_list();
         let current = self.destination_slot(&kind).clone();
-        let answer = self.cx.ports.prompt.before_upload(name, &destinations, &current).await;
+        let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.before_upload(name, &destinations, &current)).await;
         match answer {
             Ok(id) => {
                 *self.destination_slot(&kind) = id;
@@ -585,7 +625,10 @@ impl Job {
         self.checkpoint()?;
         let image = image.clone();
         match self.clipboard(move |clipboard| clipboard.set_image(&image)).await {
-            Ok(()) => self.emit(TaskEvent::Copied { id: self.id }),
+            Ok(()) => {
+                self.copied.store(true, Ordering::Relaxed);
+                self.emit(TaskEvent::Copied { id: self.id });
+            }
             Err(error) => self.emit(TaskEvent::CopyFailed { id: self.id, reason: error.to_string() }),
         }
         Ok(())
@@ -706,9 +749,16 @@ impl Job {
         Ok(())
     }
 
-    /// Shows a text result and copies it (QR codes, OCR).
+    /// Shows a text result and copies it (QR codes, OCR). An empty one is left for the toast.
     fn found(&self, step: &'static str, title: &str, text: String) {
-        if !text.is_empty() {
+        if text.trim().is_empty() {
+            let missing = match step {
+                "scan_qr" => "No QR code found",
+                "ocr" => "No text found",
+                _ => "The analysis is empty",
+            };
+            self.not_found.lock().unwrap_or_else(PoisonError::into_inner).push(missing);
+        } else {
             let _ = self.cx.ports.clipboard.set_text(&text);
             if let Err(error) = self.cx.ports.tools.show_text(title, &text) {
                 self.step_failed(step, error);
@@ -781,14 +831,19 @@ impl Job {
     /// shortened when shortening worked.
     fn toast(&self, saved: Option<&SavedFile>, preview: Option<Bitmap>, url: Option<String>) -> Step {
         self.checkpoint()?;
+        let not_found = self.not_found.lock().unwrap_or_else(PoisonError::into_inner).join(". ");
+        let with_not_found = |body: String| if not_found.is_empty() { body } else { format!("{not_found}. {body}") };
         let (title, body, path) = match saved {
             Some(saved) if preview.is_none() && is_recording(&saved.path) => {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
             }
-            Some(saved) => ("Screenshot saved", where_saved(&saved.path), Some(saved.path.clone())),
-            None => match &self.save_error {
-                Some(error) => ("Screenshot not saved", error.clone(), None),
-                None => ("Screenshot copied", String::new(), None),
+            Some(saved) => ("Screenshot saved", with_not_found(where_saved(&saved.path)), Some(saved.path.clone())),
+            None => match (&self.save_error, &url) {
+                (Some(error), _) => ("Screenshot not saved", error.clone(), None),
+                (None, Some(url)) => ("Screenshot uploaded", with_not_found(url.clone()), None),
+                (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found.clone(), None),
+                // Pinned, read or printed: each shows its own result.
+                (None, None) => ("Screenshot taken", not_found, None),
             },
         };
         let toast = Toast { title: title.to_owned(), body, image: preview, path, url, options: self.settings.general.toast.clone() };
@@ -819,7 +874,7 @@ impl Job {
     /// Stops the job when a stop was requested. Emits `Stopping`, then `Stopped`. A saved file stays, unless
     /// `DELETE_FILE` is set: `finally` removes it.
     pub(super) fn checkpoint(&self) -> Step {
-        if !self.stop.load(Ordering::SeqCst) {
+        if !self.stop.is_set() {
             return Ok(());
         }
         self.cx.reporter.status(self.id, TaskStatus::Stopping);
@@ -841,6 +896,28 @@ impl Job {
         }
         self.cx.reporter.fail(self.id, error);
         Halt
+    }
+
+    /// Reports an upload that ended the job, with a toast: the main window's list is often closed. A declined
+    /// upload is the user's choice, so it shows none.
+    pub(super) fn fail_upload(&self, error: AppError) -> Halt {
+        if !matches!(error, AppError::Cancelled) {
+            let kept = self.file.clone().filter(|_| !self.settings.after_capture.contains(AfterCaptureTasks::DELETE_FILE));
+            self.notice("Upload failed", error.to_string(), kept, None);
+        }
+        self.fail(error)
+    }
+
+    /// A toast with no picture, when toasts are on.
+    pub(super) fn notice(&self, title: &str, body: String, path: Option<PathBuf>, url: Option<String>) {
+        let general = &self.settings.general;
+        if !general.show_toast {
+            return;
+        }
+        let toast = Toast { title: title.to_owned(), body, image: None, path, url, options: general.toast.clone() };
+        if let Err(error) = self.cx.ports.notifier.toast(toast) {
+            tracing::warn!(%error, "the notice was not shown");
+        }
     }
 
     /// The task-completed sound, then `Completed`. Only a job that ran to its last step gets here.

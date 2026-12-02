@@ -64,13 +64,27 @@ pub struct PhotoEditor {
     fonts: Fonts,
     next_id: u64,
     revision: u64,
+    edits: u64,
+    /// The last number `edits` had.
+    last_edits: u64,
+    /// The `edits` number after the last typed command, while a next key may join it.
+    typed: Option<u64>,
 }
 
 impl PhotoEditor {
     /// An editor over `doc`. Fonts start empty, so text draws nothing until [`with_fonts`](Self::with_fonts).
     pub fn new(doc: Document) -> PhotoEditor {
         let next_id = max_id(&doc.layers) + 1;
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id, revision: 0 }
+        PhotoEditor {
+            doc,
+            history: History::new(DEFAULT_SNAPSHOT_CAP),
+            fonts: Fonts::empty(),
+            next_id,
+            revision: 0,
+            edits: 0,
+            last_edits: 0,
+            typed: None,
+        }
     }
 
     /// A one-layer document: the bitmap as a raster layer named "Background", at the bitmap's size.
@@ -79,7 +93,16 @@ impl PhotoEditor {
         let mut doc = Document { width: bitmap.width(), height: bitmap.height(), layers: Vec::new(), selection: None, active: None };
         doc.layers.push(Layer::new(id, "Background", LayerKind::Raster(bitmap)));
         doc.active = Some(id);
-        PhotoEditor { doc, history: History::new(DEFAULT_SNAPSHOT_CAP), fonts: Fonts::empty(), next_id: 2, revision: 0 }
+        PhotoEditor {
+            doc,
+            history: History::new(DEFAULT_SNAPSHOT_CAP),
+            fonts: Fonts::empty(),
+            next_id: 2,
+            revision: 0,
+            edits: 0,
+            last_edits: 0,
+            typed: None,
+        }
     }
 
     /// Sets the fonts that text layers and text effects render with.
@@ -117,8 +140,30 @@ impl PhotoEditor {
             self.doc.active = Some(id);
         }
         self.fix_active();
-        self.history.push(Entry { changes });
-        self.revision += 1;
+        self.last_edits += 1;
+        self.history.push(Entry { changes, edits: (self.edits, self.last_edits) });
+        self.edited(self.last_edits);
+        Ok(())
+    }
+
+    /// Applies a command typed into a field. With `joins`, it is one undo step with the typed command before it,
+    /// while that one is still the last step and both changed only the same layer: a value typed key by key is
+    /// undone at once. The caller says which keys belong to one value.
+    pub fn execute_typed(&mut self, cmd: Command, joins: bool) -> Result<(), PhotoError> {
+        if !joins {
+            self.typed = None;
+        }
+        let edits = self.last_edits;
+        self.execute(cmd)?;
+        // A command that changed nothing recorded nothing to join.
+        if self.last_edits == edits {
+            return Ok(());
+        }
+        let before = self.typed.replace(self.last_edits);
+        let prev_is_typed = before.is_some_and(|at| self.history.undo.iter().rev().nth(1).is_some_and(|entry| entry.edits.1 == at));
+        if joins && prev_is_typed {
+            self.history.merge_last();
+        }
         Ok(())
     }
 
@@ -128,9 +173,10 @@ impl PhotoEditor {
         for change in entry.changes.iter().rev() {
             change.revert(&mut self.doc);
         }
+        let edits = entry.edits.0;
         self.history.redo.push(entry);
         self.fix_active();
-        self.revision += 1;
+        self.edited(edits);
         true
     }
 
@@ -140,9 +186,10 @@ impl PhotoEditor {
         for change in &entry.changes {
             change.apply(&mut self.doc);
         }
+        let edits = entry.edits.1;
         self.history.undo.push(entry);
         self.fix_active();
-        self.revision += 1;
+        self.edited(edits);
         true
     }
 
@@ -171,6 +218,17 @@ impl PhotoEditor {
     /// document while the revision is unchanged.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Names what a save would hold: the same number is the same content, so undoing back to a save gives its number
+    /// again. The choice of an active layer doesn't change it.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    fn edited(&mut self, edits: u64) {
+        self.revision += 1;
+        self.edits = edits;
     }
 
     /// A copy of the document and fonts to render later, possibly on another thread. Its

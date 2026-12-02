@@ -19,7 +19,7 @@ use laqta_ports::fakes::{
 use laqta_ports::{AppError, BoxFuture, HostInfo, Spawner, TaskEvent, TaskId};
 use tempfile::TempDir;
 
-use super::{CaptureImage, CaptureInfo, Task, TaskJob};
+use super::{CaptureImage, CaptureInfo, Task, TaskJob, UploadSource};
 use crate::dispatcher::{Ports, SettingsCell};
 
 fn in_compute_pool<R: Send>(body: impl FnOnce() -> R + Send) -> R {
@@ -403,6 +403,120 @@ fn stop_after_save() {
         assert_eq!(render(&mut events, tmp.path(), true), include_str!("../../tests/golden/stop_after_save.trace"));
         // The stop came after the save, so the file stays, and the steps after the checkpoint never ran.
         assert_eq!(png_size(&tmp.path().join("2026-11/Laqta_2026-11-07_14-03-22.png")), (8, 4));
+    });
+}
+
+/// A watermark's date is the capture's, as in ShareX.
+#[test]
+fn the_tokens_in_an_effect_s_text_are_expanded() {
+    use laqta_domain::effects::draw::{Draw, Placement};
+    use laqta_domain::effects::{Effect, EffectItem, Preset, TextSpec};
+
+    let effects = crate::effects::EffectRunner::default();
+    let drawn = Arc::new(Mutex::new(String::new()));
+    effects.attach_text(Arc::new({
+        let drawn = drawn.clone();
+        move |spec| {
+            *drawn.lock().unwrap() = spec.text.clone();
+            None
+        }
+    }));
+    let text = Draw::Text {
+        text: TextSpec { text: "Taken %y-%mo-%d, %width px, 100%".into(), ..TextSpec::default() },
+        placement: Placement::TopLeft,
+        offset: (0, 0),
+        background: None,
+        padding: 0,
+        corner_radius: 0,
+    };
+    let preset = Preset { name: "p".into(), effects: vec![EffectItem { effect: Effect::Draw(text), enabled: true }] };
+    let image = two_frames().remove(0).image;
+    in_compute_pool(|| {
+        let _ = block_on(effects.apply(&ports(Arc::new(InlineSpawner::default())), image, preset));
+    });
+    assert_eq!(*drawn.lock().unwrap(), "Taken 2026-11-07, 4 px, 100%");
+}
+
+/// A host that takes the upload and never answers.
+struct Stuck;
+
+impl laqta_ports::Destination for Stuck {
+    fn id(&self) -> &str {
+        "stuck"
+    }
+    fn name(&self) -> &str {
+        "stuck"
+    }
+    fn upload(
+        &self,
+        _: laqta_ports::UploadRequest,
+        _: laqta_ports::ProgressCallback,
+    ) -> BoxFuture<'_, Result<laqta_ports::UploadResult, laqta_ports::UploadError>> {
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+#[test]
+fn stop_ends_an_upload_in_the_middle() {
+    let tmp = TempDir::new().unwrap();
+    let spawner = Arc::new(InlineSpawner::default());
+    let mut settings = settings_in(tmp.path());
+    settings.defaults.upload.text_destination = "stuck".into();
+    let uploaders = laqta_ports::fakes::FakeUploaders::default();
+    uploaders.destinations.lock().unwrap().push(Arc::new(Stuck));
+    let mut ports = ports(spawner.clone());
+    Arc::get_mut(&mut ports).unwrap().uploaders = Arc::new(uploaders);
+    let (mut tx, mut events) = async_broadcast::broadcast::<TaskEvent>(256);
+    tx.set_overflow(true);
+    let task = Task::new(ports, Arc::new(SettingsCell::new(settings.clone())), Arc::default(), tx);
+
+    task.submit(TaskJob::Upload { source: UploadSource::Text("hello".into()), settings: settings.task_settings(None) });
+    let mut jobs: Vec<_> = spawner.take_spawned().into_iter().map(Some).collect();
+    poll_pass(&mut jobs);
+    assert!(jobs[0].is_some(), "the upload is waiting for the host");
+    assert!(task.stop(TaskId(1)));
+    poll_pass(&mut jobs);
+
+    assert!(jobs[0].is_none());
+    let mut last = None;
+    while let Ok(event) = events.try_recv() {
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(TaskEvent::StatusChanged { status: laqta_ports::TaskStatus::Stopped, .. })), "{last:?}");
+}
+
+/// An editor that stays open.
+struct OpenEditor;
+
+impl laqta_ports::EditorHost for OpenEditor {
+    fn edit(&self, _: Bitmap) -> BoxFuture<'_, Result<Bitmap, laqta_ports::PortError>> {
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+/// Captures open in the editor don't hold up the next one.
+#[test]
+fn open_editors_hold_up_no_capture() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let settings = settings_in(tmp.path());
+        let mut ports = ports(spawner.clone());
+        Arc::get_mut(&mut ports).unwrap().editor = Arc::new(OpenEditor);
+        let (mut tx, _events) = async_broadcast::broadcast::<TaskEvent>(256);
+        tx.set_overflow(true);
+        let task = Task::new(ports, Arc::new(SettingsCell::new(settings.clone())), Arc::default(), tx);
+
+        let mut annotated = settings.clone();
+        annotated.defaults.after_capture |= AfterCaptureTasks::ANNOTATE_IMAGE;
+        task.submit(frames_job(&annotated));
+        task.submit(frames_job(&annotated));
+        task.submit(frames_job(&settings));
+        let mut jobs: Vec<_> = spawner.take_spawned().into_iter().map(Some).collect();
+        for _ in 0..20 {
+            poll_pass(&mut jobs);
+        }
+        assert_eq!(jobs.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false], "the third one ended");
     });
 }
 

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use laqta_domain::hosts::HostKind;
 use laqta_ports::{Destination, Prompt, Rng, Sharer, Shortener};
 
 use crate::catalog::catalog;
@@ -16,20 +17,21 @@ use crate::sxcu_destination::{SxcuDestination, SxcuSharer, SxcuShortener};
 pub struct Registry {
     prompt: Arc<dyn Prompt>,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     destinations: Vec<Arc<dyn Destination>>,
     shorteners: Vec<Arc<dyn Shortener>>,
     sharers: Vec<Arc<dyn Sharer>>,
 }
 
 impl Registry {
-    /// An empty registry. `prompt` and `rng` go to every `.sxcu` host that the registry builds.
-    pub fn new(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        Registry { prompt, rng, destinations: Vec::new(), shorteners: Vec::new(), sharers: Vec::new() }
+    /// An empty registry. `prompt`, `rng` and `now_unix` go to every `.sxcu` host that the registry builds.
+    pub fn new(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>, now_unix: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Registry { prompt, rng, now_unix, destinations: Vec::new(), shorteners: Vec::new(), sharers: Vec::new() }
     }
 
     /// A registry with every bundled `.sxcu` file and every sharer.
-    pub fn with_catalog(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        let mut registry = Registry::new(prompt, rng);
+    pub fn with_catalog(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>, now_unix: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        let mut registry = Registry::new(prompt, rng, now_unix);
         for (id, uploader) in catalog() {
             registry.add_uploader(id, uploader);
         }
@@ -55,6 +57,14 @@ impl Registry {
         }
     }
 
+    /// Takes out every host of the user's accounts, so `add_destination` and `add_shortener` can put back the ones
+    /// still set up. The bundled and custom `.sxcu` hosts stay.
+    pub fn remove_accounts(&mut self) {
+        let is_account = |id: &str| HostKind::ALL.iter().any(|kind| kind.id() == id);
+        self.destinations.retain(|entry| !is_account(entry.id()));
+        self.shorteners.retain(|entry| !is_account(entry.id()));
+    }
+
     pub fn add_sharer(&mut self, sharer: Arc<dyn Sharer>) {
         let id = sharer.id().to_owned();
         match self.sharers.iter().position(|known| known.id() == id.as_str()) {
@@ -66,22 +76,18 @@ impl Registry {
     /// Adds a user's `.sxcu` file (ShareX format, any version). Its id is `custom:<Name>`, and a file
     /// with the same name replaces the earlier one. Returns the id.
     pub fn add_custom(&mut self, json: &str) -> Result<String, SxcuError> {
-        let uploader = CustomUploader::parse(json)?;
-        // ShareX leaves `Name` out when it equals the request URL's host, and shows the host instead
-        // (`CustomUploaderItem.ToString`).
-        let name = match uploader.name.as_deref().map(str::trim) {
-            Some(name) if !name.is_empty() => name.to_owned(),
-            _ => url::Url::parse(&uploader.request_url)
-                .ok()
-                .and_then(|url| url.host_str().map(without_www))
-                .filter(|host| !host.is_empty())
-                .ok_or_else(|| SxcuError::Json("the file has no `Name` and no host in `RequestURL`".into()))?,
-        };
-        let id = format!("custom:{name}");
+        let (id, uploader) = named(json)?;
         if !self.add_uploader(id.clone(), uploader) {
             return Err(SxcuError::Unsupported("the file's DestinationType names no kind this app uploads to".into()));
         }
         Ok(id)
+    }
+
+    /// Takes out the user's `.sxcu` file with this id (see `add_custom`).
+    pub fn remove_custom(&mut self, id: &str) {
+        self.destinations.retain(|entry| entry.id() != id);
+        self.shorteners.retain(|entry| entry.id() != id);
+        self.sharers.retain(|entry| entry.id() != id);
     }
 
     /// Registers a `.sxcu` file as a destination (image, text or file kinds), as a shortener for
@@ -105,15 +111,33 @@ impl Registry {
             self.sharers.retain(|entry| entry.id() != id);
         }
         if file_host {
-            let destination = SxcuDestination::new(id.clone(), uploader.clone(), Arc::clone(&self.prompt), Arc::clone(&self.rng));
+            let destination = SxcuDestination::new(
+                id.clone(),
+                uploader.clone(),
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            );
             self.add_destination(Arc::new(destination));
         }
         if shortener {
-            let short = SxcuShortener::new(id.clone(), uploader.clone(), Arc::clone(&self.prompt), Arc::clone(&self.rng));
+            let short = SxcuShortener::new(
+                id.clone(),
+                uploader.clone(),
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            );
             self.add_shortener(Arc::new(short));
         }
         if sharer {
-            self.add_sharer(Arc::new(SxcuSharer::new(id, uploader, Arc::clone(&self.prompt), Arc::clone(&self.rng))));
+            self.add_sharer(Arc::new(SxcuSharer::new(
+                id,
+                uploader,
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            )));
         }
         true
     }
@@ -154,6 +178,26 @@ impl fmt::Debug for Registry {
             .field("sharers", &self.sharers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The id `add_custom` gives a `.sxcu` file.
+pub fn custom_id(json: &str) -> Result<String, SxcuError> {
+    named(json).map(|(id, _)| id)
+}
+
+fn named(json: &str) -> Result<(String, CustomUploader), SxcuError> {
+    let uploader = CustomUploader::parse(json)?;
+    // ShareX leaves `Name` out when it equals the request URL's host, and shows the host instead
+    // (`CustomUploaderItem.ToString`).
+    let name = match uploader.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => url::Url::parse(&crate::address::with_scheme(uploader.request_url.clone()))
+            .ok()
+            .and_then(|url| url.host_str().map(without_www))
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| SxcuError::Json("the file has no `Name` and no host in `RequestURL`".into()))?,
+    };
+    Ok((format!("custom:{name}"), uploader))
 }
 
 /// `custom:<Name>` ids as (id, Name).

@@ -34,12 +34,23 @@ impl SharedRegistry {
     }
 }
 
+/// A download's size isn't known before it starts, and a video takes more than the usual two minutes.
+const DOWNLOAD_TIMEOUT_SECS: u64 = 60 * 60;
+
 /// `https://x.y/a/b.png?q=1` → `b.png`; empty → `download`.
 pub fn file_name_from_url(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let last = path.rsplit('/').next().unwrap_or("");
-    let name = percent_encoding::percent_decode_str(last).decode_utf8_lossy().into_owned();
-    if name.is_empty() || name.contains("://") { "download".into() } else { name }
+    let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
+    // An encoded slash (`images%2Fcat.png`) is a folder too.
+    let name = decoded.rsplit(['/', '\\']).next().unwrap_or("");
+    if matches!(name, "" | "." | "..") || name.contains("://") { "download".into() } else { name.to_owned() }
+}
+
+/// `name` with the extension of the type the server named, for a URL that ends in none (`/photo/1234`).
+fn with_extension_of(name: String, mime: &str) -> String {
+    let Some(extension) = crate::media_types::download_extension(mime) else { return name };
+    if name.contains('.') { name } else { format!("{name}.{extension}") }
 }
 
 impl Uploaders for SharedRegistry {
@@ -64,14 +75,15 @@ impl Uploaders for SharedRegistry {
     fn download(&self, url: &str) -> BoxFuture<'_, Result<Downloaded, UploadError>> {
         let url = url.to_string();
         Box::pin(async move {
-            let resp = laqta_http::send(laqta_http::Request::new(laqta_http::Method::Get, url.clone()))
-                .await
-                .map_err(|e| UploadError::Network(e.to_string()))?;
+            let mut request = laqta_http::Request::new(laqta_http::Method::Get, url.clone());
+            request.timeout_secs = DOWNLOAD_TIMEOUT_SECS;
+            let resp = laqta_http::send(request).await.map_err(|e| UploadError::Network(e.to_string()))?;
             if !(200..300).contains(&resp.status) {
                 return Err(UploadError::Server { status: resp.status, body: resp.text() });
             }
             let mime = resp.header("content-type").unwrap_or("application/octet-stream").split(';').next().unwrap_or("").trim().to_string();
-            Ok((resp.body, file_name_from_url(&resp.url), mime))
+            let name = with_extension_of(file_name_from_url(&resp.url), &mime);
+            Ok((resp.body, name, mime))
         })
     }
 }
@@ -84,5 +96,14 @@ mod tests {
     fn names_from_urls() {
         assert_eq!(file_name_from_url("https://x.y/a/b%20c.png?q=1#f"), "b c.png");
         assert_eq!(file_name_from_url("https://x.y/"), "download");
+        assert_eq!(file_name_from_url("https://x.y/o/images%2Fcat.png?alt=media"), "cat.png");
+        assert_eq!(file_name_from_url("https://x.y/a%2F..%2F.."), "download");
+    }
+
+    #[test]
+    fn a_name_without_an_extension_takes_the_types() {
+        assert_eq!(with_extension_of("1234".into(), "image/jpeg"), "1234.jpg");
+        assert_eq!(with_extension_of("cat.png".into(), "image/jpeg"), "cat.png");
+        assert_eq!(with_extension_of("1234".into(), "text/html"), "1234");
     }
 }

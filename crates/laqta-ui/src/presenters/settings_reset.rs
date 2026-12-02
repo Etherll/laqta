@@ -86,7 +86,6 @@ pub fn changed(scope: Scope, draft: &Settings, defaults: &Settings) -> usize {
             + differ(&draft.tray_click, &defaults.tray_click)
             + differ(&draft.editor_hidden_tools, &defaults.editor_hidden_tools)
             + differ(&draft.history.max_items, &defaults.history.max_items)
-            + differ(&draft.defaults.beautify, &defaults.defaults.beautify)
             + differ(&draft.defaults.effect_preset, &defaults.defaults.effect_preset)
             + differ(&draft.defaults.screenshots_dir, &defaults.defaults.screenshots_dir)
             + draft
@@ -114,13 +113,17 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
     match scope {
         Scope::General => {
             draft.theme = defaults.theme;
+            draft.check_updates = defaults.check_updates;
             draft.language.clone_from(&defaults.language);
             draft.screenshots_dir.clone_from(&defaults.screenshots_dir);
             draft.history.enabled = defaults.history.enabled;
             d.general.clone_from(&f.general);
         }
         Scope::AfterCapture => d.after_capture = f.after_capture,
-        Scope::Image => d.image.clone_from(&f.image),
+        Scope::Image => {
+            d.image.clone_from(&f.image);
+            d.beautify.clone_from(&f.beautify);
+        }
         Scope::Naming => d.naming.clone_from(&f.naming),
         Scope::Capture => {
             let scrolling = d.capture.scrolling.clone();
@@ -162,7 +165,6 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
                 reset(page, draft, defaults);
             }
             let (d, f) = (&mut draft.defaults, &defaults.defaults);
-            d.beautify.clone_from(&f.beautify);
             d.effect_preset.clone_from(&f.effect_preset);
             d.screenshots_dir.clone_from(&f.screenshots_dir);
             draft.tray_click = defaults.tray_click;
@@ -229,6 +231,10 @@ pub struct InputTexts {
     pub thumb_h: String,
     pub delay: String,
     pub toast_ms: String,
+    pub toast_fade: String,
+    pub thumb_suffix: String,
+    pub magnifier_pixels: String,
+    pub min_size: String,
     pub custom_region: String,
     pub window_title: String,
     pub sound_capture: String,
@@ -236,6 +242,8 @@ pub struct InputTexts {
     pub sound_error: String,
     pub clipboard_format: String,
     pub retries: String,
+    /// Megabytes; empty when no file is asked about.
+    pub large_file: String,
     pub rec_fps: String,
     pub rec_gif_fps: String,
     pub rec_gif_max_width: String,
@@ -255,12 +263,24 @@ pub struct InputTexts {
     pub auto_count: String,
     /// Start delay, scroll delay, max frames, scroll amount, ignore top, ignore bottom.
     pub scroll: [String; 6],
+    /// Background and padding: padding, background, second background, corner radius, shadow size, shadow percent.
+    pub beautify: [String; 6],
     /// The analyzer's base URL, model and prompt.
     pub cloud: [String; 3],
 }
 
 fn path_text(p: &Option<std::path::PathBuf>) -> String {
     p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// Bytes as the whole megabytes a field shows, at least one.
+pub fn megabytes(bytes: u64) -> u64 {
+    (bytes / (1024 * 1024)).max(1)
+}
+
+/// A shadow's opacity as the whole percent its field shows.
+pub fn shadow_percent(opacity: f32) -> u32 {
+    (opacity.clamp(0.0, 1.0) * 100.0).round() as u32
 }
 
 impl InputTexts {
@@ -279,6 +299,10 @@ impl InputTexts {
             thumb_h: d.image.thumbnail_height.to_string(),
             delay: d.capture.delay_ms.to_string(),
             toast_ms: d.general.toast.duration_ms.to_string(),
+            toast_fade: d.general.toast.fade_ms.to_string(),
+            thumb_suffix: d.image.thumbnail_suffix.clone(),
+            magnifier_pixels: d.capture.region.magnifier_pixels.to_string(),
+            min_size: d.capture.region.min_size.to_string(),
             custom_region: d.capture.custom_region.map(|r| format!("{}, {}, {}, {}", r.x, r.y, r.width, r.height)).unwrap_or_default(),
             window_title: d.capture.custom_window_title.clone(),
             sound_capture: path_text(&d.general.custom_capture_sound),
@@ -286,6 +310,18 @@ impl InputTexts {
             sound_error: path_text(&d.general.custom_error_sound),
             clipboard_format: d.upload.clipboard_format.clone(),
             retries: d.upload.retries.to_string(),
+            large_file: match d.upload.large_file_warning_bytes {
+                0 => String::new(),
+                bytes => megabytes(bytes).to_string(),
+            },
+            beautify: [
+                d.beautify.padding.to_string(),
+                d.beautify.background.to_hex(),
+                d.beautify.background_end.map(|c| c.to_hex()).unwrap_or_default(),
+                d.beautify.corner_radius.to_string(),
+                d.beautify.shadow_size.to_string(),
+                shadow_percent(d.beautify.shadow_opacity).to_string(),
+            ],
             rec_fps: d.recording.fps.to_string(),
             rec_gif_fps: d.recording.gif_fps.to_string(),
             rec_gif_max_width: d.recording.gif_max_width.to_string(),
@@ -323,6 +359,27 @@ pub fn text_changed(current: &str, default: &str) -> bool {
 
 /// Leaf values that differ between two serializable values (1 for a changed scalar, or a list that
 /// changed length).
+/// Whether `draft` holds an edit that is not saved: something other than what the window `opened`
+/// with, and other than what is `live` (the choices that save at once).
+pub fn unsaved(draft: &Settings, opened: &Settings, live: &Settings) -> bool {
+    match [draft, opened, live].map(serde_json::to_value) {
+        [Ok(draft), Ok(opened), Ok(live)] => edited(&draft, &opened, &live),
+        _ => false,
+    }
+}
+
+fn edited(draft: &serde_json::Value, opened: &serde_json::Value, live: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (draft, opened, live) {
+        (Value::Object(d), Value::Object(o), Value::Object(l)) => {
+            let null = Value::Null;
+            let keys: std::collections::BTreeSet<&String> = d.keys().chain(o.keys()).collect();
+            keys.into_iter().any(|k| edited(d.get(k).unwrap_or(&null), o.get(k).unwrap_or(&null), l.get(k).unwrap_or(&null)))
+        }
+        _ => draft != opened && draft != live,
+    }
+}
+
 fn differ<T: Serialize>(a: &T, b: &T) -> usize {
     match (serde_json::to_value(a), serde_json::to_value(b)) {
         (Ok(a), Ok(b)) => leaves(&a, &b),
@@ -349,6 +406,18 @@ mod tests {
     use super::*;
     use laqta_domain::hotkey::KeyChord;
     use laqta_domain::settings::Theme;
+
+    #[test]
+    fn only_what_is_neither_opened_nor_live_is_unsaved() {
+        let opened = defaults();
+        let mut live = opened.clone();
+        live.theme = if opened.theme == Theme::Dark { Theme::Light } else { Theme::Dark };
+        assert!(!unsaved(&opened, &opened, &live), "another window's change is no edit");
+        let mut draft = live.clone();
+        assert!(!unsaved(&draft, &opened, &live), "the theme saves at once");
+        draft.history.enabled = !opened.history.enabled;
+        assert!(unsaved(&draft, &opened, &live));
+    }
 
     fn defaults() -> Settings {
         Settings::default_for("/home/u/Pictures".into())

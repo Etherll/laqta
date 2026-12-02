@@ -25,7 +25,7 @@ use laqta_domain::{Bitmap, Frame};
 use laqta_ports::{AppError, BoxFuture, Spawner, TaskEvent, TaskId, TaskStatus};
 
 use crate::dispatcher::{Ports, SettingsCell};
-use status::{Jobs, Queue, Reporter, Stop};
+use status::{Jobs, Queue, Reporter, Slot, Stop};
 
 /// Capture jobs that may run at once. Further jobs wait in `InQueue`.
 const CAPTURE_SLOTS: usize = 2;
@@ -85,7 +85,7 @@ struct Context {
     reporter: Reporter,
     /// The save slots: choosing a name and writing happen one at a time.
     saves: Arc<Queue>,
-    /// The value of `%i` for the next saved file. Starts at 1 and advances once per file written.
+    /// The value of `%i` for the next saved file. Starts at 1, or where the last run ended, and advances once per file written.
     counter: Arc<AtomicU64>,
     effects: Arc<crate::effects::EffectRunner>,
 }
@@ -122,6 +122,14 @@ impl Task {
         }
     }
 
+    pub(crate) fn name_counter(&self) -> u64 {
+        self.counter.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_name_counter(&self, next: u64) {
+        self.counter.store(next, Ordering::SeqCst);
+    }
+
     /// A new task id, for a recording (its events carry the id, but it is not a Task job).
     pub(crate) fn next_id(&self) -> TaskId {
         TaskId(self.next_id.fetch_add(1, Ordering::Relaxed))
@@ -154,7 +162,7 @@ impl Task {
     }
 
     /// Stops a job. A queued job is reported `Stopped` now and never runs. A running job stops at its next
-    /// checkpoint and keeps any file it has already saved, unless the job has `DELETE_FILE`. False when the job is unknown or has finished.
+    /// checkpoint, an upload at once, and keeps any file it has already saved, unless the job has `DELETE_FILE`. False when the job is unknown or has finished.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stop(&self, id: TaskId) -> bool {
         match self.jobs.request_stop(id) {
@@ -210,20 +218,23 @@ impl Task {
             if !jobs.contains(id) {
                 return;
             }
-            // The slot is taken and released outside the guarded body (ADR 020). Upload jobs take a slot too.
-            let _slot = capture_slots.acquire().await;
+            // The slot is taken and released outside the guarded body (ADR 020); only `Slot::lend` gives it up and takes
+            // it again inside, and its permit frees itself on a panic. Upload jobs take a slot too.
+            let slot = Arc::new(Slot::take(capture_slots).await);
+            let held = Arc::clone(&slot);
             let Some(stop) = jobs.start(id) else { return };
             let reporter = cx.reporter.clone();
             let body = async move {
                 match job {
-                    TaskJob::Capture { image, settings, info } => run::capture(cx, id, image, settings, info, stop).await,
-                    TaskJob::Upload { source, settings } => upload::run(cx, id, source, settings, stop).await,
+                    TaskJob::Capture { image, settings, info } => run::capture(cx, id, image, settings, info, stop, held).await,
+                    TaskJob::Upload { source, settings } => upload::run(cx, id, source, settings, stop, held).await,
                 }
             };
             if let Err(payload) = AssertUnwindSafe(body).catch_unwind().await {
                 reporter.fail(id, AppError::Panic(panic_message(&*payload)));
             }
             jobs.finish(id);
+            drop(slot);
         })
     }
 }

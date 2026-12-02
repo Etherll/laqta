@@ -9,11 +9,13 @@ mod encoders;
 mod locate;
 mod media;
 mod process;
+mod recover;
 
 pub use download::{can_download_ffmpeg, download_ffmpeg};
-pub use locate::{FfmpegPaths, find_ffmpeg};
+pub use locate::{FfmpegPaths, find_ffmpeg, leads_to_ffmpeg};
 pub use media::FfmpegMedia;
 pub use process::FfmpegRecorder;
+pub use recover::{orphans, recover, sessions_written};
 
 use std::path::Path;
 use std::process::Command;

@@ -12,18 +12,22 @@ use gpui::{
     div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Icon, Root, Sizable as _};
 use laqta_domain::color::Rgba;
+use laqta_domain::effects::Effect;
 use laqta_domain::{Bitmap, PixelFormat};
 use laqta_photo::{
-    BlendMode, Brush, BrushTool, Command, Direction, Fill, FrameLayer, Layer, LayerId, LayerKind, LayerStyle, PhotoEditor, SelectOp,
+    BlendMode, Brush, BrushTool, Command, Direction, Fill, FrameLayer, Layer, LayerId, LayerKind, LayerStyle, Mask, PhotoEditor, SelectOp,
     SelectShape, Shadow, Shape, ShapeKind, StrokePosition, TextLayer, inpaint_fallback,
 };
 use smallvec::SmallVec;
 
 use crate::assets::IconName;
+use crate::presenters::editor_toolbar::{redo_reason, undo_reason};
+use crate::presenters::effect_params::{self as params, Field, FieldKind, FieldValue};
 use crate::presenters::photo_interaction::PhotoInteraction;
 use crate::presenters::render_gate::ComputeFn;
 use crate::runtime::UiState;
@@ -40,6 +44,13 @@ fn head(window: &Window) -> f32 {
     crate::chrome::title_bar_height(window) + TOP_H
 }
 const PAD: f32 = 12.0;
+use crate::presenters::editor_toolbar::{MAX_ZOOM, MIN_ZOOM};
+use crate::presenters::viewport::{Frame, Limits, Viewport};
+/// A picture is never drawn smaller than this, however large it is.
+const SMALLEST: f32 = 0.05;
+const LIMITS: Limits = Limits { smallest: SMALLEST, least: MIN_ZOOM, most: MAX_ZOOM };
+/// How far one notch of the wheel moves the view.
+const SCROLL_LINE: f32 = 40.0;
 
 /// A blend mode's name as image editors show it.
 fn blend_name(b: BlendMode) -> &'static str {
@@ -86,6 +97,7 @@ const BLENDS: [BlendMode; 16] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
+    Move,
     Brush,
     Eraser,
     /// Alt-click sets the source; then paint.
@@ -98,9 +110,10 @@ enum Tool {
     Wand,
 }
 
-/// The tool rail, in groups: painting, retouching, selecting. Each tool has an icon and a name for
+/// The tool rail, in groups: moving, painting, retouching, selecting. Each tool has an icon and a name for
 /// its tooltip.
-const TOOLS: [&[(Tool, IconName, &str)]; 3] = [
+const TOOLS: [&[(Tool, IconName, &str)]; 4] = [
+    &[(Tool::Move, IconName::MousePointer2, "Move the layer")],
     &[
         (Tool::Brush, IconName::PenLine, "Brush"),
         (Tool::Eraser, IconName::Eraser, "Eraser"),
@@ -122,14 +135,18 @@ pub(crate) fn open(image: Option<Bitmap>, path: Option<PathBuf>, cx: &mut App) {
     if image.is_none()
         && let Some(p) = path.clone()
     {
-        // Read and decode the file off the GPUI thread; a file that doesn't decode opens a blank canvas.
+        // Read and decode the file off the GPUI thread. One that doesn't decode opens nothing: Save would write a
+        // blank canvas over it.
         let app = cx.global::<UiState>().services.app.clone();
         cx.spawn(async move |cx| {
             let decoded = app.decode_file(p.clone()).await;
-            if let Err(e) = &decoded {
-                tracing::warn!(path = %p.display(), "photo editor: cannot open the image: {e}");
-            }
-            cx.update(|cx| open(Some(decoded.unwrap_or_else(|_| blank(1280, 800))), Some(p), cx));
+            cx.update(|cx| match decoded {
+                Ok(image) => open(Some(image), Some(p), cx),
+                Err(e) => {
+                    tracing::warn!(path = %p.display(), "photo editor: cannot open the image: {e}");
+                    crate::toast::cannot_open(&p, &e, cx);
+                }
+            });
         })
         .detach();
         return;
@@ -168,6 +185,13 @@ fn to_render_image(b: &Bitmap) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(SmallVec::<[image::Frame; 1]>::from_elem(image::Frame::new(buffer), 1))))
 }
 
+/// Darkens what `selection` leaves out, as the region overlay does.
+fn shade_outside(selection: &Mask) -> Option<Arc<RenderImage>> {
+    let bytes = selection.data().iter().flat_map(|&v| [0, 0, 0, (255 - v) / 2]).collect();
+    let buffer = image::RgbaImage::from_raw(selection.width(), selection.height(), bytes)?;
+    Some(Arc::new(RenderImage::new(SmallVec::<[image::Frame; 1]>::from_elem(image::Frame::new(buffer), 1))))
+}
+
 fn parse_hex(s: &str) -> Option<Rgba> {
     let h = s.trim().trim_start_matches('#');
     if h.len() != 6 {
@@ -177,10 +201,22 @@ fn parse_hex(s: &str) -> Option<Rgba> {
     Some(Rgba::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
+/// A stroke or shape under way: its points and width in document pixels, and its colour.
+type Outline = (Vec<(f32, f32)>, f32, gpui::Hsla);
+
+/// The controls of an adjustment layer.
+struct Adjusting {
+    layer: LayerId,
+    effect: Effect,
+    fields: Vec<(Field, Option<Entity<InputState>>)>,
+    _subs: Vec<gpui::Subscription>,
+}
+
 /// One queued engine edit: runs under the engine lock on the compute pool.
 type Edit = Box<dyn FnOnce(&mut PhotoEditor) -> Result<(), String> + Send>;
 
 struct PhotoWindow {
+    focus: gpui::FocusHandle,
     /// Commands, view cache and render gating (GPUI-free, tested in the presenter).
     interaction: PhotoInteraction,
     compute: ComputeFn,
@@ -189,9 +225,13 @@ struct PhotoWindow {
     /// The render gate asked for a render while a command held the engine.
     render_deferred: bool,
     picture: Option<Arc<RenderImage>>,
+    /// A shade over what is not selected, at the document's size.
+    shade: Option<Arc<RenderImage>>,
     /// Where the canvas area was laid out last frame, in window coordinates (the same space as
     /// mouse events). The window can sit inside a frame inset, so this is measured, not derived.
     canvas_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    /// The user's zoom over the fit, and how far the view is moved over a picture larger than its area.
+    view: Viewport,
     size: (u32, u32),
     path: Option<PathBuf>,
     tool: Tool,
@@ -206,13 +246,17 @@ struct PhotoWindow {
     text: Entity<InputState>,
     /// Which adjustment "+ Adjustment" adds (an index into `Adjust::defaults()`).
     adjustment: usize,
+    /// The controls of the active adjustment layer, for the effect they show.
+    adjust: Option<Adjusting>,
     flash: crate::flash::Flash,
     /// The failure shown is an edit's: the next edit that works takes it away. Any other failure
     /// (a save, say) stays until the user dismisses it.
     edit_failed: bool,
+    /// The adjustment field being typed in, while its keys go to one undo step.
+    typing: Option<(LayerId, usize)>,
     busy: bool,
-    /// The document revision the file on disk holds.
-    saved_revision: u64,
+    /// The edits the file on disk holds.
+    saved_edits: u64,
     /// The window closes once the save it asked for lands (the unsaved-edits prompt's Save).
     close_after_save: bool,
 }
@@ -256,14 +300,19 @@ impl PhotoWindow {
         let size = (image.width(), image.height());
         let editor = PhotoEditor::from_bitmap(image).with_fonts(services.fonts.clone());
         let compute = crate::editor_window::compute_fn(services.spawner.clone());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut input = |v: &str, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).default_value(v.to_owned()));
         let mut this = PhotoWindow {
+            focus,
             interaction: PhotoInteraction::new(editor, compute.clone()),
             compute,
             queue: std::collections::VecDeque::new(),
             render_deferred: false,
             picture: None,
+            shade: None,
             canvas_bounds: Default::default(),
+            view: Viewport::default(),
             size,
             path,
             tool: Tool::Brush,
@@ -275,10 +324,12 @@ impl PhotoWindow {
             tolerance: input("32", cx),
             text: input("Text", cx),
             adjustment: 0,
+            adjust: None,
             flash: Default::default(),
             edit_failed: false,
+            typing: None,
             busy: false,
-            saved_revision: 0,
+            saved_edits: 0,
             close_after_save: false,
         };
         crate::close_guard::install(Self::close_guard, window, cx);
@@ -302,6 +353,8 @@ impl PhotoWindow {
     /// Queues an engine edit. Edits run one at a time on the compute pool; the UI thread never
     /// waits for them.
     fn edit(&mut self, f: impl FnOnce(&mut PhotoEditor) -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        // Any other edit, undo included, ends the typing that went to one step.
+        self.typing = None;
         self.queue.push_back(Box::new(f));
         self.next_edit(cx);
     }
@@ -348,6 +401,7 @@ impl PhotoWindow {
             return;
         }
         let render = self.interaction.render();
+        let selection = self.doc_read(|d| d.selection.clone()).flatten();
         let compute = self.compute.clone();
         cx.spawn(async move |this, cx| {
             let bitmap = render.await;
@@ -356,8 +410,13 @@ impl PhotoWindow {
                 Some(b) => crate::presenters::render_gate::compute(&compute, move || to_render_image(&b)).await.flatten(),
                 None => None,
             };
+            let shade = match selection {
+                Some(mask) => crate::presenters::render_gate::compute(&compute, move || shade_outside(&mask)).await.flatten(),
+                None => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if let (Some(p), Some(size)) = (picture, size) {
+                    this.shade = shade;
                     this.picture = Some(p);
                     this.size = size;
                 }
@@ -372,6 +431,44 @@ impl PhotoWindow {
 
     fn exec(&mut self, cmd: Command, cx: &mut Context<Self>) {
         self.edit(move |e| e.execute(cmd).map_err(|e| e.to_string()), cx);
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        self.edit(
+            |e| {
+                e.undo();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        self.edit(
+            |e| {
+                e.redo();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    /// A shortcut, when no field has the keyboard.
+    fn key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let m = ev.keystroke.modifiers;
+        let command = m.control || m.platform;
+        match (command, ev.keystroke.key.as_str()) {
+            (true, "z") if !m.shift => self.undo(cx),
+            (true, "z" | "y") => self.redo(cx),
+            (true, "s") => self.save(m.shift, window.window_handle(), cx),
+            (true, "a") => self.exec(Command::Select { shape: SelectShape::All, op: SelectOp::Replace }, cx),
+            (true, "d") => self.exec(Command::Deselect, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn active(&self) -> Option<LayerId> {
@@ -398,8 +495,9 @@ impl PhotoWindow {
         ((f32::from(pos.x) - ox) / z, (f32::from(pos.y) - oy) / z)
     }
 
-    fn layout(&self, window: &Window) -> (f32, f32, f32) {
-        let (left, top, area_w, area_h) = match self.canvas_bounds.get() {
+    /// The canvas area's origin in the window and the room in it. Before the first frame, an estimate.
+    fn area(&self, window: &Window) -> (f32, f32, f32, f32) {
+        let (left, top, w, h) = match self.canvas_bounds.get() {
             Some(b) => (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)),
             None => {
                 let vp = window.viewport_size();
@@ -407,12 +505,36 @@ impl PhotoWindow {
                 (TOOLS_W, head, f32::from(vp.width) - TOOLS_W - PANEL_W, f32::from(vp.height) - head - FOOT_H)
             }
         };
-        let avail_w = (area_w - 2.0 * PAD).max(1.0);
-        let avail_h = (area_h - 2.0 * PAD).max(1.0);
-        let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
-        let z = (avail_w / w).min(avail_h / h).clamp(0.05, 1.0);
-        // Centred in the canvas area.
-        (left + PAD + (avail_w - w * z) / 2.0, top + PAD + (avail_h - h * z) / 2.0, z)
+        (left + PAD, top + PAD, (w - 2.0 * PAD).max(1.0), (h - 2.0 * PAD).max(1.0))
+    }
+
+    /// The room the picture is shown in, and its size.
+    fn frame(&self, window: &Window) -> Frame {
+        let (left, top, width, height) = self.area(window);
+        Frame { left, top, width, height, picture: self.size }
+    }
+
+    /// Where the picture starts in the window, and the zoom: fit to the area, times the user's zoom.
+    fn layout(&self, window: &Window) -> (f32, f32, f32) {
+        self.view.layout(self.frame(window), LIMITS)
+    }
+
+    /// The smallest zoom: the view's limit, or what shows the whole of a larger picture.
+    fn least(&self, window: &Window) -> f32 {
+        Viewport::least(self.frame(window), LIMITS)
+    }
+
+    /// Zooms to `z`, keeping what is at `at` (the area's middle when `None`) in its place.
+    fn zoom_to(&mut self, z: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let at = at.map(|at| (f32::from(at.x), f32::from(at.y)));
+        self.view.zoom_to(z, at, self.frame(window), LIMITS);
+        cx.notify();
+    }
+
+    /// Moves the view by `by`, as far as the picture goes.
+    fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.view.scroll((f32::from(by.x), f32::from(by.y)), self.frame(window), LIMITS);
+        cx.notify();
     }
 
     fn in_canvas(&self, pos: gpui::Point<Pixels>, window: &Window) -> bool {
@@ -426,6 +548,36 @@ impl PhotoWindow {
         }
     }
 
+    /// What the pointer is drawing, before its release does it.
+    fn drag_outline(&self, info: gpui::Hsla, cx: &App) -> Option<Outline> {
+        let (&a, &b) = (self.drag.first()?, self.drag.last()?);
+        if self.drag.len() < 2 {
+            return None;
+        }
+        let brush = self.brush(cx);
+        let points = match self.tool {
+            Tool::Bucket | Tool::Wand => return None,
+            Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal => self.drag.clone(),
+            Tool::Move => vec![a, b],
+            Tool::Lasso => self.drag.iter().copied().chain([a]).collect(),
+            Tool::SelectRect => vec![a, (b.0, a.1), b, (a.0, b.1), a],
+            Tool::SelectEllipse => {
+                let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let (rx, ry) = ((a.0 - b.0) / 2.0, (a.1 - b.1) / 2.0);
+                (0..=64).map(|i| (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (cx + rx * c, cy + ry * s)).collect()
+            }
+        };
+        Some(match self.tool {
+            Tool::Brush => {
+                let c = brush.color;
+                let color = gpui::Rgba { r: c.r as f32 / 255.0, g: c.g as f32 / 255.0, b: c.b as f32 / 255.0, a: brush.opacity };
+                (points, brush.size, color.into())
+            }
+            Tool::Eraser | Tool::Clone | Tool::Heal => (points, brush.size, info.opacity(0.4)),
+            _ => (points, 0.0, info),
+        })
+    }
+
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
         let path = std::mem::take(&mut self.drag);
         let Some(&first) = path.first() else { return };
@@ -435,6 +587,22 @@ impl PhotoWindow {
         let tol: u8 = self.val(&self.tolerance, cx).parse().unwrap_or(32);
         let rect = |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
         let cmd = match self.tool {
+            Tool::Move => {
+                let Some(layer) = layer else {
+                    self.say("Select a layer to move.".into(), cx);
+                    return cx.notify();
+                };
+                let by = ((last.0 - first.0).round() as i32, (last.1 - first.1).round() as i32);
+                if by != (0, 0) {
+                    // Read when its turn comes: an edit before it may move the layer too.
+                    let moved = move |e: &mut PhotoEditor| {
+                        let at = e.document().layer(layer).map_or((0, 0), |l| l.offset);
+                        e.execute(Command::SetOffset { layer, offset: (at.0 + by.0, at.1 + by.1) }).map_err(|e| e.to_string())
+                    };
+                    self.edit(moved, cx);
+                }
+                return cx.notify();
+            }
             Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal => {
                 let Some(layer) = layer else {
                     self.say("Select a raster layer to paint on.".into(), cx);
@@ -451,11 +619,22 @@ impl PhotoWindow {
                     self.say("Alt-click to set the source first.".into(), cx);
                     return cx.notify();
                 }
-                Command::Paint { layer, path, brush, tool }
+                let paint = move |e: &mut PhotoEditor| {
+                    let (x, y) = e.document().origin(layer).unwrap_or_default();
+                    let path = path.into_iter().map(|p| (p.0 - x as f32, p.1 - y as f32)).collect();
+                    e.execute(Command::Paint { layer, path, brush, tool }).map_err(|e| e.to_string())
+                };
+                return self.edit(paint, cx);
             }
             Tool::Bucket => {
                 let Some(layer) = layer else { return };
-                Command::FloodFill { layer, x: first.0 as i32, y: first.1 as i32, tolerance: tol, color: brush.color, contiguous: true }
+                let fill = move |e: &mut PhotoEditor| {
+                    let (x, y) = e.document().origin(layer).unwrap_or_default();
+                    let (x, y) = (first.0 as i32 - x, first.1 as i32 - y);
+                    let fill = Command::FloodFill { layer, x, y, tolerance: tol, color: brush.color, contiguous: true };
+                    e.execute(fill).map_err(|e| e.to_string())
+                };
+                return self.edit(fill, cx);
             }
             Tool::SelectRect => {
                 let (x, y, width, height) = rect(first, last);
@@ -482,22 +661,21 @@ impl PhotoWindow {
             let editor = self.editor();
             let Ok(e) = editor.try_lock() else { return };
             let doc = e.document();
-            let Some(sel) = doc.selection.clone() else {
+            let Some(LayerKind::Raster(b)) = doc.layer(layer).map(|l| &l.kind) else {
+                self.say("Inpainting works on a raster layer.".into(), cx);
+                return cx.notify();
+            };
+            let Some(sel) = doc.selection_on(layer, b.width(), b.height()) else {
                 self.say("Select the area to fill first.".into(), cx);
                 return cx.notify();
             };
-            match doc.layer(layer).map(|l| &l.kind) {
-                Some(LayerKind::Raster(b)) => (b.clone(), sel),
-                _ => {
-                    self.say("Inpainting works on a raster layer.".into(), cx);
-                    return cx.notify();
-                }
-            }
+            (b.clone(), sel)
         };
-        if bitmap.width() != mask.width() || bitmap.height() != mask.height() {
-            self.say("Inpainting needs a layer the size of the canvas.".into(), cx);
+        if mask.data().iter().all(|&m| m == 0) {
+            self.say("The selection is outside the layer.".into(), cx);
             return cx.notify();
         }
+        let source = bitmap.clone();
         let app = cx.global::<UiState>().services.app.clone();
         let compute = self.compute.clone();
         self.busy = true;
@@ -521,7 +699,15 @@ impl PhotoWindow {
                 this.busy = false;
                 match r {
                     Ok((bitmap, fallback)) => {
-                        this.exec(Command::InpaintResult { layer, bitmap }, cx);
+                        let fill = move |e: &mut PhotoEditor| {
+                            // The result holds the whole layer: it would undo a stroke made meanwhile.
+                            let same = matches!(e.document().layer(layer).map(|l| &l.kind), Some(LayerKind::Raster(b)) if b.pixels() == source.pixels());
+                            if !same {
+                                return Err("The layer changed while it was filled. Try again.".to_owned());
+                            }
+                            e.execute(Command::InpaintResult { layer, bitmap }).map_err(|e| e.to_string())
+                        };
+                        this.edit(fill, cx);
                         this.done(
                             if fallback { "Filled with the classic method (no model).".into() } else { "Filled with the model.".into() },
                             cx,
@@ -564,6 +750,87 @@ impl PhotoWindow {
         );
     }
 
+    /// Follows the active layer, and undo: the controls always show what the document holds. Not while an edit
+    /// runs, when the document is older than what was typed.
+    fn follow_adjustment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interaction.idle() || !self.queue.is_empty() {
+            return;
+        }
+        let active = match self.active_layer().map(|l| (l.id, l.kind)) {
+            Some((id, LayerKind::Adjustment(effect))) => Some((id, effect)),
+            _ => None,
+        };
+        if self.adjust.as_ref().map(|a| (a.layer, &a.effect)) == active.as_ref().map(|(id, effect)| (*id, effect)) {
+            return;
+        }
+        self.adjust = active.map(|(layer, effect)| {
+            let mut subs = Vec::new();
+            let fields = params::form(&effect).fields.into_iter().enumerate().map(|(i, field)| {
+                let FieldKind::Number { value, integer, step } = field.kind else { return (field, None) };
+                let shown = crate::effects_window::fmt_number(value, integer);
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(shown).step(step));
+                subs.push(cx.subscribe(&input, move |this: &mut Self, input, ev: &InputEvent, cx| match ev {
+                    InputEvent::Change => {
+                        if let Ok(v) = input.read(cx).value().trim().parse() {
+                            this.set_adjustment(i, FieldValue::Number(v), cx);
+                        }
+                    }
+                    // Leaving the field, or Enter, ends the value: the next one typed is its own undo step.
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => this.typing = None,
+                    InputEvent::Focus => {}
+                }));
+                (field, Some(input))
+            });
+            let fields = fields.collect();
+            Adjusting { layer, effect, fields, _subs: subs }
+        });
+    }
+
+    fn set_adjustment(&mut self, field: usize, value: FieldValue, cx: &mut Context<Self>) {
+        let field_index = field;
+        let typed = matches!(value, FieldValue::Number(_));
+        let Some(adjust) = &mut self.adjust else { return };
+        let Some((field, _)) = adjust.fields.get(field) else { return };
+        let Some(effect) = params::set(&adjust.effect, &field.path, value).filter(|effect| *effect != adjust.effect) else { return };
+        adjust.effect = effect.clone();
+        let layer = adjust.layer;
+        let cmd = Command::SetKind { layer, kind: LayerKind::Adjustment(effect) };
+        if !typed {
+            self.exec(cmd, cx);
+            return;
+        }
+        // The keys of one typed value are one undo step.
+        let merge = self.typing == Some((layer, field_index));
+        self.edit(move |e| e.execute_typed(cmd, merge).map_err(|e| e.to_string()), cx);
+        self.typing = Some((layer, field_index));
+    }
+
+    /// The controls of the active adjustment layer.
+    fn adjustment_controls(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let adjust = self.adjust.as_ref().filter(|a| !a.fields.is_empty())?;
+        let form = params::form(&adjust.effect);
+        let mut rows = div().flex().flex_col().gap(crate::theme::space::S2);
+        for (i, ((_, input), now)) in adjust.fields.iter().zip(form.fields).enumerate() {
+            let control = match (&now.kind, input) {
+                (FieldKind::Number { .. }, Some(input)) => NumberInput::new(input).small().w_full().into_any_element(),
+                (FieldKind::Toggle(on), _) => Switch::new(("adjust", i))
+                    .checked(*on)
+                    .on_click(cx.listener(move |this, v: &bool, _, cx| this.set_adjustment(i, FieldValue::Bool(*v), cx)))
+                    .into_any_element(),
+                _ => continue,
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::theme::space::S2)
+                    .child(div().flex_1().min_w_0().truncate().text_size(crate::theme::text::SMALL).child(now.label))
+                    .child(div().w(px(120.)).flex_none().flex().justify_end().child(control)),
+            );
+        }
+        Some(rows)
+    }
+
     fn toggle_style(&mut self, which: &str, cx: &mut Context<Self>) {
         let Some(layer) = self.active_layer() else { return };
         let color = parse_hex(&self.val(&self.color, cx)).unwrap_or(Rgba::BLACK);
@@ -592,7 +859,7 @@ impl PhotoWindow {
     fn close_guard() -> crate::close_guard::Guard<Self> {
         crate::close_guard::Guard {
             // Edits still queued or running count as unsaved too.
-            dirty: |this| this.interaction.view().revision != this.saved_revision || !this.queue.is_empty() || !this.interaction.idle(),
+            dirty: |this, _| this.interaction.view().edits != this.saved_edits || !this.queue.is_empty() || !this.interaction.idle(),
             message: |_| "Save changes to this image?",
             detail: |_| "Your edits are lost if you don't save them.",
             keep: |_| "Save",
@@ -605,30 +872,28 @@ impl PhotoWindow {
 
     fn save(&mut self, ask: bool, handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         let services = cx.global::<UiState>().services.clone();
-        let format = services.app.settings().defaults.image.format;
-        let opts = laqta_imaging::EncodeOptions { format, jpeg_quality: 90 };
+        let image_settings = services.app.settings().defaults.image.clone();
         // The flatten takes its turn in the edit queue, so the file holds every edit made before Save.
         let (flat, flattened) = futures_channel::oneshot::channel();
         self.edit(
             move |editor| {
-                let _ = flat.send((editor.flatten(), editor.revision()));
+                let _ = flat.send((editor.flatten(), editor.edits()));
                 Ok(())
             },
             cx,
         );
-        // The revision the file will hold, read in the same queue turn as the flatten.
-        let (rev_tx, saved) = futures_channel::oneshot::channel();
+        // The edits the file will hold, read in the same queue turn as the flatten.
+        let (edits_tx, saved) = futures_channel::oneshot::channel();
         let flattened: laqta_ports::BoxFuture<'static, Option<Bitmap>> = Box::pin(async move {
-            let (bitmap, revision) = flattened.await.ok()?;
-            let _ = rev_tx.send(revision);
+            let (bitmap, edits) = flattened.await.ok()?;
+            let _ = edits_tx.send(edits);
             Some(bitmap)
         });
-        let encoded = crate::presenters::output::encode(self.compute.clone(), services.codecs.clone(), flattened, opts);
+        let pool = self.compute.clone();
         let dir = services.app.settings().screenshots_dir.clone();
         let current = self.path.clone();
-        let ext = format.extension();
+        let ext = image_settings.format.extension();
         let task = cx.background_spawn(async move {
-            let bytes = encoded.await?;
             let target = match (ask, current) {
                 (false, Some(p)) => Some(p),
                 _ => rfd::AsyncFileDialog::new()
@@ -639,20 +904,26 @@ impl PhotoWindow {
                     .map(|f| f.path().to_path_buf()),
             };
             match target {
-                Some(p) => crate::presenters::output::write_file(&p, &bytes).map(|()| Some(p)),
+                Some(p) => {
+                    let opts = crate::presenters::output::options_for(&p, &image_settings);
+                    let bytes = crate::presenters::output::encode(pool, services.codecs.clone(), flattened, opts).await?;
+                    crate::runtime::blocking(&services.spawner, move || crate::presenters::output::write_file(&p, &bytes).map(|()| Some(p)))
+                        .await
+                }
                 None => Ok(None),
             }
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
-            let revision = saved.await.ok();
+            let edits = saved.await.ok();
             let _ = this.update(cx, |this, cx| {
                 let close = std::mem::take(&mut this.close_after_save) && matches!(r, Ok(Some(_)));
                 match r {
                     Ok(Some(p)) => {
-                        if let Some(revision) = revision {
-                            this.saved_revision = revision;
+                        if let Some(edits) = edits {
+                            this.saved_edits = edits;
                         }
+                        crate::thumbnails::forget(&p, cx);
                         this.done(format!("Saved {}", p.display()), cx);
                         this.path = Some(p);
                     }
@@ -660,7 +931,7 @@ impl PhotoWindow {
                     Err(e) => this.fail(crate::presenters::notice::failure_line("Couldn't save", &e.to_string()), cx),
                 }
                 // An edit made while the file was written is not in it, so it keeps the window open.
-                if close && !(Self::close_guard().dirty)(this) {
+                if close && !(Self::close_guard().dirty)(this, cx) {
                     crate::close_guard::close(handle, cx);
                 }
                 cx.notify();
@@ -870,10 +1141,22 @@ impl PhotoWindow {
             on_layer("Toggle stroke", |t, _, cx| t.toggle_style("stroke", cx)),
             on_layer("Mask from selection", mask_from_selection),
         ];
+        let on_selection = |label: &'static str, command: fn() -> Command| {
+            item(
+                label.into(),
+                std::rc::Rc::new(move |this, cx| {
+                    if selection {
+                        this.exec(command(), cx);
+                    } else {
+                        this.say("Select an area first.".into(), cx);
+                    }
+                }),
+            )
+        };
         let refine = vec![
-            item("Feather by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Feather { radius: 4.0 }, cx))),
-            item("Grow by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Grow { radius: 4 }, cx))),
-            item("Shrink by 4 px".into(), std::rc::Rc::new(|this, cx| this.exec(Command::Shrink { radius: 4 }, cx))),
+            on_selection("Feather by 4 px", || Command::Feather { radius: 4.0 }),
+            on_selection("Grow by 4 px", || Command::Grow { radius: 4 }),
+            on_selection("Shrink by 4 px", || Command::Shrink { radius: 4 }),
         ];
         let heading = |label: &'static str| {
             div()
@@ -896,7 +1179,8 @@ impl PhotoWindow {
                 "Add",
                 add,
             )))
-            .child(div().flex_1().min_h_0().overflow_hidden().child(list))
+            .child(div().id("layers").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .children(self.adjustment_controls(cx))
             .child(
                 div()
                     .flex()
@@ -981,10 +1265,7 @@ type MenuAction = std::rc::Rc<dyn Fn(&mut PhotoWindow, &mut Context<PhotoWindow>
 
 /// Wraps the active layer in a group.
 fn group_active(t: &mut PhotoWindow, l: LayerId, cx: &mut Context<PhotoWindow>) {
-    if let Some(layer) = t.active_layer() {
-        t.exec(Command::AddLayer { name: "Group".into(), kind: LayerKind::Group(vec![layer]) }, cx);
-        t.exec(Command::RemoveLayer { layer: l }, cx);
-    }
+    t.exec(Command::GroupLayer { layer: l }, cx);
 }
 
 /// Turns the active raster layer into a smart object, so effects can be re-applied to its source.
@@ -1017,6 +1298,7 @@ impl SelectedBg for gpui::Div {
 
 impl Render for PhotoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_adjustment(window, cx);
         let (ox, oy, z) = self.layout(window);
         let (w, h) = self.size;
         let t = cx.theme().clone();
@@ -1075,36 +1357,22 @@ impl Render for PhotoWindow {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(widgets::icon_button(
+                    .child(widgets::icon_button_with(
                         "undo",
                         IconName::Undo2,
                         "Undo",
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit(
-                                |e| {
-                                    e.undo();
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
+                        undo_reason(self.interaction.view().can_undo).map_err(SharedString::from),
+                        cx.listener(|this, _, _, cx| this.undo(cx)),
                         cx,
                     ))
-                    .child(widgets::icon_button(
+                    .child(widgets::icon_button_with(
                         "redo",
                         IconName::Redo2,
                         "Redo",
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit(
-                                |e| {
-                                    e.redo();
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
+                        redo_reason(self.interaction.view().can_redo).map_err(SharedString::from),
+                        cx.listener(|this, _, _, cx| this.redo(cx)),
                         cx,
                     )),
             )
@@ -1145,6 +1413,38 @@ impl Render for PhotoWindow {
             .border_t_1()
             .border_color(t.border)
             .child(div().flex_1().min_w_0().child(status))
+            .child(widgets::icon_button_with(
+                "zoom-out",
+                IconName::ZoomOut,
+                "Zoom the view out",
+                false,
+                crate::presenters::editor_toolbar::zoom_out_reason(z, self.least(window)).map_err(SharedString::from),
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 / 1.25, None, window, cx)),
+                cx,
+            ))
+            .child(div().min_w(px(46.)).text_center().child(format!("{:.0}%", z * 100.0)))
+            .child(widgets::icon_button_with(
+                "zoom-in",
+                IconName::ZoomIn,
+                "Zoom the view in",
+                false,
+                crate::presenters::editor_toolbar::zoom_in_reason(z).map_err(SharedString::from),
+                cx.listener(|this, _, window, cx| this.zoom_to(this.layout(window).2 * 1.25, None, window, cx)),
+                cx,
+            ))
+            .child(widgets::icon_button(
+                "zoom-fit",
+                IconName::Maximize,
+                "Fit to window",
+                self.view.zoom == 1.0,
+                cx.listener(|this, _, _, cx| {
+                    this.view.zoom = 1.0;
+                    this.view.pan = (0.0, 0.0);
+                    cx.notify();
+                }),
+                cx,
+            ))
+            .child(widgets::divider_v(cx))
             .child(widgets::pill("close", "Close", Pill::Ghost, false, |_, w, cx| crate::close_guard::request_close(w, cx), cx))
             .child(widgets::pill(
                 "saveas",
@@ -1178,7 +1478,24 @@ impl Render for PhotoWindow {
         .absolute()
         .size_full();
         let (bx, by) = self.canvas_bounds.get().map(|b| (f32::from(b.origin.x), f32::from(b.origin.y))).unwrap_or((TOOLS_W, head(window)));
-        let mut canvas = div().flex_1().relative().overflow_hidden().bg(x.stage).child(measure);
+        let mut canvas = div().id("photo-canvas").flex_1().relative().overflow_hidden().bg(x.stage).child(measure).on_scroll(cx.listener(
+            |this, ev: &gpui::ScrollEvent, window, cx| {
+                // A stroke's points are in the picture: a view that moves under the pointer would draw.
+                if !this.drag.is_empty() {
+                    return;
+                }
+                let m = ev.modifiers;
+                let by = ev.delta.pixel_delta(px(SCROLL_LINE));
+                if m.control || m.platform {
+                    let z = this.layout(window).2 * 1.25f32.powf(f32::from(by.y) / SCROLL_LINE);
+                    this.zoom_to(z, Some(ev.position), window, cx);
+                } else if m.shift && by.x == px(0.) {
+                    this.scroll(gpui::point(by.y, px(0.)), window, cx);
+                } else {
+                    this.scroll(by, window, cx);
+                }
+            },
+        ));
         if let Some(p) = &self.picture {
             canvas =
                 canvas.child(img(p.clone()).absolute().left(px(ox - bx)).top(px(oy - by)).w(px(w as f32 * z)).h(px(h as f32 * z)).shadow(
@@ -1191,8 +1508,29 @@ impl Render for PhotoWindow {
                     }],
                 ));
         }
+        if let Some(shade) = &self.shade {
+            canvas = canvas.child(img(shade.clone()).absolute().left(px(ox - bx)).top(px(oy - by)).w(px(w as f32 * z)).h(px(h as f32 * z)));
+        }
+        if let Some((points, width, color)) = self.drag_outline(x.info, cx) {
+            let outline = gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let mut path = gpui::PathBuilder::stroke(px((width * z).max(1.5)));
+                    for (i, (px_x, px_y)) in points.into_iter().enumerate() {
+                        let at = gpui::point(px(ox + px_x * z), px(oy + px_y * z));
+                        if i == 0 { path.move_to(at) } else { path.line_to(at) }
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            );
+            canvas = canvas.child(outline.absolute().size_full());
+        }
         crate::chrome::rounded(div(), window)
             .id("laqta-photo")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev, window, cx| this.key(ev, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1218,6 +1556,7 @@ impl Render for PhotoWindow {
                     if !this.in_canvas(ev.position, window) {
                         return;
                     }
+                    this.focus.focus(window, cx);
                     let p = this.to_doc(ev.position, window);
                     if ev.modifiers.alt && matches!(this.tool, Tool::Clone | Tool::Heal) {
                         this.clone_source = Some(p);
@@ -1227,10 +1566,11 @@ impl Render for PhotoWindow {
                     this.drag = vec![p];
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if !this.drag.is_empty() {
                     let p = this.to_doc(ev.position, window);
                     this.drag.push(p);
+                    cx.notify();
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
@@ -1238,5 +1578,196 @@ impl Render for PhotoWindow {
                     this.finish_drag(cx);
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    fn open(spawner: &QueuedSpawner, dir: &std::path::Path, cx: &mut TestAppContext) -> (Entity<PhotoWindow>, VisualTestContext) {
+        install(cx, services(spawner.clone(), dir));
+        let mut view = None;
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let photo = cx.new(|cx| PhotoWindow::new(blank(200, 100), None, window, cx));
+                view = Some(photo.clone());
+                cx.new(|cx| Root::new(photo, window, cx))
+            })
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, _| window.activate_window());
+        settle(spawner, &mut vcx);
+        (view.unwrap(), vcx)
+    }
+
+    fn settle(spawner: &QueuedSpawner, vcx: &mut VisualTestContext) {
+        for _ in 0..6 {
+            vcx.run_until_parked();
+            spawner.run_all();
+        }
+        vcx.run_until_parked();
+    }
+
+    /// A selection shades the rest of the picture, and the drag that makes it is outlined.
+    #[gpui::test]
+    fn a_selection_is_seen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        view.update(&mut vcx, |this, cx| {
+            this.tool = Tool::SelectRect;
+            this.drag = vec![(10.0, 20.0), (30.0, 40.0)];
+            let (points, _, _) = this.drag_outline(gpui::black(), cx).unwrap();
+            assert_eq!(points, [(10.0, 20.0), (30.0, 20.0), (30.0, 40.0), (10.0, 40.0), (10.0, 20.0)]);
+            this.finish_drag(cx);
+        });
+        settle(&spawner, &mut vcx);
+        assert!(view.read_with(&vcx, |this, _| this.shade.is_some()));
+        vcx.simulate_keystrokes("ctrl-d");
+        settle(&spawner, &mut vcx);
+        assert!(view.read_with(&vcx, |this, _| this.shade.is_none()));
+    }
+
+    /// Zooming keeps what is under the pointer there, and the view stays on the picture.
+    #[gpui::test]
+    fn the_picture_is_zoomed_at_the_pointer(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let near = |a: (f32, f32), b: (f32, f32)| assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}");
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let (ox, oy, z) = this.layout(window);
+                let at = gpui::point(px(ox + 104.0 * z), px(oy + 50.0 * z));
+                near(this.to_doc(at, window), (104.0, 50.0));
+                this.zoom_to(8.0, Some(at), window, cx);
+                assert_eq!(this.layout(window).2, 8.0);
+                near(this.to_doc(at, window), (104.0, 50.0));
+
+                // Far past the edge, the picture's left side stops at the area's.
+                this.scroll(gpui::point(px(9_000.), px(0.)), window, cx);
+                assert_eq!(this.layout(window).0, this.area(window).0);
+
+                // A pan past the picture's end, as after a crop, doesn't hold the view.
+                this.view.pan.0 = 9_000.0;
+                let before = this.layout(window).0;
+                this.scroll(gpui::point(px(40.), px(0.)), window, cx);
+                assert_eq!(this.layout(window).0, before + 40.0);
+
+                this.view.zoom = 400.0;
+                assert_eq!(this.layout(window).2, MAX_ZOOM);
+                this.zoom_to(0.0, None, window, cx);
+                assert_eq!(this.layout(window).2, MIN_ZOOM);
+            });
+        });
+    }
+
+    /// The Move tool moves the layer, and what is painted after lands under the pointer.
+    #[gpui::test]
+    fn a_moved_layer_is_painted_where_the_pointer_is(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let mut drag = |tool: Tool, path: &[(f32, f32)]| {
+            view.update(&mut vcx, |this, cx| {
+                this.tool = tool;
+                this.drag = path.to_vec();
+                this.finish_drag(cx);
+            });
+            settle(&spawner, &mut vcx);
+            view.read_with(&vcx, |this, _| this.doc_read(|d| (d.layers[0].offset, d.layers[0].kind.clone())).unwrap())
+        };
+        assert_eq!(drag(Tool::Move, &[(10.0, 10.0), (20.0, 14.0), (40.0, 30.0)]).0, (30, 20));
+        assert_eq!(drag(Tool::Move, &[(0.0, 0.0), (10.0, 0.0)]).0, (40, 20));
+        let (_, LayerKind::Raster(pixels)) = drag(Tool::Bucket, &[(50.0, 25.0)]) else { panic!("a raster layer") };
+        assert_ne!(pixels.pixels()[..3], [255; 3], "the blank layer is filled");
+        let (_, LayerKind::Raster(pixels)) = drag(Tool::Eraser, &[(140.0, 70.0), (141.0, 70.0)]) else { panic!("a raster layer") };
+        let alpha = |x: usize, y: usize| pixels.pixels()[(y * 200 + x) * 4 + 3];
+        assert_eq!((alpha(100, 50), alpha(140, 70)), (0, 255));
+    }
+
+    /// An adjustment layer starts without an effect; its controls change it, and undo changes them back.
+    #[gpui::test]
+    fn an_adjustment_layer_is_edited(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let brightness = laqta_domain::effects::Adjust::Brightness { value: 0.0 };
+        view.update(&mut vcx, |this, cx| this.add_layer(LayerKind::Adjustment(Effect::Adjust(brightness)), "Brightness", cx));
+        settle(&spawner, &mut vcx);
+        let input = view.read_with(&vcx, |this, _| this.adjust.as_ref().unwrap().fields[0].1.clone().unwrap());
+        vcx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("40");
+        settle(&spawner, &mut vcx);
+        let value = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |this, _| match this.active_layer().unwrap().kind {
+                LayerKind::Adjustment(Effect::Adjust(laqta_domain::effects::Adjust::Brightness { value })) => value,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(value(&mut vcx), 40.0);
+        view.update(&mut vcx, |this, cx| this.undo(cx));
+        settle(&spawner, &mut vcx);
+        assert_ne!(value(&mut vcx), 40.0);
+        let shown =
+            view.read_with(&vcx, |this, cx| this.adjust.as_ref().unwrap().fields[0].1.as_ref().unwrap().read(cx).value().to_string());
+        assert_eq!(shown.parse::<f32>().unwrap(), value(&mut vcx));
+    }
+
+    /// A stroke made while the selection is being filled stays: the fill is the one that gives up.
+    #[gpui::test]
+    fn a_fill_does_not_undo_a_stroke(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        vcx.simulate_keystrokes("ctrl-a");
+        settle(&spawner, &mut vcx);
+        view.update(&mut vcx, |this, cx| {
+            this.inpaint(cx);
+            this.drag = vec![(50.0, 50.0), (60.0, 50.0)];
+            this.finish_drag(cx);
+        });
+        settle(&spawner, &mut vcx);
+        let LayerKind::Raster(pixels) = view.read_with(&vcx, |this, _| this.doc_read(|d| d.layers[0].kind.clone())).unwrap() else {
+            panic!("a raster layer")
+        };
+        assert_ne!(pixels.pixels()[(50 * 200 + 55) * 4..][..3], [255; 3], "the stroke is there");
+    }
+
+    /// The usual keys work on the picture, and leave a focused field alone.
+    #[gpui::test]
+    fn shortcuts_undo_and_select(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        let (view, mut vcx) = open(&spawner, dir.path(), cx);
+        let layers = |vcx: &mut VisualTestContext| view.read_with(vcx, |this, _| this.interaction.view().layers.len());
+        let selected = |vcx: &mut VisualTestContext| view.read_with(vcx, |this, _| this.doc_read(|d| d.selection.is_some()).unwrap());
+
+        view.update(&mut vcx, |this, cx| this.add_layer(LayerKind::Fill(Fill::Solid(Rgba::BLACK)), "Fill", cx));
+        settle(&spawner, &mut vcx);
+        for (keys, count) in [("ctrl-z", 1), ("ctrl-shift-z", 2), ("ctrl-z", 1), ("ctrl-y", 2)] {
+            vcx.simulate_keystrokes(keys);
+            settle(&spawner, &mut vcx);
+            assert_eq!(layers(&mut vcx), count, "{keys}");
+        }
+        vcx.simulate_keystrokes("ctrl-a");
+        settle(&spawner, &mut vcx);
+        assert!(selected(&mut vcx));
+        vcx.simulate_keystrokes("ctrl-d");
+        settle(&spawner, &mut vcx);
+        assert!(!selected(&mut vcx));
+
+        let field = view.read_with(&vcx, |this, _| this.text.clone());
+        vcx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+        vcx.simulate_keystrokes("ctrl-a ctrl-z");
+        settle(&spawner, &mut vcx);
+        assert_eq!((layers(&mut vcx), selected(&mut vcx)), (2, false));
     }
 }

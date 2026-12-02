@@ -36,7 +36,7 @@ fn catalog_entry(stem: &str) -> CustomUploader {
 }
 
 fn destination_for(stem: &str, uploader: CustomUploader, prompt: Arc<dyn Prompt>) -> SxcuDestination {
-    SxcuDestination::new(format!("sxcu:{stem}"), uploader, prompt, Arc::new(CountingRng::default()))
+    SxcuDestination::new(format!("sxcu:{stem}"), uploader, prompt, Arc::new(CountingRng::default()), Arc::new(|| 0))
 }
 
 fn fake_prompt() -> Arc<dyn Prompt> {
@@ -167,15 +167,14 @@ fn pastebin_posts_a_form_and_reads_the_plain_url() {
 }
 
 #[test]
-fn pastebin_reports_an_error_reply_as_no_url() {
+fn pastebin_reports_an_error_reply() {
     let server = Server::start(vec![Canned::ok("Bad API request, invalid api_dev_key")]);
     let destination = destination_for("pastebin", uploader_at("pastebin", &server, "/api/api_post.php"), fake_prompt());
 
-    let result = upload(&destination, text("hi")).unwrap();
+    let error = upload(&destination, text("hi")).unwrap_err();
     server.finish();
 
-    assert_eq!(result.url, None);
-    assert_eq!(result.response, "Bad API request, invalid api_dev_key");
+    assert!(error.to_string().contains("Bad API request, invalid api_dev_key"), "{error}");
 }
 
 #[test]
@@ -188,6 +187,7 @@ fn paste_ee_sends_the_text_as_escaped_json() {
     let seen = server.finish();
 
     assert_eq!(seen[0].header("content-type"), Some("application/json"));
+    assert!(seen[0].header("x-auth-token").is_some(), "Paste.ee answers 401 without an application key");
     let sent: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
     assert_eq!(sent["sections"][0]["contents"], body);
     assert_eq!(result.url.as_deref(), Some("https://paste.ee/p/xyz"));
@@ -198,7 +198,8 @@ fn hastebin_asks_once_and_sends_the_text_as_the_body() {
     let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#), Canned::ok(r#"{"key":"def"}"#)]);
     let base = server.url("");
     let asker = Arc::new(Asker::answering(&base));
-    let destination = SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+    let destination =
+        SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     let first = upload(&destination, text("one")).unwrap();
     let second = upload(&destination, text("two")).unwrap();
@@ -215,6 +216,40 @@ fn hastebin_asks_once_and_sends_the_text_as_the_body() {
 }
 
 #[test]
+fn a_refused_answer_is_asked_again() {
+    let server = Server::start(vec![Canned::new(401, "no such key"), Canned::ok(r#"{"link":"https://paste.ee/p/xyz"}"#)]);
+    let asker = Arc::new(Asker::answering("key"));
+    let destination = SxcuDestination::new(
+        "sxcu:paste-ee",
+        uploader_at("paste-ee", &server, "/v1/pastes"),
+        asker.clone(),
+        Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
+    );
+
+    assert!(upload(&destination, text("one")).is_err());
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 2);
+}
+
+#[test]
+fn a_users_own_uploader_asks_on_every_upload() {
+    let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#), Canned::ok(r#"{"key":"def"}"#)]);
+    let base = server.url("");
+    let asker = Arc::new(Asker::answering(&base));
+    let destination =
+        SxcuDestination::new("custom:mine", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
+
+    upload(&destination, text("one")).unwrap();
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 2, "once per upload, though the request and the response both name it");
+}
+
+#[test]
 fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
     let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#)]);
     let base = server.url("");
@@ -223,7 +258,8 @@ fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
         answer: base.clone(),
         asked: AtomicUsize::new(0),
     });
-    let destination = SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+    let destination =
+        SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     let cancelled = upload(&destination, text("one"));
     let answered = upload(&destination, text("two")).unwrap();
@@ -236,10 +272,37 @@ fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
 }
 
 #[test]
+fn a_cancelled_question_keeps_the_answers_already_given() {
+    let server = Server::start(vec![Canned::ok("https://h.example/1")]);
+    let file = format!(
+        r#"{{"Version":"14.0.0","RequestMethod":"POST","RequestURL":"{}","Body":"None","Headers":{{"A":"{{inputbox:Key}}","B":"{{inputbox:Album}}"}},"URL":"{{response}}"}}"#,
+        server.url("/up")
+    );
+    let uploader = CustomUploader::parse(&file).unwrap();
+    let asker = Arc::new(Asker {
+        script: Mutex::new(VecDeque::from([Ok("key".to_owned()), Err(PortError::Cancelled)])),
+        answer: "album".to_owned(),
+        asked: AtomicUsize::new(0),
+    });
+    let destination = SxcuDestination::new("sxcu:two", uploader, asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
+
+    assert_eq!(upload(&destination, text("one")), Err(UploadError::Cancelled));
+    upload(&destination, text("two")).unwrap();
+    server.finish();
+
+    assert_eq!(asker.asked(), 3, "the key is not asked again, only the question that was cancelled");
+}
+
+#[test]
 fn is_gd_shortens_through_query_parameters_and_reads_the_short_url() {
     let server = Server::start(vec![Canned::ok("https://is.gd/abc12\n")]);
-    let shortener =
-        SxcuShortener::new("sxcu:is-gd", uploader_at("is-gd", &server, "/create.php"), fake_prompt(), Arc::new(CountingRng::default()));
+    let shortener = SxcuShortener::new(
+        "sxcu:is-gd",
+        uploader_at("is-gd", &server, "/create.php"),
+        fake_prompt(),
+        Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
+    );
 
     let short = block_on(shortener.shorten("https://example.com/a?b=c&d=e f")).unwrap();
     let seen = server.finish();
@@ -258,8 +321,13 @@ fn is_gd_shortens_through_query_parameters_and_reads_the_short_url() {
 #[test]
 fn a_shortener_reply_without_a_short_url_is_a_bad_response() {
     let server = Server::start(vec![Canned::ok("Error: invalid URL")]);
-    let shortener =
-        SxcuShortener::new("sxcu:is-gd", uploader_at("is-gd", &server, "/create.php"), fake_prompt(), Arc::new(CountingRng::default()));
+    let shortener = SxcuShortener::new(
+        "sxcu:is-gd",
+        uploader_at("is-gd", &server, "/create.php"),
+        fake_prompt(),
+        Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
+    );
 
     let result = block_on(shortener.shorten("https://example.com/"));
     server.finish();
@@ -328,14 +396,29 @@ fn puush_reads_the_url_from_its_comma_separated_reply() {
     let destination = destination_for("puush", uploader_at("puush", &server, "/api/up"), fake_prompt());
 
     let first = upload(&destination, image(b"PNG")).unwrap();
-    let second = upload(&destination, image(b"PNG")).unwrap();
+    let refused = upload(&destination, image(b"PNG")).unwrap_err();
     let seen = server.finish();
 
     assert_eq!(first.url.as_deref(), Some("https://puush.me/i/abc.png"));
-    assert_eq!(second.url, None);
-    assert_eq!(second.response, "-1");
+    assert!(refused.to_string().ends_with("-1"), "{refused}");
     assert!(contains(&seen[0].body, b"name=\"k\""));
     assert!(contains(&seen[0].body, b"name=\"f\"; filename=\"shot.png\""));
+}
+
+/// The file is online: a deletion template that fails loses only that link.
+#[test]
+fn a_broken_deletion_template_keeps_the_link() {
+    let server = Server::start(vec![Canned::ok(r#"{"link":"https://x.example/a.png"}"#)]);
+    let file =
+        format!(r#"{{"RequestURL": "{}", "Body": "Binary", "URL": "{{json:link}}", "DeletionURL": "{{regex:(}}"}}"#, server.url("/up"));
+    let uploader = CustomUploader::parse(&file).unwrap();
+    let destination = SxcuDestination::new("custom:mine", uploader, fake_prompt(), Arc::new(CountingRng::default()), Arc::new(|| 0));
+
+    let result = upload(&destination, image(b"PNG")).unwrap();
+    server.finish();
+
+    assert_eq!(result.url.as_deref(), Some("https://x.example/a.png"));
+    assert_eq!(result.deletion_url, None);
 }
 
 #[test]

@@ -96,6 +96,88 @@ fn audit_bug_empty_text_box_is_kept() {
     });
 }
 
+/// Drawn and then mirrored, a mark covers what its pixels mirrored would.
+#[test]
+fn flip_keeps_annotations_editable() {
+    in_pool(|| {
+        for horizontal in [true, false] {
+            let mut e = editor();
+            e.execute(Command::SetTool(Tool::Rectangle));
+            drag(&mut e, (6.0, 8.0), (26.0, 20.0), Mods::default());
+            let before = e.export();
+            e.execute(Command::Flip { horizontal });
+            assert_eq!(e.annotations().len(), 1, "the rectangle survives the flip");
+            let (after, w, h) = (e.export(), before.width(), before.height());
+            for (x, y) in [(6, 12), (16, 8), (26, 12), (16, 14), (40, 30)] {
+                let (mx, my) = if horizontal { (w - 1 - x, y) } else { (x, h - 1 - y) };
+                assert_eq!(px(&after, mx, my), px(&before, x, y), "{x},{y}");
+            }
+            e.execute(Command::Flip { horizontal });
+            assert_eq!(e.export().pixels(), before.pixels(), "twice is as it was");
+        }
+    });
+}
+
+#[test]
+fn a_style_chosen_before_typing_does_not_keep_the_empty_box() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        let mut style = e.chrome().style;
+        style.border_size += 3.0;
+        e.execute(Command::SetStyle(style));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        assert_eq!(e.annotations().len(), 0);
+        assert!(!e.can_undo() && !e.is_modified(), "it leaves no trace");
+    });
+}
+
+#[test]
+fn a_style_chosen_while_typing_undoes_on_its_own() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("hi".into()));
+        let old = e.chrome().style;
+        let mut style = old.clone();
+        style.border_size += 3.0;
+        e.execute(Command::SetStyle(style.clone()));
+        e.handle(EditorInput::Text("!".into()));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        let state = |e: &laqta_editor::Editor| {
+            let a = &e.annotations()[0];
+            let AnnotationKind::Text { text, .. } = &a.kind else { panic!("a text box") };
+            (text.clone(), a.style.border_size)
+        };
+        assert_eq!(state(&e), ("hi!".into(), style.border_size));
+        for step in [("hi", style.border_size), ("hi", old.border_size), ("", old.border_size)] {
+            e.execute(Command::Undo);
+            assert_eq!(state(&e), (step.0.to_owned(), step.1));
+        }
+    });
+}
+
+#[test]
+fn text_deleted_later_can_be_brought_back() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("a".into()));
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        e.execute(Command::EditText);
+        e.handle(EditorInput::Key { key: EditorKey::Backspace, mods: Mods::default() });
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        e.execute(Command::Undo);
+        match &e.annotations()[0].kind {
+            AnnotationKind::Text { text, .. } => assert_eq!(text, "a", "the deleted letter is back"),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
 // ---------------------------------------------------------------- independent pixel checks
 
 #[test]
@@ -149,5 +231,41 @@ fn audit_ok_crop_and_rotate_map_pixels() {
         // Clockwise: (x, y) → (h - 1 - y, x).
         assert_eq!(px(&out, 47, 0), px(&base, 0, 0));
         assert_eq!(px(&out, 47 - 5, 7), px(&base, 7, 5));
+    });
+}
+
+/// A save while a text box is open saves what is typed so far. Typing after it is unsaved, and undoing it
+/// comes back to the saved image.
+#[test]
+fn text_typed_after_a_save_is_unsaved() {
+    in_pool(|| {
+        let mut e = editor();
+        e.execute(Command::SetTool(Tool::Text));
+        drag(&mut e, (4.0, 4.0), (60.0, 30.0), Mods::default());
+        e.handle(EditorInput::Text("hi".into()));
+        e.mark_saved();
+        assert!(!e.is_modified());
+        e.handle(EditorInput::Text("!".into()));
+        assert!(e.is_modified(), "the typing after the save is not in the saved image");
+        e.handle(EditorInput::Key { key: EditorKey::Escape, mods: Mods::default() });
+        assert!(e.is_modified());
+        e.execute(Command::Undo);
+        assert!(!e.is_modified(), "back at the saved text");
+    });
+}
+
+/// Moving the frame changes the picture, so a saved image that is reframed has something to save.
+#[test]
+fn a_reframed_image_is_unsaved() {
+    in_pool(|| {
+        let mut e = editor();
+        drag(&mut e, (5.0, 5.0), (30.0, 30.0), Mods::default());
+        e.mark_saved();
+        let image = e.export();
+        e.execute(Command::Reframe { image, dx: 4.0, dy: 4.0 });
+        assert!(e.is_modified());
+        e.execute(Command::Undo);
+        e.execute(Command::Redo);
+        assert!(e.is_modified(), "no entry brings back the frame the image was saved with");
     });
 }

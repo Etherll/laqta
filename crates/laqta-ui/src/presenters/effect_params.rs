@@ -64,8 +64,37 @@ const CHOICES: [&[&str]; 5] = [
     &["Grow", "Crop"],
 ];
 
+/// How an overlaid image is sized (`SizeMode`): an enum whose variants carry their own numbers.
+const SIZE_MODES: [&str; 3] = ["DontResize", "Absolute", "Percentage"];
+
+/// The size mode `value` holds, as its place in [`SIZE_MODES`].
+fn size_mode(value: &Value) -> Option<usize> {
+    let name = match value {
+        Value::String(s) => s.as_str(),
+        Value::Object(o) if o.len() == 1 => o.keys().next()?.as_str(),
+        _ => return None,
+    };
+    SIZE_MODES.iter().position(|mode| *mode == name)
+}
+
+/// A size mode with the numbers it starts with: 100 pixels on each side, or its own size.
+fn new_size_mode(name: &str) -> Option<Value> {
+    match name {
+        "DontResize" => Some(Value::from(name)),
+        "Absolute" => Some(serde_json::json!({ name: [100, 100] })),
+        "Percentage" => Some(serde_json::json!({ name: 100.0 })),
+        _ => None,
+    }
+}
+
 /// "TopLeft" → "Top left", for choice labels.
 pub fn choice_label(option: &str) -> String {
+    match option {
+        "DontResize" => return "Own size".into(),
+        "Absolute" => return "Pixels".into(),
+        "Percentage" => return "Percent".into(),
+        _ => {}
+    }
     let mut out = String::new();
     for (i, c) in option.chars().enumerate() {
         if c.is_uppercase() && i > 0 {
@@ -133,7 +162,7 @@ fn number_field(key: &str, n: &Number) -> FieldKind {
 /// Labels for the items of a short array: coordinates, colour channels, or numbers.
 fn item_labels(key: &str, len: usize) -> Vec<String> {
     match len {
-        2 if key.contains("size") => vec!["width".into(), "height".into()],
+        2 if key.contains("size") || key == "Absolute" => vec!["width".into(), "height".into()],
         2 => vec!["X".into(), "Y".into()],
         3 if matches!(key, "shadows" | "midtones" | "highlights") => vec!["red".into(), "green".into(), "blue".into()],
         n => (1..=n).map(|i| i.to_string()).collect(),
@@ -141,6 +170,15 @@ fn item_labels(key: &str, len: usize) -> Vec<String> {
 }
 
 fn walk(value: &Value, path: Vec<Key>, label: String, key: &str, form: &mut Form) {
+    if key == "size_mode"
+        && let Some(selected) = size_mode(value)
+    {
+        let kind = FieldKind::Choice { options: &SIZE_MODES, selected };
+        form.fields.push(Field { path: path.clone(), label: label.clone(), kind });
+        if value.is_string() {
+            return;
+        }
+    }
     let kind = match value {
         Value::Number(n) => number_field(key, n),
         Value::Bool(b) => FieldKind::Toggle(*b),
@@ -226,7 +264,17 @@ pub fn set(effect: &Effect, path: &[Key], value: FieldValue) -> Option<Effect> {
             Key::Index(i) => slot.get_mut(*i)?,
         };
     }
-    *slot = to_json(value, slot);
+    *slot = match value {
+        // Picking the mode already set keeps its numbers.
+        FieldValue::Text(mode) if path == [Key::Name("size_mode".into())] => {
+            if slot.as_str() == Some(mode.as_str()) || slot.as_object().is_some_and(|o| o.contains_key(&mode)) {
+                slot.clone()
+            } else {
+                new_size_mode(&mode)?
+            }
+        }
+        value => to_json(value, slot),
+    };
     serde_json::from_value(root).ok()
 }
 
@@ -271,6 +319,11 @@ pub fn unit(field: &Field) -> Option<&'static str> {
     }
     if key == "angle" || key.ends_with("_angle") {
         Some("°")
+    } else if key == "Absolute" {
+        // The numbers of a size given in pixels.
+        Some("px")
+    } else if key == "Percentage" {
+        Some("%")
     } else if ["size", "width", "height", "radius", "padding", "margin", "offset", "thickness", "spacing"]
         .iter()
         .any(|w| key == *w || key.ends_with(&format!("_{w}")) || key.starts_with(&format!("{w}_")))
@@ -279,6 +332,11 @@ pub fn unit(field: &Field) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether the field is the path of an image the effect draws.
+pub fn is_image_path(field: &Field) -> bool {
+    matches!(field.kind, FieldKind::Text(_)) && field.path == [Key::Name("path".into())]
 }
 
 /// The name the window shows. Some effects keep ShareX's identifiers ("BackgroundImage"); those
@@ -309,6 +367,13 @@ pub fn summary(effect: &Effect) -> String {
         1 => format!("{category} · 1 setting"),
         n => format!("{category} · {n} settings"),
     }
+}
+
+/// The name offered for `file` with effects: its own, marked, with an extension Laqta writes.
+pub fn result_name(file: &std::path::Path, format: laqta_domain::ImageFormat) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let own = file.extension().map(|ext| ext.to_string_lossy()).filter(|ext| laqta_domain::ImageFormat::from_extension(ext).is_some());
+    format!("{stem}_effects.{}", own.as_deref().unwrap_or(format.extension()))
 }
 
 #[cfg(test)]
@@ -358,6 +423,35 @@ mod tests {
         );
         assert!(f.fields.iter().any(|x| x.label == "From X"));
         assert!(f.fields.iter().any(|x| x.label == "To Y"));
+    }
+
+    #[test]
+    fn the_size_of_an_overlaid_image_is_a_choice_with_its_numbers() {
+        use laqta_domain::effects::draw::SizeMode;
+        let image = Draw::defaults().into_iter().find(|d| matches!(d, Draw::Image { .. })).map(Effect::Draw).unwrap();
+        let mode = |e: &Effect| form(e).fields.into_iter().find(|f| f.label == "Size mode").unwrap();
+        assert_eq!(mode(&image).kind, FieldKind::Choice { options: &SIZE_MODES, selected: 0 });
+
+        let pixels = set(&image, &mode(&image).path, FieldValue::Text("Absolute".into())).unwrap();
+        assert!(matches!(pixels, Effect::Draw(Draw::Image { size_mode: SizeMode::Absolute(100, 100), .. })));
+        assert_eq!(mode(&pixels).kind, FieldKind::Choice { options: &SIZE_MODES, selected: 1 });
+        let width = form(&pixels).fields.into_iter().find(|f| f.label.ends_with("width")).unwrap();
+        let wider = set(&pixels, &width.path, FieldValue::Number(300.0)).unwrap();
+        assert!(matches!(wider, Effect::Draw(Draw::Image { size_mode: SizeMode::Absolute(300, 100), .. })));
+        let again = set(&wider, &mode(&wider).path, FieldValue::Text("Absolute".into())).unwrap();
+        assert_eq!(again, wider, "picking the mode already set keeps the typed size");
+        assert_eq!(unit(&width), Some("px"));
+
+        let percent = set(&wider, &mode(&wider).path, FieldValue::Text("Percentage".into())).unwrap();
+        assert!(matches!(percent, Effect::Draw(Draw::Image { size_mode: SizeMode::Percentage(p), .. }) if p == 100.0));
+        assert_eq!(set(&percent, &mode(&percent).path, FieldValue::Text("DontResize".into())), Some(image));
+
+        // Text that reads like a mode stays text.
+        let text = Draw::defaults().into_iter().find(|d| matches!(d, Draw::Text { .. })).map(Effect::Draw).unwrap();
+        let field = form(&text).fields.into_iter().find(|f| f.label == "Text").unwrap();
+        let typed = set(&text, &field.path, FieldValue::Text("Absolute".into())).unwrap();
+        assert!(form(&typed).fields.iter().any(|f| f.kind == FieldKind::Text("Absolute".into())));
+        assert!(set(&typed, &field.path, FieldValue::Text("Absolute!".into())).is_some());
     }
 
     #[test]
@@ -420,5 +514,13 @@ mod tests {
         assert_eq!(display_name(&Effect::Manip(Manip::defaults().into_iter().find(|m| m.name() == "AutoCrop").unwrap())), "Auto crop");
         assert_eq!(display_name(&Effect::Adjust(Adjust::BlackWhite)), "Black & White");
         let _ = Manip::defaults();
+    }
+
+    #[test]
+    fn a_result_is_named_after_its_file() {
+        let name = |file: &str| result_name(std::path::Path::new(file), laqta_domain::ImageFormat::Png);
+        assert_eq!(name("/a/photo.JPG"), "photo_effects.JPG");
+        assert_eq!(name("/a/phone.heic"), "phone_effects.png");
+        assert_eq!(name("plain"), "plain_effects.png");
     }
 }

@@ -45,7 +45,9 @@ impl ShellIntegration for MacIntegration {
                 "no supported browser found; open Chrome, Edge, Brave, Vivaldi, Chromium or Firefox once, then try again".into(),
             ));
         }
-        files.iter().try_for_each(|(path, text)| write_manifest(path, text))
+        files.iter().try_for_each(|(path, text)| write_manifest(path, text))?;
+        // The manifests of an older Laqta go once the new ones are written.
+        remove_old_manifests(&home)
     }
 
     /// Points browser manifests whose host is gone (the app was moved) at this app. Each is tried, and
@@ -55,7 +57,12 @@ impl ShellIntegration for MacIntegration {
         if !running_from_bundle() || manifest::is_translocated(&nmh) || !nmh.is_file() {
             return Ok(());
         }
-        let stale = manifest::stale_manifests(&home()?, &nmh, |path| fs::read_to_string(path).ok(), is_gone);
+        let home = home()?;
+        // An install from before the ShareX names: write those, which also removes the old ones.
+        if manifest::old_manifests(&home).iter().any(|path| path.is_file()) {
+            return self.install_native_messaging(&nmh);
+        }
+        let stale = manifest::stale_manifests(&home, &nmh, |path| fs::read_to_string(path).ok(), is_gone);
         let results: Vec<_> = stale.iter().map(|(path, text)| write_manifest(path, text)).collect();
         results.into_iter().collect()
     }
@@ -67,6 +74,18 @@ fn is_gone(program: &Path) -> bool {
     let missing = fs::metadata(program).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     let app = program.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).unwrap_or(program);
     missing && app.parent().is_some_and(Path::is_dir)
+}
+
+/// Removes the manifests an older Laqta wrote. One that is not there is not an error.
+fn remove_old_manifests(home: &Path) -> Result<(), PortError> {
+    for path in manifest::old_manifests(home) {
+        match fs::remove_file(&path) {
+            Ok(()) => tracing::debug!(path = %path.display(), "removed an old native messaging manifest"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PortError::Failed(format!("could not remove {}: {e}", path.display()))),
+        }
+    }
+    Ok(())
 }
 
 fn home() -> Result<PathBuf, PortError> {

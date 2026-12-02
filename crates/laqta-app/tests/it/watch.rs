@@ -22,6 +22,7 @@ struct H {
     fake: Arc<FakeFileWatcher>,
     uploaders: Arc<FakeUploaders>,
     spawner: Arc<InlineSpawner>,
+    notifier: Arc<FakeNotifier>,
 }
 
 /// The app with the fake watcher, or the watcher `wrap` makes from it, and the settings after `edit`.
@@ -37,6 +38,7 @@ fn harness_with_watcher(
     let fake = Arc::new(FakeFileWatcher::default());
     let uploaders = Arc::new(FakeUploaders::default());
     let spawner = Arc::new(InlineSpawner::default());
+    let notifier = Arc::new(FakeNotifier::default());
     let ports = Ports {
         screen: Arc::new(FakeScreen::new(Vec::new())),
         clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
@@ -59,7 +61,7 @@ fn harness_with_watcher(
         watcher: wrap(fake.clone()),
         uploaders: uploaders.clone(),
         hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
+        notifier: notifier.clone(),
         rng: Arc::new(CountingRng::default()),
         host: HostInfo::default(),
         codecs: laqta_imaging::Codecs::builtin(),
@@ -70,7 +72,7 @@ fn harness_with_watcher(
     imgur.values.insert("client_id".into(), "test-client-id".into());
     settings.hosts.push(imgur);
     edit(&mut settings);
-    H { app: App::new(ports, settings), fake, uploaders, spawner }
+    H { app: App::new(ports, settings), fake, uploaders, spawner, notifier }
 }
 
 /// A watch on `path` with the filter, and every other field at its default (enabled, not recursive, not moved).
@@ -209,6 +211,11 @@ fn watch_skips_the_screenshots_folder_and_what_is_saved_below_a_watched_parent()
     let uploads = host(&h, "imgur", 2);
     h.app.start_watch_folders();
     assert_eq!(live_folders(&h), vec![tmp.path().to_path_buf()]);
+    let notices: Vec<String> = h.notifier.toasts.lock().unwrap().iter().map(|toast| toast.body.clone()).collect();
+    assert_eq!(notices, [format!("{}: captures are saved there", shots.display())]);
+    // A settings save that leaves the folder as it was does not tell it again.
+    h.app.start_watch_folders();
+    assert_eq!(h.notifier.toasts.lock().unwrap().len(), 1);
 
     h.fake.emit(&file(&shots.join("2026").join("own.png")));
     h.fake.emit(&file(&other.join("theirs.png")));
@@ -372,6 +379,24 @@ fn watch_restart_replaces_the_watches_and_skips_disabled_and_empty_folders() {
     h.fake.emit(&file(&first.join("late.png")));
     drain(&h.spawner);
     assert!(uploads.requests.lock().unwrap().is_empty());
+}
+
+/// Saving another setting leaves a watch running: a file that arrives meanwhile would count as an old one.
+#[test]
+fn a_watch_that_stays_the_same_is_not_started_again() {
+    let tmp = TempDir::new().unwrap();
+    let watched = tmp.path().join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    let h = harness(tmp.path(), |s| s.watch_folders = vec![folder(&watched, "*")]);
+    h.app.start_watch_folders();
+    h.app.start_watch_folders();
+    assert_eq!(h.fake.watches.lock().unwrap().len(), 1);
+    assert_eq!(live_folders(&h), vec![watched.clone()]);
+
+    set_watch_folders(&h, vec![folder(&watched, "*.png")]);
+    h.app.start_watch_folders();
+    assert_eq!(h.fake.watches.lock().unwrap().len(), 2, "its filter changed");
+    assert_eq!(live_folders(&h), vec![watched]);
 }
 
 /// A watcher that cannot open one folder, as the platform watcher cannot for a folder that does not exist.

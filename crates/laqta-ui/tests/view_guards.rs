@@ -149,6 +149,28 @@ fn input_handlers_do_not_block() {
     assert!(all.is_empty(), "input handlers block the UI thread:\n{}", all.join("\n"));
 }
 
+/// The views ask the services or `presenters::output` for file work, so no view opens a file or the library itself.
+#[test]
+fn views_do_no_file_work() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.map(|e| e.path()).unwrap_or_default();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+        for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let library = line.split("laqta_library::").nth(1).is_some_and(|rest| rest.starts_with(|c: char| c.is_lowercase()));
+            if line.contains("std::fs") || library {
+                all.push(format!("{}: {}", path.display(), line.trim()));
+            }
+        }
+    }
+    assert!(all.is_empty(), "views that do file work:\n{}", all.join("\n"));
+}
+
 #[test]
 fn scanner_catches_the_original_editor_freeze() {
     // The shape of editor_window.rs before the fix: the move handler called `input`, which waited

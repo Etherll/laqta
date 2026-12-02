@@ -159,6 +159,7 @@ impl HostKind {
                 f!("directory", "Directory", false, "/"),
                 f!("url_base", "URL base", false, ""),
                 f!("tls", "TLS (none/explicit/implicit)", false, "none"),
+                f!("active", "Active mode (true/false)", false, "false"),
             ],
             HostKind::Sftp => &[
                 f!("host", "Host", false, ""),
@@ -166,6 +167,7 @@ impl HostKind {
                 f!("username", "User name", false, ""),
                 f!("password", "Password (Linux only)", true, ""),
                 f!("key_path", "Private key file", false, ""),
+                f!("key_passphrase", "Key passphrase (Linux only)", true, ""),
                 f!("directory", "Directory", false, ""),
                 f!("url_base", "URL base", false, ""),
             ],
@@ -200,7 +202,7 @@ impl HostKind {
                 f!("api_key", "API key", true, ""),
                 f!("email", "E-mail", false, ""),
                 f!("password", "Password", true, ""),
-                f!("folder", "Folder key (empty = root)", false, ""),
+                f!("folder", "Folder (empty = root)", false, ""),
             ],
             HostKind::Smtp => &[
                 f!("host", "SMTP server", false, ""),
@@ -280,7 +282,7 @@ impl HostAccount {
     }
 
     pub fn flag(&self, key: &str) -> bool {
-        matches!(self.get(key).trim(), "true" | "yes" | "1")
+        matches!(self.get(key).trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
     }
 
     /// The secret-store key for a secret field.
@@ -299,6 +301,9 @@ mod tests {
         assert_eq!(a.get("port"), "21");
         assert!(!a.values.contains_key("password"));
         assert_eq!(a.secret_key("password"), "laqta/ftp/password");
+        let mut dropbox = HostAccount::new(HostKind::Dropbox);
+        dropbox.values.insert("direct_link".to_owned(), "True".to_owned());
+        assert!(dropbox.flag("direct_link"));
         let ids: std::collections::BTreeSet<_> = HostKind::ALL.iter().map(|k| k.id()).collect();
         assert_eq!(ids.len(), HostKind::ALL.len());
     }

@@ -35,15 +35,19 @@ struct Page {
     rows: u32,
     step: u32,
     captures: Mutex<u32>,
+    /// Captures the page stays at the top for, past the first two.
+    still: u32,
+    /// The capture from which the screen cannot be read.
+    fails_at: Option<u32>,
 }
 
 impl Page {
     fn new(rows: u32, step: u32) -> Arc<Self> {
-        Arc::new(Page { rows, step, captures: Mutex::new(0) })
+        Arc::new(Page { rows, step, captures: Mutex::new(0), still: 0, fails_at: None })
     }
 
     fn offset(&self, capture: u32) -> u32 {
-        capture.saturating_sub(1).saturating_mul(self.step).min(self.rows - REGION.height)
+        capture.saturating_sub(1 + self.still).saturating_mul(self.step).min(self.rows - REGION.height)
     }
 }
 
@@ -54,6 +58,9 @@ impl ScreenSource for Page {
             *count += 1;
             *count - 1
         };
+        if self.fails_at.is_some_and(|at| n >= at) {
+            return Box::pin(async { Err(PortError::Failed("the screen is locked".into())) });
+        }
         let frame = desktop(self.offset(n));
         Box::pin(async move { Ok(vec![frame]) })
     }
@@ -102,6 +109,41 @@ impl InputSynth for NoInput {
         *self.calls.lock().unwrap() += 1;
         Err(PortError::Unsupported("scroll input".into()))
     }
+}
+
+/// Presses the shortcut again during the third scroll.
+#[derive(Default)]
+struct PressAgain {
+    app: std::sync::OnceLock<std::sync::Weak<App>>,
+    calls: Mutex<u32>,
+}
+
+impl InputSynth for PressAgain {
+    fn scroll(&self, _x: i32, _y: i32, _method: ScrollMethod, _amount: u32) -> Result<(), PortError> {
+        *self.calls.lock().unwrap() += 1;
+        if *self.calls.lock().unwrap() == 3 {
+            let app = self.app.get().and_then(std::sync::Weak::upgrade).unwrap();
+            assert_eq!(block_on(app.dispatch(Action::ScrollingCapture, None)).unwrap(), Dispatched::Done);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_second_press_ends_it_with_what_it_has() {
+    let tmp = TempDir::new().unwrap();
+    let input = Arc::new(PressAgain::default());
+    let h = harness(tmp.path(), Page::new(60, 5), input.clone(), |_| {});
+    input.app.set(Arc::downgrade(&h.app)).unwrap();
+
+    assert!(matches!(scroll(&h, drag_region()), Ok(Dispatched::Task(_))));
+
+    let (width, height, pixels) = saved(tmp.path());
+    assert_eq!((width, height), (REGION.width, REGION.height + 3 * 5));
+    assert!(pixels == page_rows(0, height));
+    assert_eq!(*input.calls.lock().unwrap(), 3);
+    // The next press starts one again.
+    assert!(matches!(scroll(&h, drag_region()), Ok(Dispatched::Task(_))));
 }
 
 struct H {
@@ -281,6 +323,32 @@ fn scrolling_a_window_that_refuses_scroll_input_is_captured_by_hand() {
     assert_eq!(*input.calls.lock().unwrap(), 1);
     let notices = h.notifier.toasts.lock().unwrap().iter().filter(|t| t.body == NOTICE).count();
     assert_eq!(notices, 1);
+}
+
+#[test]
+fn scrolling_by_hand_waits_for_the_first_scroll() {
+    let tmp = TempDir::new().unwrap();
+    let page = Arc::new(Page { rows: 60, step: 5, captures: Mutex::new(0), still: 10, fails_at: None });
+    let h = harness(tmp.path(), page, Arc::new(NoInput::default()), |_| {});
+
+    scroll(&h, drag_region()).unwrap();
+
+    let (_, height, pixels) = saved(tmp.path());
+    assert_eq!(height, 60);
+    assert!(pixels == page_rows(0, 60), "stitched pixels differ from the page");
+}
+
+#[test]
+fn scrolling_keeps_what_is_stitched_when_the_screen_cannot_be_read() {
+    let tmp = TempDir::new().unwrap();
+    let page = Arc::new(Page { rows: 60, step: 5, captures: Mutex::new(0), still: 0, fails_at: Some(5) });
+    let h = harness(tmp.path(), page, Arc::new(FakeInputSynth::default()), |_| {});
+
+    scroll(&h, drag_region()).unwrap();
+
+    let (_, height, pixels) = saved(tmp.path());
+    assert_eq!(height, 35);
+    assert!(pixels == page_rows(0, 35), "stitched pixels differ from the page");
 }
 
 #[test]

@@ -22,13 +22,19 @@ use windows::Win32::System::Registry::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
-const HOST_NAME: &str = "com.laqta.nmh";
+/// The native-messaging host names the ShareX extension asks for, and the callers they accept, as on Linux and
+/// macOS. Chrome and Firefox read different manifests, so each browser gets its own file.
+const CHROME_HOST: &str = "com.getsharex.sharex";
+const CHROME_MANIFEST: &str = "com.getsharex.sharex.json";
 const CHROME_ORIGIN: &str = "chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/";
-const FIREFOX_ID: &str = "ShareX@ShareX";
+const FIREFOX_HOST: &str = "ShareX";
+const FIREFOX_MANIFEST: &str = "ShareX.json";
+const FIREFOX_ID: &str = "firefox@getsharex.com";
+/// What Laqta registered before; no extension asks for it.
+#[cfg(windows)]
+const OLD_HOST: &str = "com.laqta.nmh";
+const OLD_MANIFESTS: [&str; 2] = ["com.laqta.nmh.json", "com.laqta.nmh.firefox.json"];
 const SEND_TO_FILE: &str = "Laqta.cmd";
-/// Chrome and Firefox read different manifests, so each browser gets its own file.
-const CHROME_MANIFEST: &str = "com.laqta.nmh.json";
-const FIREFOX_MANIFEST: &str = "com.laqta.nmh.firefox.json";
 #[cfg(windows)]
 const VERB: &str = "Upload with Laqta";
 
@@ -76,9 +82,9 @@ fn verb_key(software: &str, target: &str) -> String {
     format!(r"{software}\Classes\{target}\shell\Laqta")
 }
 
-/// The native-messaging registration key for the browser whose vendor key is `vendor`.
-fn host_key(software: &str, vendor: &str) -> String {
-    format!(r"{software}\{vendor}\NativeMessagingHosts\{HOST_NAME}")
+/// The native-messaging registration key of the host `name` for the browser whose vendor key is `vendor`.
+fn host_key(software: &str, vendor: &str, name: &str) -> String {
+    format!(r"{software}\{vendor}\NativeMessagingHosts\{name}")
 }
 
 /// The Send To script: starts Laqta with the selected paths. cmd wants CRLF line endings. cmd expands `%name%`
@@ -169,17 +175,18 @@ fn write_host_manifests(dir: &Path, nmh: &Path) -> Result<(PathBuf, PathBuf), Po
 }
 
 fn chrome_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
+    manifest(nmh, CHROME_HOST, &format!("\"allowed_origins\": [{}]", json_string(CHROME_ORIGIN)))
 }
 
 fn firefox_manifest(nmh: &Path) -> String {
-    manifest(nmh, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
+    manifest(nmh, FIREFOX_HOST, &format!("\"allowed_extensions\": [{}]", json_string(FIREFOX_ID)))
 }
 
-fn manifest(nmh: &Path, allowed: &str) -> String {
+/// The manifest of the host `name`. A browser takes it only when `name` is the name it was asked for.
+fn manifest(nmh: &Path, name: &str, allowed: &str) -> String {
     format!(
         "{{\n  \"name\": {},\n  \"description\": \"Laqta\",\n  \"path\": {},\n  \"type\": \"stdio\",\n  {allowed}\n}}\n",
-        json_string(HOST_NAME),
+        json_string(name),
         json_string(&nmh.display().to_string()),
     )
 }
@@ -417,8 +424,10 @@ impl ShellIntegration for WindowsShellIntegration {
             return Err(PortError::Failed(format!("the native host path must be absolute: {}", nmh.display())));
         }
         let (chrome, firefox) = write_host_manifests(&nmh_dir, nmh)?;
-        register_host(&host_key(&self.software, r"Google\Chrome"), &chrome)?;
-        register_host(&host_key(&self.software, "Mozilla"), &firefox)
+        register_host(&host_key(&self.software, r"Google\Chrome", CHROME_HOST), &chrome)?;
+        register_host(&host_key(&self.software, "Mozilla", FIREFOX_HOST), &firefox)?;
+        // The names an older Laqta registered go once the new ones are in place.
+        remove_old_hosts(&self.software, &nmh_dir)
     }
 
     /// Run every step even when one fails, then report the first failure. An extension that another
@@ -439,6 +448,12 @@ impl ShellIntegration for WindowsShellIntegration {
         let nmh = executable.with_file_name("laqta-nmh.exe");
         if nmh.is_file() {
             steps.push(self.nmh_dir.clone().and_then(|dir| repair_host_manifests(&dir, &nmh)));
+            // An install from before the ShareX names: register those, which also removes the old ones.
+            steps.push(match OpenKey::open(&host_key(&self.software, r"Google\Chrome", OLD_HOST)) {
+                Ok(Some(_)) => self.install_native_messaging(&nmh),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            });
         }
         steps.into_iter().collect()
     }
@@ -467,18 +482,32 @@ impl WindowsShellIntegration {
     /// Removes what `install_native_messaging` wrote: the two browser keys and the manifests. The
     /// uninstaller calls it, because the host program the manifests name is about to be deleted.
     pub fn remove_native_messaging(&self) -> Result<(), PortError> {
-        OpenKey::delete_tree(&host_key(&self.software, r"Google\Chrome"))?;
-        OpenKey::delete_tree(&host_key(&self.software, "Mozilla"))?;
+        OpenKey::delete_tree(&host_key(&self.software, r"Google\Chrome", CHROME_HOST))?;
+        OpenKey::delete_tree(&host_key(&self.software, "Mozilla", FIREFOX_HOST))?;
         let dir = self.nmh_dir.clone()?;
-        for manifest in [CHROME_MANIFEST, FIREFOX_MANIFEST] {
-            match std::fs::remove_file(dir.join(manifest)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(PortError::Failed(format!("{manifest}: {e}"))),
-            }
-        }
-        Ok(())
+        remove_files(&dir, &[CHROME_MANIFEST, FIREFOX_MANIFEST])?;
+        remove_old_hosts(&self.software, &dir)
     }
+}
+
+/// Removes the browser keys and manifests of the host name an older Laqta registered.
+#[cfg(windows)]
+fn remove_old_hosts(software: &str, dir: &Path) -> Result<(), PortError> {
+    OpenKey::delete_tree(&host_key(software, r"Google\Chrome", OLD_HOST))?;
+    OpenKey::delete_tree(&host_key(software, "Mozilla", OLD_HOST))?;
+    remove_files(dir, &OLD_MANIFESTS)
+}
+
+/// Removes each of `names` from `dir`. One that is not there is not an error.
+fn remove_files(dir: &Path, names: &[&str]) -> Result<(), PortError> {
+    for name in names {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PortError::Failed(format!("{name}: {e}"))),
+        }
+    }
+    Ok(())
 }
 
 /// Points a browser's native-messaging key at its manifest.
@@ -493,8 +522,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        FILE_TYPES, chrome_manifest, class_key, firefox_manifest, host_key, json_string, manifest_program, quoted_program, remove_send_to,
-        repair_host_manifests, repair_send_to, send_to_program, send_to_script, verb_key, write_host_manifests, write_send_to,
+        FILE_TYPES, OLD_MANIFESTS, chrome_manifest, class_key, firefox_manifest, host_key, json_string, manifest_program, quoted_program,
+        remove_files, remove_send_to, repair_host_manifests, repair_send_to, send_to_program, send_to_script, verb_key,
+        write_host_manifests, write_send_to,
     };
 
     fn scratch(name: &str) -> PathBuf {
@@ -509,8 +539,11 @@ mod tests {
         assert_eq!(class_key("Software", ".sxcu"), r"Software\Classes\.sxcu");
         assert_eq!(FILE_TYPES.map(|t| t.0), [".sxcu", ".sxie", ".sxb"]);
         assert_eq!(verb_key("Software", "Directory"), r"Software\Classes\Directory\shell\Laqta");
-        assert_eq!(host_key("Software", r"Google\Chrome"), r"Software\Google\Chrome\NativeMessagingHosts\com.laqta.nmh");
-        assert_eq!(host_key("Software", "Mozilla"), r"Software\Mozilla\NativeMessagingHosts\com.laqta.nmh");
+        assert_eq!(
+            host_key("Software", r"Google\Chrome", "com.getsharex.sharex"),
+            r"Software\Google\Chrome\NativeMessagingHosts\com.getsharex.sharex"
+        );
+        assert_eq!(host_key("Software", "Mozilla", "ShareX"), r"Software\Mozilla\NativeMessagingHosts\ShareX");
     }
 
     #[test]
@@ -522,7 +555,7 @@ mod tests {
     #[test]
     fn chrome_manifest_names_the_host_path_and_origin() {
         let text = chrome_manifest(Path::new(r"C:\Program Files\Laqta\nmh.exe"));
-        assert!(text.contains("\"name\": \"com.laqta.nmh\""));
+        assert!(text.contains("\"name\": \"com.getsharex.sharex\""));
         assert!(text.contains(r#""path": "C:\\Program Files\\Laqta\\nmh.exe""#));
         assert!(text.contains("\"allowed_origins\": [\"chrome-extension://nlkoigbdolhchiicbonbihbphgamnaoc/\"]"));
     }
@@ -530,7 +563,8 @@ mod tests {
     #[test]
     fn firefox_manifest_lists_the_addon_id_not_the_origin() {
         let text = firefox_manifest(Path::new(r"C:\Laqta\nmh.exe"));
-        assert!(text.contains("\"allowed_extensions\": [\"ShareX@ShareX\"]"));
+        assert!(text.contains("\"name\": \"ShareX\""));
+        assert!(text.contains("\"allowed_extensions\": [\"firefox@getsharex.com\"]"));
         assert!(!text.contains("allowed_origins"));
     }
 
@@ -572,7 +606,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("Laqta.cmd")).expect("script"), send_to_script(&away));
         remove_send_to(&dir).expect("remove");
         fs::create_dir_all(dir.join("old")).expect("old folder");
-        assert!(!dir.join("Laqta.cmd").exists() && !dir.join("com.laqta.nmh.json").exists());
+        assert!(!dir.join("Laqta.cmd").exists() && !dir.join("com.getsharex.sharex.json").exists());
 
         write_send_to(&dir, &dir.join("old").join("laqta.exe")).expect("send to");
         let (chrome, firefox) = write_host_manifests(&dir, &dir.join("old").join("nmh.exe")).expect("manifests");
@@ -637,7 +671,14 @@ mod tests {
         let dir = scratch("integration-files");
         let exe = Path::new(r"C:\Laqta\laqta.exe");
         let (chrome, firefox) = write_host_manifests(&dir, exe).expect("manifests");
-        assert_ne!(chrome, firefox);
+        assert_eq!((chrome.file_name(), firefox.file_name()), (Some("com.getsharex.sharex.json".as_ref()), Some("ShareX.json".as_ref())));
+        // The manifests an older Laqta wrote go, and a second removal finds nothing to do.
+        for old in OLD_MANIFESTS {
+            fs::write(dir.join(old), "{}").expect("old manifest");
+        }
+        remove_files(&dir, &OLD_MANIFESTS).expect("remove old");
+        remove_files(&dir, &OLD_MANIFESTS).expect("remove old again");
+        assert!(OLD_MANIFESTS.iter().all(|old| !dir.join(old).exists()) && chrome.is_file());
         assert!(fs::read_to_string(&chrome).expect("chrome").contains("allowed_origins"));
         assert!(fs::read_to_string(&firefox).expect("firefox").contains("allowed_extensions"));
         write_send_to(&dir, exe).expect("send to");

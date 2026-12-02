@@ -49,6 +49,13 @@ pub(super) async fn save_named(
     Ok(path)
 }
 
+/// Writes `bytes` to `path`, or to the next free name when it exists. Returns the path written.
+pub(super) async fn save_at(ports: &Ports, path: &Path, bytes: Vec<u8>) -> Result<PathBuf, AppError> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    save_named(ports, dir, &file_stem(path), "", &extension, bytes).await
+}
+
 /// Fails when `output` is one of `inputs`, so a tool never writes over what it reads.
 pub(super) fn ensure_not_input(output: &Path, inputs: &[PathBuf]) -> Result<(), AppError> {
     if inputs.iter().any(|input| input == output) {

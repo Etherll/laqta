@@ -85,6 +85,7 @@ pub(crate) fn open(color: Option<Rgba>, cx: &mut App) {
 }
 
 struct ColorWindow {
+    focus: gpui::FocusHandle,
     color: Rgba,
     input: Entity<InputState>,
     /// The field holds text that isn't a colour.
@@ -117,7 +118,9 @@ impl ColorWindow {
         })
         .detach();
         crate::vanish::restore_on_activation(window, cx).detach();
-        let mut this = ColorWindow { color, input, invalid: false, flash: Flash::default() };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = ColorWindow { focus, color, input, invalid: false, flash: Flash::default() };
         if picked {
             this.flash(format!("Picked {} and copied it", color.to_hex()), cx);
         }
@@ -171,10 +174,9 @@ fn swatch(
         .border_1()
         .border_color(ring.opacity(0.12))
         .when(current, |d| d.border_2().border_color(ring))
-        .cursor_pointer()
         .hover(|s| s.opacity(0.85))
         .tooltip(move |window, cx| Tooltip::new(hex.clone()).build(window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .map(|el| widgets::clickable(el, cx.listener(move |this, _, window, cx| on_click(this, window, cx)), cx))
 }
 
 impl Render for ColorWindow {
@@ -243,8 +245,11 @@ impl Render for ColorWindow {
                     .items_center()
                     .gap(space::S3)
                     .when(i > 0, |d| d.border_t_1().border_color(x.ring))
+                    .tab_index(0)
                     .cursor_pointer()
                     .hover(|s| s.bg(x.wash))
+                    // A row has a border on one side only, so there is none to make a focus ring of.
+                    .focus_visible(|s| s.bg(x.wash))
                     .child(
                         div()
                             .w(px(64.))
@@ -314,6 +319,8 @@ impl Render for ColorWindow {
                 used.into_any_element()
             }));
 
-        crate::chrome::rounded(widgets::page(cx), window).child(crate::chrome::TitleBar::new().title("Color picker").flat()).child(body)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Color picker").flat())
+            .child(body)
     }
 }

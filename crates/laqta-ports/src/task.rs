@@ -18,6 +18,9 @@ pub enum AppError {
     Unsupported(String),
     #[error("i/o: {0}")]
     Io(String),
+    /// The data is there but not in a form Laqta reads: an image file that doesn't decode.
+    #[error("unreadable: {0}")]
+    Unreadable(String),
     #[error("network: {0}")]
     Network(String),
     /// The service couldn't be reached: nothing listening, no route, a name that doesn't resolve.
@@ -152,6 +155,7 @@ pub enum TaskEvent {
     UploadStarted {
         id: TaskId,
         destination: String,
+        file_name: String,
     },
     Progress {
         id: TaskId,
@@ -171,6 +175,8 @@ pub enum TaskEvent {
         /// The file on disk the upload came from, when it had one (a capture's saved file, or a file
         /// uploaded from disk).
         path: Option<PathBuf>,
+        /// The name the upload was sent under.
+        file_name: String,
     },
     Shortened {
         id: TaskId,

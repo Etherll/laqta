@@ -14,8 +14,10 @@ use crate::LibraryError;
 /// Upgrades settings from version `i + 1` to version `i + 2`. Version 1 is the first.
 pub type Migration = fn(Value) -> Value;
 
-/// Daily backups kept in `backups/`. Weekly ones are kept without a limit.
-const DAILY_BACKUPS_KEPT: usize = 5;
+/// Backups kept in `backups/`: the newest ones, and the newest of each of the last days. Weekly ones are kept without
+/// a limit.
+const NEWEST_BACKUPS_KEPT: usize = 5;
+const DAYS_OF_BACKUPS_KEPT: usize = 7;
 
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
@@ -37,7 +39,7 @@ impl SettingsStore {
     /// A missing file gives `T::default()`. A file that cannot be parsed or migrated into `T` is
     /// corrupt: the newest backup that loads is returned instead. If no backup loads, the bad file
     /// is renamed to `settings.json.corrupt-<n>` and `T::default()` is returned. A file from a newer
-    /// version is an error, and nothing is renamed.
+    /// version is an error; it is copied to `settings.json.version-<n>`, since the next save replaces it.
     pub fn load<T: DeserializeOwned + Default>(&self, current: u32, migrations: &[Migration]) -> Result<T, LibraryError> {
         let path = self.path();
         let bytes = match fs::read(&path) {
@@ -45,7 +47,15 @@ impl SettingsStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
             Err(error) => return Err(error.into()),
         };
-        if let Some(value) = decode::<T>(&bytes, current, migrations)? {
+        let decoded = decode::<T>(&bytes, current, migrations);
+        if let Err(LibraryError::TooNew { found, .. }) = &decoded {
+            let aside = self.dir.join(format!("settings.json.version-{found}"));
+            match fs::copy(&path, &aside) {
+                Ok(_) => tracing::warn!(kept_as = %aside.display(), "settings are from a newer version"),
+                Err(error) => tracing::warn!(%error, "could not keep a copy of the newer settings"),
+            }
+        }
+        if let Some(value) = decoded? {
             return Ok(value);
         }
 
@@ -188,8 +198,17 @@ fn is_backup_name(path: &Path) -> bool {
 
 fn prune_daily_backups(backups: &Path) {
     let files = backup_files(backups);
-    let excess = files.len().saturating_sub(DAILY_BACKUPS_KEPT);
-    for old in &files[..excess] {
+    let mut days = Vec::new();
+    for (age, old) in files.iter().rev().enumerate() {
+        // "settings-20261107": the files are newest first, so the first of a day is its newest.
+        let day = old.file_name().and_then(|name| name.to_str()).and_then(|name| name.get(..17)).map(str::to_owned);
+        let newest_of_its_day = day.is_some() && !days.contains(&day);
+        if newest_of_its_day {
+            days.push(day);
+        }
+        if age < NEWEST_BACKUPS_KEPT || (newest_of_its_day && days.len() <= DAYS_OF_BACKUPS_KEPT) {
+            continue;
+        }
         if let Err(error) = fs::remove_file(old) {
             tracing::warn!(path = %old.display(), %error, "could not remove an old settings backup");
         }

@@ -4,8 +4,11 @@
   "DestinationType": "TextUploader",
   "RequestMethod": "POST",
   "RequestURL": "https://api.paste.ee/v1/pastes",
+  "Headers": {
+    "X-Auth-Token": "{inputbox:Paste.ee application key}"
+  },
   "Body": "JSON",
   "Data": "\\{\"description\": \"\", \"sections\": [\\{\"name\": \"\", \"syntax\": \"autodetect\", \"contents\": \"{input}\"}]}",
   "URL": "{json:link}",
-  "ErrorMessage": "{json:error}"
+  "ErrorMessage": "{json:errors[0].message}"
 }

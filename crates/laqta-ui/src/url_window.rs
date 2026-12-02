@@ -30,7 +30,9 @@ pub(crate) fn open(url: String, qr: bool, cx: &mut App) {
     };
     let result = cx.open_window(options, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
-        let view = cx.new(|_| UrlWindow { qr: if qr { qr_image(&url) } else { None }, wants_qr: qr, url, open_failed: false });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let view = cx.new(|_| UrlWindow { focus, qr: if qr { qr_image(&url) } else { None }, wants_qr: qr, url, open_failed: false });
         cx.new(|cx| Root::new(view, window, cx))
     });
     if let Err(e) = result {
@@ -39,6 +41,7 @@ pub(crate) fn open(url: String, qr: bool, cx: &mut App) {
 }
 
 struct UrlWindow {
+    focus: gpui::FocusHandle,
     url: String,
     /// The QR code, when one was asked for and could be made.
     qr: Option<Arc<RenderImage>>,
@@ -69,13 +72,12 @@ impl Render for UrlWindow {
                 .w_full()
                 .child(div().truncate().text_size(crate::theme::text::LABEL).child(self.url.clone())),
         );
+        let failure = |text: &'static str| div().text_size(crate::theme::text::LABEL).text_color(cx.theme().danger).child(text);
+        if self.wants_qr && self.qr.is_none() {
+            body = body.child(failure("Couldn't make the QR code. The link is too long."));
+        }
         if self.open_failed {
-            body = body.child(
-                div()
-                    .text_size(crate::theme::text::LABEL)
-                    .text_color(cx.theme().danger)
-                    .child("Couldn't open the link. Copy it and open it in a browser."),
-            );
+            body = body.child(failure("Couldn't open the link. Copy it and open it in a browser."));
         }
         use widgets::{FooterAction, Pill};
         let footer = widgets::footer(
@@ -96,7 +98,7 @@ impl Render for UrlWindow {
             cx,
         );
         let title = if self.wants_qr { "QR code" } else { "Upload finished" };
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title(title).flat())
             .child(body)
             .child(footer)

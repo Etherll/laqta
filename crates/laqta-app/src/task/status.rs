@@ -46,9 +46,31 @@ impl Queue {
         if let Some(rx) = wait {
             // The releasing permit hands its slot to this job, so `running` already counts it.
             // The sender lives in `self`, which this future keeps alive, so the wait is not cancelled.
-            let _ = rx.await;
+            let mut waiting = Waiting { rx: Some(rx), queue: Arc::clone(&self) };
+            if let Some(rx) = waiting.rx.as_mut() {
+                let _ = rx.await;
+            }
+            // Handed over: the permit below holds it now.
+            waiting.rx = None;
         }
         Permit { queue: self }
+    }
+}
+
+/// A wait for a slot. Dropped before it ends (a stop won the race), it closes the wait, and a slot already handed to
+/// it goes on to the next waiter: otherwise it would stay counted as running for good.
+struct Waiting {
+    rx: Option<oneshot::Receiver<()>>,
+    queue: Arc<Queue>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else { return };
+        rx.close();
+        if let Ok(Some(())) = rx.try_recv() {
+            drop(Permit { queue: Arc::clone(&self.queue) });
+        }
     }
 }
 
@@ -69,6 +91,39 @@ impl Drop for Permit {
     }
 }
 
+/// A job's slot, which it gives up while it waits for the user: an open editor holds up no other capture.
+pub(super) struct Slot {
+    queue: Arc<Queue>,
+    held: Mutex<Option<Permit>>,
+}
+
+impl Slot {
+    pub(super) async fn take(queue: Arc<Queue>) -> Slot {
+        let permit = Arc::clone(&queue).acquire().await;
+        Slot { queue, held: Mutex::new(Some(permit)) }
+    }
+
+    fn hold(&self, permit: Option<Permit>) -> Option<Permit> {
+        std::mem::replace(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner), permit)
+    }
+
+    /// Gives the slot up, waits for `answer`, and takes a slot again. A job stopped meanwhile does not wait for
+    /// one: it ends at its next checkpoint.
+    pub(super) async fn lend<T>(&self, stop: &StopFlag, answer: impl Future<Output = T>) -> T {
+        drop(self.hold(None));
+        let answer = answer.await;
+        let acquire = async { Some(Arc::clone(&self.queue).acquire().await) };
+        let stopped = async {
+            stop.wait().await;
+            None
+        };
+        if let Some(permit) = futures_lite::future::or(stopped, acquire).await {
+            drop(self.hold(Some(permit)));
+        }
+        answer
+    }
+}
+
 /// Jobs that have not finished, with their stop flags. A job leaves the map when it finishes, or when a
 /// stop request finds it still queued.
 #[derive(Default)]
@@ -78,7 +133,36 @@ pub(super) struct Jobs {
 
 struct Entry {
     running: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopFlag>,
+}
+
+/// Whether a job was asked to stop.
+#[derive(Default)]
+pub(super) struct StopFlag {
+    set: AtomicBool,
+    waiting: Mutex<Vec<oneshot::Sender<()>>>,
+}
+
+impl StopFlag {
+    pub(super) fn is_set(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        for waiter in self.waiting.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Ends when the stop is asked for.
+    pub(super) async fn wait(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
+        if !self.is_set() {
+            let _ = rx.await;
+        }
+    }
 }
 
 /// What a stop request found.
@@ -86,7 +170,7 @@ pub(super) enum Stop {
     Unknown,
     /// Still waiting for a capture slot. It is removed, so it never runs.
     Queued,
-    /// Running. Its flag is set, and it stops at its next checkpoint.
+    /// Running. Its flag is set, and it stops at its next checkpoint, or in the middle of its upload.
     Running,
 }
 
@@ -96,7 +180,7 @@ impl Jobs {
     }
 
     pub(super) fn add(&self, id: TaskId) {
-        self.lock().insert(id, Entry { running: false, stop: Arc::new(AtomicBool::new(false)) });
+        self.lock().insert(id, Entry { running: false, stop: Arc::default() });
     }
 
     pub(super) fn contains(&self, id: TaskId) -> bool {
@@ -104,7 +188,7 @@ impl Jobs {
     }
 
     /// Marks the job running and returns its stop flag. `None` if it was stopped while queued.
-    pub(super) fn start(&self, id: TaskId) -> Option<Arc<AtomicBool>> {
+    pub(super) fn start(&self, id: TaskId) -> Option<Arc<StopFlag>> {
         let mut entries = self.lock();
         let entry = entries.get_mut(&id)?;
         entry.running = true;
@@ -119,7 +203,7 @@ impl Jobs {
         let mut entries = self.lock();
         let Some(entry) = entries.get(&id) else { return Stop::Unknown };
         if entry.running {
-            entry.stop.store(true, Ordering::SeqCst);
+            entry.stop.set();
             return Stop::Running;
         }
         entries.remove(&id);
@@ -157,5 +241,27 @@ impl Reporter {
 
     pub(super) fn emit(&self, event: TaskEvent) {
         let _ = self.events.try_broadcast(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures_lite::future::{block_on, poll_once};
+
+    use super::Queue;
+
+    /// A wait dropped after the slot was handed to it (a stop won the race) passes the slot on.
+    #[test]
+    fn a_wait_given_up_after_its_slot_came_frees_it() {
+        let queue = Arc::new(Queue::new(1));
+        let first = block_on(Arc::clone(&queue).acquire());
+        let mut second = Box::pin(Arc::clone(&queue).acquire());
+        assert!(block_on(poll_once(&mut second)).is_none(), "the one slot is taken");
+        drop(first);
+        drop(second);
+        let third = block_on(poll_once(Box::pin(Arc::clone(&queue).acquire())));
+        assert!(third.is_some(), "the slot is free again");
     }
 }

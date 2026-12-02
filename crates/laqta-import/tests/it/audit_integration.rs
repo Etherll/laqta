@@ -38,6 +38,15 @@ fn audit_bug_ftp_selected_account_ignored() {
     assert_eq!(ftp.values.get("host").map(String::as_str), Some("used.example"), "warnings: {:?}", r.warnings);
 }
 
+/// The account kinds ShareX names as file destinations map to their Laqta ids.
+#[test]
+fn imported_accounts_stay_the_destinations() {
+    for (name, id) in [("OwnCloud", "nextcloud"), ("AzureStorage", "azure-blob"), ("BackblazeB2", "backblaze-b2"), ("Email", "email")] {
+        let app = format!(r#"{{"DefaultTaskSettings": {{"FileDestination": "{name}"}}}}"#);
+        assert_eq!(import(&[("ApplicationConfig.json", &app)]).settings.defaults.upload.file_destination, id);
+    }
+}
+
 /// `CustomDomain` only applies when `UseCustomCNAME` is on.
 #[test]
 fn audit_bug_s3_custom_domain_ignores_switch() {

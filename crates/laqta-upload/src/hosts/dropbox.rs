@@ -8,7 +8,7 @@ use laqta_ports::{BoxFuture, Destination, ProgressCallback, UploadError, UploadR
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::hosts::{bearer, call, data_bytes, json, json_body, upload_call};
+use crate::hosts::{bearer, call, check, data_bytes, http_error, json, json_body, status_error, upload_call};
 use crate::oauth::{OAuth, OAuthConfig};
 
 /// The production API root for RPC calls.
@@ -50,6 +50,11 @@ struct Shared {
     url: String,
 }
 
+#[derive(Deserialize)]
+struct SharedLinks {
+    links: Vec<Shared>,
+}
+
 impl Dropbox {
     /// `direct_link` turns the shared page link into a direct-download link.
     pub fn new(oauth: Arc<OAuth>, api_base: String, content_base: String, direct_link: bool) -> Self {
@@ -69,10 +74,24 @@ impl Dropbox {
         let uploaded: Uploaded = json(&response)?;
 
         let mut share = Request::new(Method::Post, format!("{}/2/sharing/create_shared_link_with_settings", self.api_base));
-        share.headers.push(authorization);
+        share.headers.push(authorization.clone());
         share.body = json_body(&json!({"path": uploaded.path_display}));
-        let shared_response = call(share, Some(self.oauth.as_ref())).await?;
-        let shared: Shared = json(&shared_response)?;
+        let shared_response = laqta_http::send(share).await.map_err(http_error)?;
+        // Dropbox keeps one link per file, and answers the same file uploaded again with the copy it has.
+        let (shared, shared_response) = if shared_response.status == 409 && shared_response.text().contains("shared_link_already_exists") {
+            let mut list = Request::new(Method::Post, format!("{}/2/sharing/list_shared_links", self.api_base));
+            list.headers.push(authorization);
+            list.body = json_body(&json!({"path": uploaded.path_display, "direct_only": true}));
+            // Without the sign-in: an app key with no `sharing.read` scope is refused here, and stays signed in.
+            let listed = call(list, None).await?;
+            let Some(link) = json::<SharedLinks>(&listed)?.links.into_iter().next() else {
+                return Err(status_error(shared_response.status, shared_response.text()));
+            };
+            (link, listed)
+        } else {
+            let response = check(shared_response, Some(self.oauth.as_ref()))?;
+            (json(&response)?, response)
+        };
         let url = if self.direct_link { direct_link(&shared.url) } else { shared.url };
         Ok(UploadResult { url: Some(url), thumbnail_url: None, deletion_url: None, response: shared_response.text() })
     }

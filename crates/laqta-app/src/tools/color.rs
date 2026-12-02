@@ -85,7 +85,8 @@ fn linear(c: f64) -> f64 {
 }
 
 /// Reads a colour from text: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` (the six and eight digit forms also without the
-/// `#`), `rgb(…)` or `rgba(…)`, `hsl(…)` or `hsla(…)`, or one of the 16 basic CSS colour names. Anything else is `None`.
+/// `#`), `rgb(…)` or `rgba(…)`, `hsl(…)` or `hsla(…)`, `hsv(…)` or `hsb(…)`, `cmyk(…)`, `linear(…)`, or one of the
+/// 16 basic CSS colour names. Anything else is `None`.
 pub fn parse_color(text: &str) -> Option<Rgba> {
     let text = text.trim().to_ascii_lowercase();
     if let Some(digits) = text.strip_prefix('#') {
@@ -99,6 +100,15 @@ pub fn parse_color(text: &str) -> Option<Rgba> {
     }
     if let Some(args) = function_args(&text, "hsla").or_else(|| function_args(&text, "hsl")) {
         return parse_hsl(&args);
+    }
+    if let Some(args) = function_args(&text, "hsv").or_else(|| function_args(&text, "hsb")) {
+        return parse_hsv(&args);
+    }
+    if let Some(args) = function_args(&text, "cmyk") {
+        return parse_cmyk(&args);
+    }
+    if let Some(args) = function_args(&text, "linear") {
+        return parse_linear(&args);
     }
     named(&text)
 }
@@ -146,9 +156,43 @@ fn parse_hsl(args: &[&str]) -> Option<Rgba> {
         Some(alpha) => alpha_byte(alpha)?,
         None => 255,
     };
-    let hue = h.strip_suffix("deg").unwrap_or(h).parse::<f64>().ok()?.rem_euclid(360.0);
-    let (r, g, b) = hsl_to_rgb(hue, percent_value(s)? / 100.0, percent_value(l)? / 100.0);
+    let (r, g, b) = hsl_to_rgb(parse_hue(h)?, percent_value(s)? / 100.0, percent_value(l)? / 100.0);
     Some(Rgba { r, g, b, a })
+}
+
+/// `hsv(h, s%, v%)` or `hsb(…)`, read as `parse_hsl` reads `hsl`.
+fn parse_hsv(args: &[&str]) -> Option<Rgba> {
+    let [h, s, v] = args else { return None };
+    let (r, g, b) = hsv_to_rgb(parse_hue(h)?, percent_value(s)? / 100.0, percent_value(v)? / 100.0);
+    Some(Rgba::rgb(r, g, b))
+}
+
+/// `cmyk(c%, m%, y%, k%)`, each 0..=100 with the percent sign optional.
+fn parse_cmyk(args: &[&str]) -> Option<Rgba> {
+    let [c, m, y, k] = args else { return None };
+    // The share of each ink's channel left after the black is added.
+    let unblacked = 1.0 - percent_value(k)? / 100.0;
+    let channel = |ink: &str| -> Option<u8> { Some(((1.0 - percent_value(ink)? / 100.0) * unblacked * 255.0).round() as u8) };
+    Some(Rgba::rgb(channel(c)?, channel(m)?, channel(y)?))
+}
+
+/// `linear(r, g, b)`: linear-light channels, each 0..=1.
+fn parse_linear(args: &[&str]) -> Option<Rgba> {
+    let [r, g, b] = args else { return None };
+    let channel = |text: &str| text.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)).map(srgb_byte);
+    Some(Rgba::rgb(channel(r)?, channel(g)?, channel(b)?))
+}
+
+/// The sRGB byte of a linear-light value, 0..=1: the inverse of `linear`.
+fn srgb_byte(linear: f64) -> u8 {
+    let encoded = if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// A hue in degrees, with an optional `deg`, wrapped into 0..360.
+fn parse_hue(text: &str) -> Option<f64> {
+    let hue = text.strip_suffix("deg").unwrap_or(text).parse::<f64>().ok().filter(|h| h.is_finite())?;
+    Some(hue.rem_euclid(360.0))
 }
 
 /// A channel: 0..=255, or a percentage of it.
@@ -177,6 +221,18 @@ fn percent_value(text: &str) -> Option<f64> {
 /// HSL to RGB bytes. `hue` is in degrees (0..360), `sat` and `light` are 0..=1.
 fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> (u8, u8, u8) {
     let chroma = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    hue_to_rgb(hue, chroma, light - chroma / 2.0)
+}
+
+/// HSV to RGB bytes. `hue` is in degrees (0..360), `sat` and `val` are 0..=1.
+fn hsv_to_rgb(hue: f64, sat: f64, val: f64) -> (u8, u8, u8) {
+    let chroma = val * sat;
+    hue_to_rgb(hue, chroma, val - chroma)
+}
+
+/// The RGB bytes of `hue` (0..360). `chroma` is the spread between the largest and smallest channel, and `m` is added
+/// to every channel (0..=1).
+fn hue_to_rgb(hue: f64, chroma: f64, m: f64) -> (u8, u8, u8) {
     let sector = hue / 60.0;
     let x = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
     let (r, g, b) = match sector as u32 {
@@ -187,7 +243,6 @@ fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> (u8, u8, u8) {
         4 => (x, 0.0, chroma),
         _ => (chroma, 0.0, x),
     };
-    let m = light - chroma / 2.0;
     let byte = |v: f64| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (byte(r), byte(g), byte(b))
 }

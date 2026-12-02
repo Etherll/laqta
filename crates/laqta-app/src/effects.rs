@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use laqta_domain::Bitmap;
 use laqta_domain::effects::draw::Draw;
 use laqta_domain::effects::{Effect, Preset, TextSpec};
+use laqta_domain::naming::{self, NameContext};
 use laqta_imaging::effects::EffectContext;
 use laqta_ports::AppError;
 
@@ -47,6 +48,32 @@ fn asset_paths(preset: &Preset) -> Vec<String> {
     paths
 }
 
+/// `preset` with the name tokens in its texts expanded ("%y-%mo-%d"), as ShareX expands them.
+fn with_tokens(mut preset: Preset, ports: &Ports, size: (u32, u32)) -> Preset {
+    let no_files = |_: &str| -> Vec<String> { Vec::new() };
+    let mut rng = || ports.rng.next_u64();
+    let mut names = NameContext {
+        now: ports.clock.now(),
+        unix_seconds: ports.clock.unix_seconds(),
+        window_title: "",
+        process_name: "",
+        width: Some(size.0),
+        height: Some(size.1),
+        counter: 1,
+        user_name: &ports.host.user_name,
+        user_login: &ports.host.user_login,
+        computer_name: &ports.host.computer_name,
+        read_lines: &no_files,
+        rng: &mut rng,
+    };
+    for item in &mut preset.effects {
+        if let Effect::Draw(Draw::Text { text, .. } | Draw::TextEx { text, .. }) = &mut item.effect {
+            text.text = naming::expand(&text.text, &mut names);
+        }
+    }
+    preset
+}
+
 impl EffectRunner {
     pub(crate) fn attach_text(&self, text: EffectText) {
         // The first one stays: fonts do not change while the process runs.
@@ -66,6 +93,7 @@ impl EffectRunner {
                 assets.insert(path, bitmap);
             }
         }
+        let preset = with_tokens(preset, ports, (image.width(), image.height()));
         let text = self.text.get().cloned();
         task::compute(ports.spawner.as_ref(), move || {
             let asset = |path: &str| assets.get(path).cloned();

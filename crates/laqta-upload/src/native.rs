@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use laqta_domain::hosts::{HostAccount, HostKind};
-use laqta_ports::{Destination, Rng, SecretStore, Shell, Shortener};
+use laqta_ports::{BoxFuture, Destination, ProgressCallback, Rng, SecretStore, Shell, Shortener, UploadError, UploadRequest, UploadResult};
 
 use crate::oauth::OAuth;
 
@@ -15,6 +15,8 @@ pub struct HostDeps {
     /// Must be a cryptographically secure generator: it makes the PKCE verifiers.
     pub csprng: Arc<dyn Rng>,
     pub now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// What the browser says once a sign-in comes back to Laqta, in the user's language.
+    pub signed_in_text: crate::oauth::SignedInText,
 }
 
 impl std::fmt::Debug for HostDeps {
@@ -35,6 +37,88 @@ impl std::fmt::Debug for NativeHosts {
     }
 }
 
+/// A destination that stores under a prefix the user wrote, whose name tokens ("shots/%y/%mo/") are read
+/// at each upload.
+struct Prefixed {
+    prefix: String,
+    rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    inner: Arc<dyn Destination>,
+}
+
+impl Destination for Prefixed {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn upload(&self, mut request: UploadRequest, progress: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+        let prefix = crate::sxcu::names::expand_one(&self.prefix, self.rng.as_ref(), (self.now_unix)());
+        request.file_name = format!("{prefix}{}", request.file_name);
+        self.inner.upload(request, progress)
+    }
+}
+
+/// A destination whose folder and link the user wrote with name tokens ("shots/%y/%mo"), read at each upload.
+struct Dated {
+    folder: String,
+    link: String,
+    rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The destination for a folder and a link.
+    make: Box<dyn Fn(String, String) -> Arc<dyn Destination> + Send + Sync>,
+    inner: Arc<dyn Destination>,
+}
+
+impl Dated {
+    fn read(&self) -> (String, String) {
+        // The link has the folder's own tokens at its end. Reading them once gives both the same time, and
+        // leaves alone the `%20` a link may have elsewhere.
+        let at = crate::remote::literal_folder(&self.folder).len();
+        let (head, tokens) = (&self.folder[..at], self.folder[at..].trim_end_matches('/'));
+        let today = crate::sxcu::names::expand_one(tokens, self.rng.as_ref(), (self.now_unix)());
+        (format!("{head}{today}"), self.link.replace(tokens, &today))
+    }
+}
+
+/// The destination `make` gives for the account's folder and link.
+fn dated(
+    deps: &HostDeps,
+    account: &HostAccount,
+    make: impl Fn(String, String) -> Arc<dyn Destination> + Send + Sync + 'static,
+) -> Arc<dyn Destination> {
+    let (folder, link) = (account.get("directory").to_owned(), account.get("url_base").to_owned());
+    let inner = make(folder.clone(), link.clone());
+    if !folder.contains('%') {
+        return inner;
+    }
+    Arc::new(Dated { folder, link, rng: deps.csprng.clone(), now_unix: deps.now_unix.clone(), make: Box::new(make), inner })
+}
+
+impl Destination for Dated {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn upload(&self, request: UploadRequest, progress: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+        let (folder, link) = self.read();
+        let today = (self.make)(folder, link);
+        Box::pin(async move { today.upload(request, progress).await })
+    }
+}
+
+/// `inner`, under the account's path prefix.
+fn prefixed(deps: &HostDeps, account: &HostAccount, inner: Arc<dyn Destination>) -> Arc<dyn Destination> {
+    Arc::new(Prefixed { prefix: account.get("path_prefix").into(), rng: deps.csprng.clone(), now_unix: deps.now_unix.clone(), inner })
+}
+
 fn oauth(deps: &HostDeps, mut config: crate::oauth::OAuthConfig, client_id: &str, secret: Option<String>, key: &str) -> Arc<OAuth> {
     if !client_id.is_empty() {
         config.client_id = client_id.to_string();
@@ -42,7 +126,10 @@ fn oauth(deps: &HostDeps, mut config: crate::oauth::OAuthConfig, client_id: &str
     if secret.is_some() {
         config.client_secret = secret;
     }
-    Arc::new(OAuth::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), key, deps.now_unix.clone()))
+    Arc::new(
+        OAuth::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), key, deps.now_unix.clone())
+            .with_signed_in_text(deps.signed_in_text.clone()),
+    )
 }
 
 fn secret(deps: &HostDeps, account: &HostAccount, field: &str) -> Option<String> {
@@ -109,18 +196,18 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 if let Some(sk) = secret(deps, a, "secret_access_key") {
                     let _ = deps.secrets.set(s3::SECRET_KEY, &sk);
                 }
-                let opt = |k: &str| Some(a.get(k).to_string()).filter(|s| !s.is_empty());
+                let opt = |k: &str| Some(a.get(k).trim().to_string()).filter(|s| !s.is_empty());
                 let cfg = s3::S3Config {
                     endpoint: a.get("endpoint").into(),
                     region: a.get("region").into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     access_key_id: a.get("access_key_id").into(),
                     use_path_style: a.flag("use_path_style"),
                     public_url_base: opt("public_url_base"),
                     acl_public_read: a.flag("acl_public_read"),
                 };
-                out.destinations.push(Arc::new(s3::S3::new(cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(s3::S3::new(cfg, deps.secrets.clone()))));
             }
             #[cfg(feature = "host-ftp")]
             HostKind::Ftp => {
@@ -128,21 +215,20 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 if let Some(pw) = secret(deps, a, "password") {
                     let _ = deps.secrets.set(ftp::PASSWORD_KEY, &pw);
                 }
-                let tls = match a.get("tls").trim() {
-                    "explicit" => ftp::FtpTls::Explicit,
-                    "implicit" => ftp::FtpTls::Implicit,
-                    _ => ftp::FtpTls::None,
-                };
+                let tls = ftp::FtpTls::from_setting(a.get("tls"));
                 let cfg = ftp::FtpConfig {
                     host: a.get("host").into(),
                     port: port(a, 21),
                     username: a.get("username").into(),
-                    directory: a.get("directory").into(),
-                    url_base: a.get("url_base").into(),
-                    passive: true,
+                    directory: String::new(),
+                    url_base: String::new(),
+                    passive: !a.flag("active"),
                     tls,
                 };
-                out.destinations.push(Arc::new(ftp::Ftp::new(cfg, deps.secrets.clone())));
+                let secrets = deps.secrets.clone();
+                out.destinations.push(dated(deps, a, move |directory, url_base| {
+                    Arc::new(ftp::Ftp::new(ftp::FtpConfig { directory, url_base, ..cfg.clone() }, secrets.clone()))
+                }));
             }
             #[cfg(feature = "host-sftp")]
             HostKind::Sftp => {
@@ -156,10 +242,13 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     port: port(a, 22),
                     username: a.get("username").into(),
                     key_path: (!key.is_empty()).then(|| key.into()),
-                    directory: a.get("directory").into(),
-                    url_base: a.get("url_base").into(),
+                    directory: String::new(),
+                    url_base: String::new(),
                 };
-                out.destinations.push(Arc::new(sftp::Sftp::new(cfg, deps.secrets.clone())));
+                let secrets = deps.secrets.clone();
+                out.destinations.push(dated(deps, a, move |directory, url_base| {
+                    Arc::new(sftp::Sftp::new(sftp::SftpConfig { directory, url_base, ..cfg.clone() }, secrets.clone()))
+                }));
             }
             #[cfg(feature = "host-shared-folder")]
             HostKind::SharedFolder => {
@@ -217,11 +306,7 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
             }
             HostKind::Smtp => {
                 use crate::hosts::smtp;
-                let tls = match a.get("tls").trim() {
-                    "tls" => smtp::SmtpTls::Tls,
-                    "none" => smtp::SmtpTls::None,
-                    _ => smtp::SmtpTls::StartTls,
-                };
+                let tls = smtp::SmtpTls::from_setting(a.get("tls"));
                 let config = smtp::SmtpConfig {
                     host: a.get("host").into(),
                     port: port(a, 587),
@@ -237,13 +322,8 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 use crate::hosts::flickr::{Flickr, FlickrConfig, FlickrEndpoints};
                 let config =
                     FlickrConfig { api_key: a.get("api_key").into(), public: a.flag("public"), endpoints: FlickrEndpoints::production() };
-                out.destinations.push(Arc::new(Flickr::new(
-                    config,
-                    deps.secrets.clone(),
-                    deps.shell.clone(),
-                    deps.csprng.clone(),
-                    deps.now_unix.clone(),
-                )));
+                let flickr = Flickr::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), deps.now_unix.clone());
+                out.destinations.push(Arc::new(flickr.with_signed_in_text(deps.signed_in_text.clone())));
             }
             HostKind::Box => {
                 use crate::hosts::box_com as b;
@@ -268,11 +348,11 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 let cfg = g::GcsConfig {
                     endpoint: g::GCS_ENDPOINT.into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     access_key_id: a.get("access_key_id").into(),
                     public_url_base: public,
                 };
-                out.destinations.push(Arc::new(g::GoogleCloudStorage::new(&cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(g::GoogleCloudStorage::new(&cfg, deps.secrets.clone()))));
             }
             HostKind::AzureBlob => {
                 use crate::hosts::azure_blob as az;
@@ -281,11 +361,11 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 let cfg = az::AzureConfig {
                     account: account.into(),
                     container: a.get("container").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     public_url_base: public,
                     blob_base: format!("https://{account}.blob.core.windows.net"),
                 };
-                out.destinations.push(Arc::new(az::AzureBlob::new(cfg, deps.secrets.clone(), deps.now_unix.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(az::AzureBlob::new(cfg, deps.secrets.clone(), deps.now_unix.clone()))));
             }
             HostKind::BackblazeB2 => {
                 use crate::hosts::b2;
@@ -294,14 +374,70 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                     api_base: b2::B2_API.into(),
                     key_id: a.get("key_id").into(),
                     bucket: a.get("bucket").into(),
-                    path_prefix: a.get("path_prefix").into(),
+                    path_prefix: String::new(),
                     public_url_base: public,
                 };
-                out.destinations.push(Arc::new(b2::BackblazeB2::new(cfg, deps.secrets.clone())));
+                out.destinations.push(prefixed(deps, a, Arc::new(b2::BackblazeB2::new(cfg, deps.secrets.clone()))));
             }
             #[allow(unreachable_patterns)]
             _ => tracing::warn!(kind = ?a.kind, "host not built into this binary"),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use laqta_ports::fakes::{CountingRng, FakeSecretStore, FakeShell};
+
+    use super::*;
+
+    struct Named(String);
+
+    impl Destination for Named {
+        fn id(&self) -> &str {
+            "named"
+        }
+        fn name(&self) -> &str {
+            &self.0
+        }
+        fn upload(&self, _: UploadRequest, _: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
+            Box::pin(async { Ok(UploadResult { url: Some(self.0.clone()), ..UploadResult::default() }) })
+        }
+    }
+
+    /// 2026-06-15 12:00 UTC: the year is 2026 in any local time zone.
+    const NOW: i64 = 1_781_524_800;
+
+    fn uploaded_to(directory: &str, url_base: &str) -> String {
+        let deps = HostDeps {
+            secrets: Arc::new(FakeSecretStore::default()),
+            shell: Arc::new(FakeShell::default()),
+            csprng: Arc::new(CountingRng::default()),
+            now_unix: Arc::new(|| NOW),
+            signed_in_text: crate::oauth::english_signed_in_text(),
+        };
+        let mut account = HostAccount::new(HostKind::Ftp);
+        account.values.insert("directory".into(), directory.into());
+        account.values.insert("url_base".into(), url_base.into());
+        let host = dated(&deps, &account, |folder, link| Arc::new(Named(format!("{folder} {link}"))));
+        let request = UploadRequest {
+            file_name: "a.png".into(),
+            kind: laqta_ports::UploadKind::Image,
+            data: laqta_ports::UploadData::Bytes(Vec::new()),
+            mime: "image/png".into(),
+        };
+        futures_lite::future::block_on(host.upload(request, Arc::new(|_, _| {}))).unwrap().url.unwrap()
+    }
+
+    #[test]
+    fn a_folder_with_tokens_and_its_link_are_read_at_each_upload() {
+        assert_eq!(
+            uploaded_to("/www/shots/in %y/", "https://x.test/My%20shots/in %y"),
+            "/www/shots/in 2026 https://x.test/My%20shots/in 2026"
+        );
+        assert_eq!(uploaded_to("%y", "https://x.test/%d0%9f"), "2026 https://x.test/%d0%9f");
+        assert_eq!(uploaded_to("/www/shots", "https://x.test/%y"), "/www/shots https://x.test/%y");
+    }
 }

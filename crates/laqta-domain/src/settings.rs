@@ -29,6 +29,8 @@ pub struct Settings {
     pub history: HistoryOptions,
     pub tray_click: Action,
     pub theme: Theme,
+    /// Look for a newer version once a day and say so.
+    pub check_updates: bool,
     /// UI language tag (`de`, `pt-BR`, …); `None` follows the system.
     pub language: Option<String>,
     /// Watch folders.
@@ -93,6 +95,19 @@ pub mod limits {
     pub const GIF_MAX_WIDTH: (u32, u32) = (16, 7_680);
     /// Thumbnail width or height, in pixels (0: follows the other side).
     pub const THUMBNAIL_PX: (u32, u32) = (0, 4_096);
+    /// Background and padding: the space around the image, its corners and its shadow, in pixels, and how dark the
+    /// shadow is, in percent.
+    pub const BEAUTIFY_PADDING: (u32, u32) = (0, 1_000);
+    pub const BEAUTIFY_CORNERS: (u32, u32) = (0, 500);
+    pub const BEAUTIFY_SHADOW: (u32, u32) = (0, 200);
+    pub const BEAUTIFY_SHADOW_PERCENT: (u32, u32) = (0, 100);
+    /// Size of a file that is asked about before it is uploaded, in megabytes (0: never).
+    pub const LARGE_FILE_MB: (u32, u32) = (0, 1_000_000);
+    /// How long a notification takes to fade, in milliseconds.
+    pub const TOAST_FADE_MS: (u32, u32) = (0, 5_000);
+    /// Selection screen: the pixels the magnifier shows, and the smallest drag that selects.
+    pub const MAGNIFIER_PIXELS: (u32, u32) = (5, 51);
+    pub const MIN_SELECTION: (u32, u32) = (1, 100);
     /// Scrolling capture: fixed rows at the top or bottom, in pixels.
     pub const IGNORE_ROWS: (u32, u32) = (0, 10_000);
 }
@@ -112,6 +127,10 @@ pub enum SettingsIssue {
     RelativeScreenshotsDir { workflow: Option<WorkflowId>, path: PathBuf },
     /// An automatic capture interval outside [`AutoCaptureOptions::MIN_INTERVAL_MS`, `MAX_INTERVAL_MS`].
     AutoCaptureInterval { interval_ms: u32 },
+    /// A custom action that is on but names no program: every capture that runs it would fail.
+    ActionWithoutProgram { name: String },
+    /// Two effect presets with one name: presets are found by name, so the first would run for both.
+    PresetNamedTwice { name: String },
 }
 
 impl std::fmt::Display for SettingsIssue {
@@ -130,6 +149,13 @@ impl std::fmt::Display for SettingsIssue {
                 seconds(AutoCaptureOptions::MAX_INTERVAL_MS),
                 seconds(*interval_ms)
             ),
+            SettingsIssue::ActionWithoutProgram { name } if name.trim().is_empty() => {
+                write!(f, "A custom action has no program. Choose one, or remove the action")
+            }
+            SettingsIssue::ActionWithoutProgram { name } => {
+                write!(f, "The custom action “{name}” has no program. Choose one, or remove the action")
+            }
+            SettingsIssue::PresetNamedTwice { name } => write!(f, "Two presets are named “{name}”. Give one another name"),
         }
     }
 }
@@ -161,7 +187,171 @@ pub fn validate(settings: &Settings) -> Vec<SettingsIssue> {
     if !(AutoCaptureOptions::MIN_INTERVAL_MS..=AutoCaptureOptions::MAX_INTERVAL_MS).contains(&interval) {
         issues.push(SettingsIssue::AutoCaptureInterval { interval_ms: interval });
     }
+    for action in settings.actions.iter().filter(|a| a.enabled && a.program.as_os_str().is_empty()) {
+        issues.push(SettingsIssue::ActionWithoutProgram { name: action.name.clone() });
+    }
+    if let Some(name) = crate::effects::Preset::shared_name(&settings.effect_presets) {
+        issues.push(SettingsIssue::PresetNamedTwice { name: name.to_owned() });
+    }
     issues
+}
+
+/// A number or region `Settings::bring_into_range` changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    /// A bounded number, moved from `was` to the nearest bound `now`.
+    Number { setting: &'static str, was: u32, now: u32 },
+    /// A custom capture region with no size, which was dropped.
+    EmptyRegion,
+}
+
+impl Settings {
+    /// Points every destination that names `id` (the defaults' and each workflow's) back at its default in
+    /// `defaults`: a removed uploader would fail every upload sent to it. Whether any did.
+    pub fn forget_destination(&mut self, defaults: &crate::workflow::UploadSettings, id: &str) -> bool {
+        let patches = self.workflows.iter_mut().filter_map(|w| w.patch.upload.as_mut());
+        let mut moved = false;
+        for u in std::iter::once(&mut self.defaults.upload).chain(patches) {
+            for (field, default) in [
+                (&mut u.image_destination, &defaults.image_destination),
+                (&mut u.text_destination, &defaults.text_destination),
+                (&mut u.file_destination, &defaults.file_destination),
+                (&mut u.url_shortener, &defaults.url_shortener),
+                (&mut u.url_sharer, &defaults.url_sharer),
+            ] {
+                if *field == id {
+                    field.clone_from(default);
+                    moved = true;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Brings each bounded number of the defaults back inside its [`limits`] range, so a hand-edited or
+    /// imported file cannot hand a reader a value the window would refuse. Zero means no limit where the
+    /// setting says so. Returns what changed, in the order it was checked; a second call returns nothing.
+    pub fn bring_into_range(&mut self) -> Vec<Adjustment> {
+        let mut moved = clamp_task(&mut self.defaults);
+        // A workflow's own sections are read the same way, so they are held to the same ranges.
+        for workflow in &mut self.workflows {
+            let mut task = TaskSettings::effective(&self.defaults, &workflow.patch);
+            moved.extend(clamp_task(&mut task));
+            let p = &mut workflow.patch;
+            if p.recording.is_some() {
+                p.recording = Some(task.recording);
+            }
+            if p.general.is_some() {
+                p.general = Some(task.general);
+            }
+            if p.capture.is_some() {
+                p.capture = Some(task.capture);
+            }
+            if p.image.is_some() {
+                p.image = Some(task.image);
+            }
+            if p.upload.is_some() {
+                p.upload = Some(task.upload);
+            }
+            if p.beautify.is_some() {
+                p.beautify = Some(task.beautify);
+            }
+        }
+        moved
+    }
+}
+
+/// Brings the bounded numbers of one set of task settings into range; see [`Settings::bring_into_range`].
+fn clamp_task(d: &mut TaskSettings) -> Vec<Adjustment> {
+    use crate::record::Quality;
+    let mut moved = Vec::new();
+    moved.extend(clamp_number("fps", &mut d.recording.fps, limits::FPS));
+    moved.extend(clamp_number("gif_fps", &mut d.recording.gif_fps, limits::GIF_FPS));
+    if d.recording.gif_max_width != 0 {
+        moved.extend(clamp_number("gif_max_width", &mut d.recording.gif_max_width, limits::GIF_MAX_WIDTH));
+    }
+    moved.extend(clamp_number("countdown_secs", &mut d.recording.countdown_secs, limits::COUNTDOWN_SECS));
+    moved.extend(clamp_number("fixed_duration_secs", &mut d.recording.fixed_duration_secs, limits::FIXED_DURATION_SECS));
+    moved.extend(clamp_number("toast.duration_ms", &mut d.general.toast.duration_ms, limits::TOAST_DURATION_MS));
+    moved.extend(clamp_number("toast.fade_ms", &mut d.general.toast.fade_ms, limits::TOAST_FADE_MS));
+    moved.extend(clamp_number("region.magnifier_pixels", &mut d.capture.region.magnifier_pixels, limits::MAGNIFIER_PIXELS));
+    moved.extend(clamp_number("region.min_size", &mut d.capture.region.min_size, limits::MIN_SELECTION));
+    moved.extend(clamp_number("delay_ms", &mut d.capture.delay_ms, limits::DELAY_MS));
+    moved.extend(clamp_number("thumbnail_width", &mut d.image.thumbnail_width, limits::THUMBNAIL_PX));
+    moved.extend(clamp_number("thumbnail_height", &mut d.image.thumbnail_height, limits::THUMBNAIL_PX));
+    moved.extend(clamp_number("retries", &mut d.upload.retries, limits::RETRIES));
+    const MB: u64 = 1024 * 1024;
+    let most = limits::LARGE_FILE_MB.1;
+    if d.upload.large_file_warning_bytes / MB > u64::from(most) {
+        let was = u32::try_from(d.upload.large_file_warning_bytes / MB).unwrap_or(u32::MAX);
+        d.upload.large_file_warning_bytes = u64::from(most) * MB;
+        moved.push(Adjustment::Number { setting: "large_file_warning_mb", was, now: most });
+    }
+    moved.extend(clamp_number("beautify.padding", &mut d.beautify.padding, limits::BEAUTIFY_PADDING));
+    moved.extend(clamp_number("beautify.corner_radius", &mut d.beautify.corner_radius, limits::BEAUTIFY_CORNERS));
+    moved.extend(clamp_number("beautify.shadow_size", &mut d.beautify.shadow_size, limits::BEAUTIFY_SHADOW));
+    // The window refuses an empty region, and an untouched one would block every later Save.
+    if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
+        d.capture.custom_region = None;
+        moved.push(Adjustment::EmptyRegion);
+    }
+    let o = &mut d.capture.scrolling;
+    moved.extend(clamp_number("scrolling.start_delay_ms", &mut o.start_delay_ms, limits::DELAY_MS));
+    moved.extend(clamp_number("scrolling.scroll_delay_ms", &mut o.scroll_delay_ms, limits::SCROLL_DELAY_MS));
+    moved.extend(clamp_number("scrolling.max_frames", &mut o.max_frames, limits::SCROLL_FRAMES));
+    moved.extend(clamp_number("scrolling.scroll_amount", &mut o.scroll_amount, limits::SCROLL_AMOUNT));
+    moved.extend(clamp_number("scrolling.ignore_top", &mut o.ignore_top, limits::IGNORE_ROWS));
+    moved.extend(clamp_number("scrolling.ignore_bottom", &mut o.ignore_bottom, limits::IGNORE_ROWS));
+    match &mut d.recording.quality {
+        Quality::Bitrate(kbps) => moved.extend(clamp_number("quality.bitrate", kbps, limits::BITRATE_KBPS)),
+        Quality::Crf(crf) => {
+            let mut value = u32::from(*crf);
+            moved.extend(clamp_number("quality.crf", &mut value, limits::CRF));
+            *crf = u8::try_from(value).unwrap_or(u8::MAX);
+        }
+        _ => {}
+    }
+    let e = &mut d.recording.encode;
+    // Zero means no limit for these two, so only a set number is brought back into range.
+    if e.max_height != 0 {
+        moved.extend(clamp_number("encode.max_height", &mut e.max_height, limits::MAX_HEIGHT));
+    }
+    if e.target_size_mb != 0 {
+        moved.extend(clamp_number("encode.target_size_mb", &mut e.target_size_mb, limits::TARGET_SIZE_MB));
+    }
+    moved.extend(clamp_number("encode.keyframe_secs", &mut e.keyframe_secs, limits::KEYFRAME_SECS));
+    moved.extend(clamp_number("encode.audio_kbps", &mut e.audio_kbps, limits::AUDIO_KBPS));
+    // The clamp works on u32; the two fields below are narrower, and their bounds fit them.
+    let mut colors = u32::from(e.gif_colors);
+    moved.extend(clamp_number("encode.gif_colors", &mut colors, limits::GIF_COLORS));
+    e.gif_colors = u16::try_from(colors).unwrap_or(u16::MAX);
+    let mut webp = u32::from(e.webp_quality);
+    moved.extend(clamp_number("encode.webp_quality", &mut webp, limits::WEBP_QUALITY));
+    e.webp_quality = u8::try_from(webp).unwrap_or(u8::MAX);
+    let mut jpeg = u32::from(d.image.jpeg_quality);
+    moved.extend(clamp_number("image.jpeg_quality", &mut jpeg, limits::JPEG_QUALITY));
+    d.image.jpeg_quality = u8::try_from(jpeg).unwrap_or(u8::MAX);
+    let mut camera = u32::from(d.recording.camera.size_percent);
+    moved.extend(clamp_number("camera.size_percent", &mut camera, limits::CAMERA_SIZE_PERCENT));
+    d.recording.camera.size_percent = u8::try_from(camera).unwrap_or(u8::MAX);
+    let shadow = d.beautify.shadow_opacity;
+    if !(0.0..=1.0).contains(&shadow) {
+        d.beautify.shadow_opacity = if shadow.is_nan() { 0.5 } else { shadow.clamp(0.0, 1.0) };
+        let percent = |opacity: f32| (opacity * 100.0).round() as u32;
+        moved.push(Adjustment::Number {
+            setting: "beautify.shadow_strength",
+            was: percent(shadow),
+            now: percent(d.beautify.shadow_opacity),
+        });
+    }
+    moved
+}
+
+/// Clamps `value` into `bounds`, and says what it was when that changed it.
+fn clamp_number(setting: &'static str, value: &mut u32, (min, max): (u32, u32)) -> Option<Adjustment> {
+    let was = *value;
+    *value = was.clamp(min, max);
+    (*value != was).then_some(Adjustment::Number { setting, was, now: *value })
 }
 
 /// Which background remover runs.
@@ -334,6 +524,7 @@ impl Settings {
             history: HistoryOptions::default(),
             tray_click: Action::OpenMainWindow,
             theme: Theme::System,
+            check_updates: true,
             language: None,
             watch_folders: Vec::new(),
             auto_capture: AutoCaptureOptions::default(),
@@ -429,6 +620,40 @@ mod tests {
     use crate::image::ImageFormat;
     use crate::workflow::ImageSettings;
     use serde::Deserialize;
+
+    #[test]
+    fn an_action_that_is_on_needs_a_program() {
+        let mut s = Settings::default_for(std::env::temp_dir());
+        let action = |name: &str, enabled| crate::workflow::ExternalAction { name: name.into(), enabled, ..Default::default() };
+        s.actions = vec![action("off", false), action("tidy", true), action(" ", true)];
+        let said: Vec<String> = validate(&s).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "The custom action “tidy” has no program. Choose one, or remove the action",
+                "A custom action has no program. Choose one, or remove the action",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removed_uploader_leaves_no_destination_naming_it() {
+        let dir = std::env::temp_dir();
+        let mut s = Settings::default_for(dir.clone());
+        let defaults = Settings::default_for(dir).defaults.upload;
+        s.defaults.upload.image_destination = "custom:mine".into();
+        let mut patch = defaults.clone();
+        patch.url_sharer = "custom:mine".into();
+        let mut w = s.workflows[0].clone();
+        w.patch.upload = Some(patch);
+        s.workflows.push(w);
+
+        assert!(s.forget_destination(&defaults, "custom:mine"));
+        assert_eq!(s.defaults.upload.image_destination, defaults.image_destination);
+        let last = s.workflows.last().and_then(|w| w.patch.upload.clone()).unwrap_or_default();
+        assert_eq!(last.url_sharer, defaults.url_sharer);
+        assert!(!s.forget_destination(&defaults, "custom:mine"), "nothing names it any more");
+    }
 
     #[test]
     fn validate_accepts_the_defaults_and_names_a_relative_screenshots_folder() {
@@ -572,6 +797,190 @@ mod tests {
         let empty = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(std::iter::empty::<(&str, &str)>());
         let loaded = Settings::deserialize(empty).expect("an empty object is valid settings");
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn default_settings_need_no_adjustment() {
+        assert!(Settings::default().bring_into_range().is_empty());
+    }
+
+    #[test]
+    fn every_bounded_number_is_brought_to_its_upper_limit() {
+        use crate::record::{EncodeOptions, Quality};
+        let mut s = Settings::default();
+        let d = &mut s.defaults;
+        d.recording.fps = u32::MAX;
+        d.recording.gif_fps = u32::MAX;
+        d.recording.gif_max_width = u32::MAX;
+        d.recording.countdown_secs = u32::MAX;
+        d.recording.fixed_duration_secs = u32::MAX;
+        d.general.toast.duration_ms = u32::MAX;
+        d.general.toast.fade_ms = u32::MAX;
+        d.capture.region.magnifier_pixels = u32::MAX;
+        d.capture.region.min_size = u32::MAX;
+        d.capture.delay_ms = u32::MAX;
+        d.image.thumbnail_width = u32::MAX;
+        d.image.thumbnail_height = u32::MAX;
+        d.upload.retries = u32::MAX;
+        d.upload.large_file_warning_bytes = u64::MAX;
+        d.beautify.padding = u32::MAX;
+        d.beautify.corner_radius = u32::MAX;
+        d.beautify.shadow_size = u32::MAX;
+        d.capture.scrolling.start_delay_ms = u32::MAX;
+        d.capture.scrolling.scroll_delay_ms = u32::MAX;
+        d.capture.scrolling.max_frames = u32::MAX;
+        d.capture.scrolling.scroll_amount = u32::MAX;
+        d.capture.scrolling.ignore_top = u32::MAX;
+        d.capture.scrolling.ignore_bottom = u32::MAX;
+        d.recording.quality = Quality::Bitrate(u32::MAX);
+        d.recording.encode = EncodeOptions {
+            max_height: u32::MAX,
+            target_size_mb: u32::MAX,
+            keyframe_secs: u32::MAX,
+            audio_kbps: u32::MAX,
+            gif_colors: u16::MAX,
+            webp_quality: u8::MAX,
+            ..EncodeOptions::default()
+        };
+        assert_eq!(s.bring_into_range().len(), 30);
+        assert_eq!(s.defaults.upload.large_file_warning_bytes, u64::from(limits::LARGE_FILE_MB.1) * 1024 * 1024);
+        let d = &s.defaults;
+        let e = &d.recording.encode;
+        assert_eq!(
+            [
+                d.recording.fps,
+                d.recording.gif_fps,
+                d.recording.gif_max_width,
+                d.recording.countdown_secs,
+                d.recording.fixed_duration_secs,
+                d.general.toast.duration_ms,
+                d.general.toast.fade_ms,
+                d.capture.region.magnifier_pixels,
+                d.capture.region.min_size,
+                d.capture.delay_ms,
+                d.image.thumbnail_width,
+                d.image.thumbnail_height,
+                d.upload.retries,
+                d.beautify.padding,
+                d.beautify.corner_radius,
+                d.beautify.shadow_size,
+                d.capture.scrolling.start_delay_ms,
+                d.capture.scrolling.scroll_delay_ms,
+                d.capture.scrolling.max_frames,
+                d.capture.scrolling.scroll_amount,
+                d.capture.scrolling.ignore_top,
+                d.capture.scrolling.ignore_bottom,
+                e.max_height,
+                e.target_size_mb,
+                e.keyframe_secs,
+                e.audio_kbps,
+                u32::from(e.gif_colors),
+                u32::from(e.webp_quality),
+            ],
+            [
+                limits::FPS.1,
+                limits::GIF_FPS.1,
+                limits::GIF_MAX_WIDTH.1,
+                limits::COUNTDOWN_SECS.1,
+                limits::FIXED_DURATION_SECS.1,
+                limits::TOAST_DURATION_MS.1,
+                limits::TOAST_FADE_MS.1,
+                limits::MAGNIFIER_PIXELS.1,
+                limits::MIN_SELECTION.1,
+                limits::DELAY_MS.1,
+                limits::THUMBNAIL_PX.1,
+                limits::THUMBNAIL_PX.1,
+                limits::RETRIES.1,
+                limits::BEAUTIFY_PADDING.1,
+                limits::BEAUTIFY_CORNERS.1,
+                limits::BEAUTIFY_SHADOW.1,
+                limits::DELAY_MS.1,
+                limits::SCROLL_DELAY_MS.1,
+                limits::SCROLL_FRAMES.1,
+                limits::SCROLL_AMOUNT.1,
+                limits::IGNORE_ROWS.1,
+                limits::IGNORE_ROWS.1,
+                limits::MAX_HEIGHT.1,
+                limits::TARGET_SIZE_MB.1,
+                limits::KEYFRAME_SECS.1,
+                limits::AUDIO_KBPS.1,
+                limits::GIF_COLORS.1,
+                limits::WEBP_QUALITY.1,
+            ]
+        );
+        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(limits::BITRATE_KBPS.1));
+        assert!(s.bring_into_range().is_empty());
+    }
+
+    #[test]
+    fn a_custom_region_with_no_size_is_dropped_and_reported() {
+        use crate::geometry::PhysRect;
+        for (width, height) in [(0, 10), (10, 0)] {
+            let mut s = Settings::default();
+            s.defaults.capture.custom_region = Some(PhysRect { x: 5, y: 5, width, height });
+            assert_eq!(s.bring_into_range(), vec![Adjustment::EmptyRegion]);
+            assert!(s.defaults.capture.custom_region.is_none());
+        }
+        let mut s = Settings::default();
+        s.defaults.capture.custom_region = Some(PhysRect { x: 5, y: 5, width: 10, height: 10 });
+        assert!(s.bring_into_range().is_empty());
+        assert!(s.defaults.capture.custom_region.is_some());
+    }
+
+    /// Values the window would refuse, in the defaults or in a workflow's own sections, would block every Save.
+    #[test]
+    fn imported_values_the_window_refuses_are_brought_back() {
+        let mut s = Settings::default();
+        s.defaults.image.jpeg_quality = 150;
+        s.defaults.recording.camera.size_percent = 1;
+        s.defaults.beautify.shadow_opacity = 1.5;
+        let mut capture = s.defaults.capture.clone();
+        capture.delay_ms = 9_000_000;
+        s.workflows.push(Workflow {
+            patch: TaskSettingsPatch { capture: Some(capture), ..Default::default() },
+            id: WorkflowId(1),
+            name: "w".into(),
+            action: Action::RectangleRegion,
+            hotkey: None,
+            enabled: true,
+        });
+        assert_eq!(s.bring_into_range().len(), 4);
+        assert_eq!((s.defaults.image.jpeg_quality, s.defaults.recording.camera.size_percent), (100, 5));
+        assert_eq!(s.defaults.beautify.shadow_opacity, 1.0);
+        let patch = s.workflows.last().map(|w| w.patch.clone()).unwrap_or_default();
+        assert_eq!(patch.capture.map(|c| c.delay_ms), Some(limits::DELAY_MS.1));
+        assert!(patch.recording.is_none(), "a section the workflow does not set stays unset");
+        assert!(s.bring_into_range().is_empty());
+    }
+
+    #[test]
+    fn encoding_numbers_out_of_range_are_brought_back() {
+        use crate::record::{EncodeOptions, Quality};
+        let mut s = Settings::default();
+        s.defaults.recording.quality = Quality::Bitrate(9_000_000);
+        s.defaults.recording.encode = EncodeOptions {
+            max_height: 10,
+            keyframe_secs: 600,
+            audio_kbps: 9_999,
+            target_size_mb: 900_000,
+            gif_colors: 1,
+            webp_quality: 0,
+            ..EncodeOptions::default()
+        };
+        s.bring_into_range();
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Bitrate(200_000));
+        assert_eq!((e.max_height, e.keyframe_secs, e.audio_kbps), (144, 60, 320));
+        assert_eq!((e.target_size_mb, e.gif_colors, e.webp_quality), (100_000, 4, 1));
+
+        // Zero is no limit for the height and the target size, so it stays; a Crf above its range is brought back.
+        s.defaults.recording.quality = Quality::Crf(200);
+        s.defaults.recording.encode = EncodeOptions { max_height: 0, target_size_mb: 0, ..EncodeOptions::default() };
+        s.bring_into_range();
+        let e = s.defaults.recording.encode;
+        assert_eq!(s.defaults.recording.quality, Quality::Crf(63));
+        assert_eq!((e.max_height, e.target_size_mb), (0, 0));
+        assert_eq!((e.gif_colors, e.webp_quality), (256, 75));
     }
 }
 

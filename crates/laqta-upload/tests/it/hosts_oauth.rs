@@ -189,6 +189,28 @@ fn dropbox_uploads_to_the_laqta_folder_then_shares_the_file() {
 }
 
 #[test]
+fn dropbox_gives_the_link_a_file_already_has() {
+    let server = Server::start(vec![
+        Canned::ok(json!({"path_display": "/Laqta/a.png"}).to_string()),
+        Canned::new(
+            409,
+            json!({"error_summary": "shared_link_already_exists/..", "error": {".tag": "shared_link_already_exists"}}).to_string(),
+        ),
+        Canned::ok(json!({"links": [{"url": "https://www.dropbox.com/s/old/a.png?dl=0"}]}).to_string()),
+    ]);
+    let (oauth, _secrets, _shell) = signed_in("laqta/dropbox", &stored("db-token", None, None), "unused");
+    let host = Dropbox::new(oauth, server.url(""), server.url(""), false);
+
+    let result = block_on(host.upload(request("a.png", b"PNG", "image/png"), progress())).unwrap();
+    let recorded = server.finish();
+
+    assert_eq!(recorded[2].target, "/2/sharing/list_shared_links");
+    assert_eq!(recorded[2].header("authorization"), Some("Bearer db-token"));
+    assert_eq!(json_of(&recorded[2].body), json!({"path": "/Laqta/a.png", "direct_only": true}));
+    assert_eq!(result.url.as_deref(), Some("https://www.dropbox.com/s/old/a.png?dl=0"));
+}
+
+#[test]
 fn dropbox_direct_links_replace_dl_zero_with_raw_one() {
     let cases = [
         ("https://www.dropbox.com/s/abc/shot.png?dl=0", "https://www.dropbox.com/s/abc/shot.png?raw=1"),

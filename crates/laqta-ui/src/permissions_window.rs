@@ -35,7 +35,7 @@ pub(crate) fn open_if_needed(cx: &mut App) {
     };
     let result = cx.open_window(options, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
-        let view = cx.new(|cx| PermissionsWindow::new(hooks, cx));
+        let view = cx.new(|cx| PermissionsWindow::new(hooks, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
     if let Err(e) = result {
@@ -44,6 +44,7 @@ pub(crate) fn open_if_needed(cx: &mut App) {
 }
 
 struct PermissionsWindow {
+    focus: gpui::FocusHandle,
     hooks: PermissionHooks,
     granted: Vec<(Permission, bool)>,
     /// Allow was pressed for Screen Recording: macOS only reports the grant to a new process.
@@ -51,7 +52,9 @@ struct PermissionsWindow {
 }
 
 impl PermissionsWindow {
-    fn new(hooks: PermissionHooks, cx: &mut Context<Self>) -> Self {
+    fn new(hooks: PermissionHooks, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let granted = read(&hooks);
         // Poll while the window lives; the task ends with it.
         cx.spawn(async move |this, cx| {
@@ -70,7 +73,7 @@ impl PermissionsWindow {
             }
         })
         .detach();
-        PermissionsWindow { hooks, granted, asked_screen: false }
+        PermissionsWindow { focus, hooks, granted, asked_screen: false }
     }
 }
 
@@ -200,7 +203,7 @@ impl Render for PermissionsWindow {
             .border_color(cx.theme().border)
             .when_some(reopen, |f, b| f.child(b))
             .child(widgets::pill("done", "Done", Pill::Default, false, |_, window, _| window.remove_window(), cx));
-        crate::chrome::rounded(widgets::page(cx), window)
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .child(crate::chrome::TitleBar::new().title("Welcome to Laqta").flat())
             .child(body)
             .child(footer)

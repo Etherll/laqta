@@ -103,4 +103,14 @@ impl ImageFormat {
             ImageFormat::WebP => "webp",
         }
     }
+
+    /// The format a file extension (without the dot, any case) stands for.
+    pub fn from_extension(extension: &str) -> Option<ImageFormat> {
+        let extension = extension.to_ascii_lowercase();
+        match extension.as_str() {
+            "jpeg" => Some(ImageFormat::Jpeg),
+            "tiff" => Some(ImageFormat::Tiff),
+            _ => ImageFormat::ALL.into_iter().find(|format| format.extension() == extension),
+        }
+    }
 }

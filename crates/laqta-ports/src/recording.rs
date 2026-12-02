@@ -173,3 +173,14 @@ pub trait Media: Send + Sync {
         Box::pin(async { Err(PortError::Unsupported("this recorder has no encoders to choose from".into())) })
     }
 }
+
+/// The processes of this machine, as the recovery of a recording whose Laqta is gone needs them: an FFmpeg that
+/// outlived its Laqta still writes its file. A platform that can't list or stop processes says `Unsupported`.
+pub trait Processes: Send + Sync {
+    /// Whether a process runs under `pid`. Where that can't be told, it is taken to run.
+    fn alive(&self, pid: u32) -> bool;
+    /// Every process this user may read, with its program and arguments.
+    fn running(&self) -> Result<Vec<(u32, Vec<std::ffi::OsString>)>, crate::PortError>;
+    /// Sends `pid` the interrupt Ctrl+C sends, which lets it finish its file.
+    fn interrupt(&self, pid: u32) -> Result<(), crate::PortError>;
+}

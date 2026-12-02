@@ -14,13 +14,15 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::address::with_scheme;
+
 /// Where the secret access key lives in `SecretStore`.
 pub const SECRET_KEY: &str = "laqta/s3/secret_access_key";
 
 /// How long a presigned URL stays valid. The upload starts at once.
 const PRESIGN_EXPIRY: Duration = Duration::from_secs(15 * 60);
 
-/// One S3 destination. `path_prefix` is a plain prefix: the caller applies any name pattern.
+/// One S3 destination. `path_prefix` is a plain prefix: the caller expands any name tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3Config {
     /// `https://s3.eu-west-1.amazonaws.com`, or the server of an S3-compatible service.
@@ -117,9 +119,10 @@ pub fn object_url(config: &S3Config, key: &str) -> Result<String, UploadError> {
 }
 
 pub(crate) fn bucket(config: &S3Config) -> Result<Bucket, UploadError> {
-    let endpoint =
-        Url::parse(&config.endpoint).map_err(|error| UploadError::Unsupported(format!("S3 endpoint {:?}: {error}", config.endpoint)))?;
-    let style = if config.use_path_style { UrlStyle::Path } else { UrlStyle::VirtualHost };
+    let endpoint = Url::parse(&with_scheme(config.endpoint.trim().to_owned()))
+        .map_err(|error| UploadError::Unsupported(format!("S3 endpoint {:?}: {error}", config.endpoint)))?;
+    // The server's wildcard certificate covers one label, so `a.b.s3.amazonaws.com` fails TLS.
+    let style = if config.use_path_style || config.bucket.contains('.') { UrlStyle::Path } else { UrlStyle::VirtualHost };
     Bucket::new(endpoint, style, config.bucket.clone(), config.region.clone())
         .map_err(|error| UploadError::Unsupported(format!("S3 bucket settings: {error:?}")))
 }
@@ -146,7 +149,7 @@ const SEGMENT: &AsciiSet = &CONTROLS
 /// Joins a base URL and a key, encoding each `/`-separated segment of the key.
 fn join_url(base: &str, key: &str) -> String {
     let encoded: Vec<String> = key.split('/').map(|segment| utf8_percent_encode(segment, SEGMENT).to_string()).collect();
-    format!("{}/{}", base.trim_end_matches('/'), encoded.join("/"))
+    format!("{}/{}", with_scheme(base.trim().to_owned()).trim_end_matches('/'), encoded.join("/"))
 }
 
 fn read_secret(store: &dyn SecretStore, key: &str) -> Result<Option<String>, UploadError> {

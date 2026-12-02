@@ -73,6 +73,10 @@ fn background(base: &Buf, color: Rgba, gradient: Option<(Rgba, Rgba, f32)>) -> B
 
 /// An asset behind the image: tiled from the top-left, centred at its own size, or stretched.
 fn background_image(base: &Buf, cx: &EffectContext<'_>, path: &str, center: bool, tile: bool) -> Result<Buf, EffectError> {
+    // No image chosen yet draws nothing, as in ShareX.
+    if path.trim().is_empty() {
+        return Ok(base.clone());
+    }
     let img = load_asset(cx, path)?;
     let (w, h) = (base.w, base.h);
     let mut canvas = Buf::new(w, h);
@@ -153,6 +157,9 @@ fn checkerboard(base: &Buf, size: u32, color1: Rgba, color2: Rgba) -> Buf {
 
 /// An asset resized, placed and blended over the image.
 fn overlay(base: &Buf, cx: &EffectContext<'_>, path: &str, place: Place, size_mode: SizeMode, opacity: f32) -> Result<Buf, EffectError> {
+    if path.trim().is_empty() {
+        return Ok(base.clone());
+    }
     let img = load_asset(cx, path)?;
     let (w, h) = match size_mode {
         SizeMode::DontResize => (img.w, img.h),
@@ -181,6 +188,9 @@ fn particles(
     random_angle: bool,
     seed: u64,
 ) -> Result<Buf, EffectError> {
+    if path.trim().is_empty() {
+        return Ok(base.clone());
+    }
     let img = load_asset(cx, path)?;
     let mut canvas = base.clone();
     if count == 0 || img.w == 0 || img.h == 0 || canvas.w == 0 || canvas.h == 0 {

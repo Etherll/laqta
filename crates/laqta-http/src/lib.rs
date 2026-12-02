@@ -30,6 +30,8 @@ pub enum Method {
     Put,
     Patch,
     Delete,
+    /// WebDAV: makes a folder.
+    MkCol,
 }
 
 /// One part of a multipart body.
@@ -59,7 +61,7 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Body,
-    /// Overall timeout in seconds (0 = the client default, 120 s).
+    /// Overall timeout in seconds (0 = the client default: 120 s, and more for a large body).
     pub timeout_secs: u64,
     /// The largest response body read into memory; a bigger one fails the request. `None` reads any
     /// size (downloads, images); set it for small answers from addresses the user typed.
@@ -127,8 +129,7 @@ pub async fn send(request: Request) -> Result<Response, HttpError> {
 
 /// Same, reporting upload progress (bytes sent, total) for Bytes and Multipart bodies.
 ///
-/// A multipart body reports its start and its completion only: reqwest does not expose the encoded
-/// length, so the total is the size of the parts' data.
+/// A multipart body's total is the size of its parts' data: reqwest does not expose the encoded length.
 pub async fn send_with_progress(request: Request, progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>) -> Result<Response, HttpError> {
     send_request(request, Some(progress)).await
 }

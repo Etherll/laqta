@@ -105,6 +105,7 @@ fn destinations(base: &UploadSettings, object: &Object, selections: &Selections,
         image_destination: slot(object, "ImageDestination", &base.image_destination, &file, selections, what, warnings),
         text_destination: slot(object, "TextDestination", &base.text_destination, &file, selections, what, warnings),
         url_shortener: slot(object, "URLShortenerDestination", &base.url_shortener, &file, selections, what, warnings),
+        url_sharer: slot(object, "URLSharingServiceDestination", &base.url_sharer, &file, selections, what, warnings),
         file_destination: file,
         ..base.clone()
     }
@@ -115,7 +116,15 @@ fn slot(object: &Object, key: &str, current: &str, file: &str, selections: &Sele
     let Some(name) = json::text(object, key) else {
         return current.to_owned();
     };
-    match jobs::destination(name) {
+    // Only the three kinds with an FTP account of their own can upload with an SFTP one.
+    let sftp = match key {
+        "ImageDestination" => selections.sftp_image,
+        "TextDestination" => selections.sftp_text,
+        "FileDestination" => selections.sftp_file,
+        _ => false,
+    };
+    match jobs::destination(key, name) {
+        Some(Destination::Id("ftp")) if sftp => "sftp".to_owned(),
         Some(Destination::Id(id)) => id.to_owned(),
         Some(Destination::SameAsFile) => file.to_owned(),
         Some(Destination::Custom(kind)) => match selections.get(kind) {

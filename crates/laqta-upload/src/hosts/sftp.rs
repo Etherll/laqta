@@ -91,7 +91,7 @@ async fn transfer(
     let name = leaf_name(&request.file_name)?.to_owned();
     let url = join_url(&config.url_base, &name);
     put(config, secrets, name, request.data, progress).await?;
-    Ok(UploadResult { url: Some(url), ..UploadResult::default() })
+    Ok(UploadResult { url, ..UploadResult::default() })
 }
 
 /// Splits a remote directory into the directory to `cd` into and the prefixes to create, outermost
@@ -347,8 +347,20 @@ pub(crate) fn sftp_error(error: russh_sftp::client::error::Error) -> UploadError
 
 #[cfg(not(windows))]
 pub(crate) fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::PrivateKey, UploadError> {
-    russh::keys::load_secret_key(path, passphrase)
-        .map_err(|error| UploadError::Auth(format!("cannot read the SFTP key {}: {error}", path.display())))
+    let key = russh::keys::load_secret_key(path, passphrase)
+        .map_err(|error| UploadError::Auth(format!("cannot read the SFTP key {}: {error}", path.display())))?;
+    check_key_type(key.algorithm(), path)?;
+    Ok(key)
+}
+
+/// Refuses an RSA key: russh is built without RSA (RUSTSEC-2023-0071), so it can't sign with one, and the server's
+/// answer would look like a wrong key.
+#[cfg(not(windows))]
+fn check_key_type(algorithm: russh::keys::Algorithm, path: &Path) -> Result<(), UploadError> {
+    if algorithm.is_rsa() {
+        return Err(UploadError::Unsupported(format!("{} is an RSA key; use an Ed25519 or ECDSA key", path.display())));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -581,9 +593,11 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-fn join_url(base: &str, name: &str) -> String {
-    let encoded = utf8_percent_encode(name, SEGMENT).to_string();
-    format!("{}/{encoded}", base.trim_end_matches('/'))
+/// None without a base.
+fn join_url(base: &str, name: &str) -> Option<String> {
+    let base = base.trim();
+    let encoded = utf8_percent_encode(name, SEGMENT);
+    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::address::with_scheme(base.to_owned()).trim_end_matches('/')))
 }
 
 fn read_secret(store: &dyn SecretStore, key: &str) -> Result<Option<String>, UploadError> {
@@ -597,4 +611,20 @@ fn read_secret(store: &dyn SecretStore, key: &str) -> Result<Option<String>, Upl
 
 fn io_failure(error: io::Error) -> UploadError {
     UploadError::Network(error.to_string())
+}
+
+#[cfg(all(test, not(windows)))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use russh::keys::Algorithm;
+
+    use super::*;
+
+    #[test]
+    fn an_rsa_key_is_refused_by_name() {
+        let path = Path::new("/home/me/.ssh/id_rsa");
+        let refused = check_key_type(Algorithm::Rsa { hash: None }, path).unwrap_err();
+        assert!(refused.to_string().contains("RSA"), "{refused}");
+        check_key_type(Algorithm::Ed25519, path).unwrap();
+    }
 }

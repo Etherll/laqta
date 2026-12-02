@@ -171,6 +171,33 @@ fn clipboard_upload_of_text_is_a_text_upload() {
 }
 
 #[test]
+fn the_content_viewer_uploads_only_what_is_agreed_to() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    *h.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text("secret notes".to_owned()));
+    let paste = destination(&h, "sxcu:paste-ee", vec![Ok(uploaded("https://paste.example/3"))]);
+
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(run(&h, Action::ClipboardUploadWithContentViewer).unwrap(), Dispatched::Done);
+    assert!(paste.requests.lock().unwrap().is_empty());
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(run(&h, Action::ClipboardUpload).unwrap(), Dispatched::Task(TaskId(1)), "a plain upload doesn't ask");
+}
+
+#[test]
+fn upload_url_starts_from_a_copied_link() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    *h.clipboard.contents.lock().unwrap() = Some(ClipboardContent::Text(" https://example.com/a.txt ".to_owned()));
+    *h.uploaders.download.lock().unwrap() = Some((b"body".to_vec(), "a.txt".to_owned(), "text/plain".to_owned()));
+    let text = destination(&h, "sxcu:paste-ee", vec![Ok(uploaded("https://paste.example/4"))]);
+
+    // The fake prompt answers with the text it starts with.
+    assert_eq!(run(&h, Action::UploadUrl).unwrap(), Dispatched::Task(TaskId(1)));
+    assert_eq!(text.requests.lock().unwrap()[0].file_name, "a.txt");
+}
+
+#[test]
 fn clipboard_upload_of_a_url_downloads_and_uploads_it() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());
@@ -414,6 +441,17 @@ fn folder_upload_of_an_empty_folder_is_unsupported() {
 }
 
 #[test]
+fn an_empty_folder_sent_as_a_file_is_unsupported() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    let folder = tmp.path().join("empty");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let err = run_with(&h, Action::FileUpload, ActionInput::Files(vec![folder])).unwrap_err();
+    assert!(matches!(err, AppError::Unsupported(ref s) if s == "the folder has no files"), "got {err:?}");
+}
+
+#[test]
 fn dispatch_with_files_uploads_them_and_asks_for_nothing() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());
@@ -461,6 +499,20 @@ fn dispatch_with_a_url_downloads_it_and_shortens_it_without_asking() {
 
     let err = run_with(&h, Action::ShortenUrl, ActionInput::Url("not a url".to_owned())).unwrap_err();
     assert!(matches!(err, AppError::Unsupported(_)), "got {err:?}");
+}
+
+#[test]
+fn an_exit_that_would_drop_an_upload_asks_first() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    // Spawned, not run: the upload is unfinished.
+    let _ = h.app.upload_source(laqta_app::UploadSource::Text("x".into()), None);
+    assert_eq!(h.app.unfinished_tasks().len(), 1);
+
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(block_on(h.app.dispatch(Action::ExitLaqta, None)).unwrap(), Dispatched::Done, "a no keeps Laqta running");
+    h.prompt.confirms.lock().unwrap().push_back(true);
+    assert_eq!(block_on(h.app.dispatch(Action::ExitLaqta, None)).unwrap(), Dispatched::Exit);
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub use history::HistoryEdit;
 pub use notify::{HostInfo, Notifier, Rng, Sound, Toast};
 pub use overlay::{EditorHost, HoverSource, InputCallback, Overlay, RegionView, TextLayer, ToolHost, ToolKind, ToolWindow};
 pub use recording::{
-    AudioInput, FrameSource, Media, MediaInfo, OsScreenRef, PcmFormat, PcmSource, RecordingHandle, RecordingInput, ScreenStream,
+    AudioInput, FrameSource, Media, MediaInfo, OsScreenRef, PcmFormat, PcmSource, Processes, RecordingHandle, RecordingInput, ScreenStream,
     TranscodeSpec, VideoSource,
 };
 pub use runtime::{Clock, Spawner};

@@ -3,7 +3,7 @@
 //! `UiHandle` implements the `Overlay`, `Notifier` and `ToolHost` ports by posting commands over a
 //! channel. `run` owns the GPUI application loop and executes them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -12,7 +12,7 @@ use futures_lite::StreamExt;
 use gpui::{App, AppContext as _, AsyncApp, Entity};
 use laqta_app::App as LaqtaApp;
 use laqta_domain::{Action, Bitmap, Frame, Settings};
-use laqta_library::History;
+use laqta_library::{History, ImportReport};
 use laqta_ports::{
     Clock, HostInfo, InputCallback, Notifier, Overlay, PortError, RegionView, Shell, TaskEvent, Toast, ToolHost, ToolWindow,
 };
@@ -372,7 +372,9 @@ impl std::fmt::Debug for PermissionHooks {
 
 /// Checks for an update: the message to show and whether `install_update` can apply it here.
 pub type UpdateCheck = Arc<dyn Fn() -> laqta_ports::BoxFuture<'static, Result<(String, bool), String>> + Send + Sync>;
-pub type UpdateInstall = Arc<dyn Fn() -> laqta_ports::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+/// Installs the update the check found. The callback gets the download's bytes so far and the total when known.
+pub type UpdateInstall = Arc<dyn Fn(DownloadProgress) -> laqta_ports::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+pub type DownloadProgress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 /// Lists the models an OpenAI-compatible service offers, from its base URL and an API key (`None`
 /// reads the stored analyzer key).
 pub type AnalyzerModels = Arc<dyn Fn(String, Option<String>) -> laqta_ports::BoxFuture<'static, Result<Vec<String>, String>> + Send + Sync>;
@@ -445,7 +447,25 @@ pub trait ModelService: Send + Sync {
 }
 
 pub type RemoteStores = Arc<dyn Fn() -> Vec<(String, Arc<dyn laqta_ports::RemoteStorage>)> + Send + Sync>;
-pub type SxieRead = Arc<dyn Fn(&[u8]) -> Result<laqta_domain::effects::Preset, String> + Send + Sync>;
+/// Runs blocking file work on `main`'s blocking pool and gives back what it made: GPUI's executors run UI work only
+/// (ADR 020). A panic in `work` comes back as a panic of the awaiting task, as the pool resumes it.
+pub fn blocking<T: Send + 'static>(
+    spawner: &Arc<dyn laqta_ports::Spawner>,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, String>> + Send + 'static {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let run = spawner.run_blocking(Box::new(move || {
+        let _ = tx.send(work());
+    }));
+    async move {
+        run.await;
+        rx.await.unwrap_or_else(|_| Err("the work stopped before it was done".into()))
+    }
+}
+
+/// Work on one file, with what it made. It blocks: run it through [`blocking`].
+pub type FileTask<T> = Arc<dyn Fn(&Path) -> Result<T, String> + Send + Sync>;
+pub type SxieRead = FileTask<laqta_domain::effects::Preset>;
 pub type SxieWrite = Arc<dyn Fn(&laqta_domain::effects::Preset) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// What the views need from the rest of the program. Built by `main`.
@@ -464,12 +484,22 @@ pub struct UiServices {
     pub data_dir: PathBuf,
     pub uploaders: Arc<dyn laqta_ports::Uploaders>,
     pub secrets: Arc<dyn laqta_ports::SecretStore>,
-    /// Adds a custom uploader (`.sxcu` JSON): saves it and registers it; returns its id.
-    pub add_custom_uploader: Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>,
+    /// Adds the custom uploader in this `.sxcu` file: saves it and registers it; returns its id.
+    pub add_custom_uploader: FileTask<String>,
+    /// Removes the custom uploader with this id, and its file.
+    pub remove_custom_uploader: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
     /// Imports a ShareX folder or `.sxb` backup (settings, workflows, uploaders, secrets, history) and
     /// applies it; returns a summary.
     pub import_sharex: Arc<dyn Fn(PathBuf) -> Result<String, String> + Send + Sync>,
-    /// Reads and writes ShareX `.sxie` effect packages (`laqta-import`).
+    /// Imports a ShareX history file into the history. Not called when history is off.
+    pub import_history: FileTask<ImportReport>,
+    /// Writes the settings and the history as a backup to this file.
+    pub export_backup: FileTask<()>,
+    /// Stages the backup in this file for the next start; returns how many files it holds. It is not written
+    /// now: the running app holds the history database open (and on Windows cannot replace it), and its next
+    /// save would overwrite the imported settings.
+    pub stage_backup: FileTask<usize>,
+    /// Reads a ShareX `.sxie` effect package, and encodes one (`laqta-import`).
     pub sxie_read: SxieRead,
     pub sxie_write: SxieWrite,
     /// The S3, FTP and SFTP accounts as remote stores, built from the current settings.
@@ -580,10 +610,10 @@ pub(crate) fn close_window(window: gpui::AnyWindowHandle, cx: &mut App) {
             return;
         }
     }
-    let _ = window.update(cx, |_, window, _| window.remove_window());
+    let _ = window.update(cx, |_, window, cx| crate::close_guard::request_close(window, cx));
 }
 
-/// The small windows Escape closes. The overlay, editors, dialogs and pins handle Escape
+/// The small windows Escape closes. The overlay, editors and pins handle Escape
 /// themselves, and the main windows don't close on it.
 #[derive(Default)]
 struct Dismissable(std::collections::HashSet<gpui::AnyWindowHandle>);

@@ -17,7 +17,7 @@ fn build(file: &str, text: Option<&str>) -> Result<Request, SxcuError> {
     let uploader = CustomUploader::parse(file)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(build_request(&uploader, &input(text), &env))
 }
 
@@ -29,7 +29,7 @@ fn read(file: &str, response: &Response) -> Result<UploadResult, UploadError> {
     let uploader = CustomUploader::parse(file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env))
 }
 
@@ -183,6 +183,35 @@ const SHAREX_12_FILE: &str = r#"{
     "ErrorMessage": "$json:error$",
     "RegexList": []
 }"#;
+
+#[test]
+fn a_byte_order_mark_is_not_part_of_the_file() {
+    let uploader = CustomUploader::parse("\u{feff}{\"RequestURL\": \"https://h/up\"}").unwrap();
+    assert_eq!(uploader.request_url, "https://h/up");
+}
+
+/// ShareX 13 kept the `$…$` syntax and added functions to it, up to 13.7.1.
+#[test]
+fn a_sharex_13_file_is_migrated_on_load() {
+    let file = json!({
+        "Version": "13.7.0",
+        "RequestURL": "https://h/$select:a|b$",
+        "Headers": { "Authorization": "Basic $base64:user:pass$", "X-Key": "$prompt:Key$" },
+        "URL": "$regex:1|1$",
+        "ThumbnailURL": "$header:Location$",
+        "DeletionURL": "$responseurl$",
+        "RegexList": ["id=(\\d+)"]
+    })
+    .to_string();
+    let uploader = CustomUploader::parse(&file).unwrap();
+    assert_eq!(uploader.request_url, "https://h/{select:a|b}");
+    let header = |name: &str| uploader.headers.iter().find(|(key, _)| key == name).unwrap().1.clone();
+    assert_eq!(header("Authorization"), "Basic {base64:user:pass}");
+    assert_eq!(header("X-Key"), "{prompt:Key}");
+    assert_eq!(uploader.url.as_deref(), Some(r"{regex:id=(\\d+)|1}"));
+    assert_eq!(uploader.thumbnail_url.as_deref(), Some("{header:Location}"));
+    assert_eq!(uploader.deletion_url.as_deref(), Some("{responseurl}"));
+}
 
 #[test]
 fn a_sharex_12_file_is_migrated_on_load() {

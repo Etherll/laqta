@@ -6,7 +6,7 @@ use laqta_domain::color::Rgba;
 use laqta_domain::effects::draw::{BorderKind, Placement, SizeMode};
 use laqta_domain::effects::manip::ForceMethod;
 use laqta_domain::effects::{Adjust, Draw, Effect, EffectItem, Filter, Manip, Preset, TextSpec};
-use laqta_import::{ImportError, parse_sxie, parse_sxie_with_warnings, write_sxie};
+use laqta_import::{ImportError, import_sxie, parse_sxie, parse_sxie_with_warnings, write_sxie};
 use zip::write::SimpleFileOptions;
 
 /// The effects that have an ImageEffectsLib class: a one-effect package writes. The Laqta-only filters and
@@ -196,6 +196,29 @@ fn image_files_inside_the_package_are_reported_not_extracted() {
 }
 
 #[test]
+fn an_import_extracts_the_images_the_effects_use() {
+    let config = r#"{ "Name": "Logo: ../mine", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "%ShareXImageEffects%\\Logo\\logo.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "C:\\else\\where.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "run.exe", "Enabled": true }
+    ] }"#;
+    let bytes = package(&[("Config.json", config), ("../Logo/logo.png", "pixels"), ("run.exe", "no"), ("unused.png", "no")]);
+    let assets = tempfile::tempdir().unwrap();
+
+    let preset = import_sxie(&bytes, &assets.path().join("effects")).unwrap();
+
+    let path = |index: usize| match &preset.effects[index].effect {
+        Effect::Draw(Draw::Image { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let folder = assets.path().join("effects").join("Logo_ ___mine");
+    assert_eq!(std::path::Path::new(&path(0)), folder.join("logo.png"));
+    assert_eq!(std::fs::read(folder.join("logo.png")).unwrap(), b"pixels");
+    assert_eq!((path(1).as_str(), path(2).as_str()), ("C:\\else\\where.png", "run.exe"));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
 fn a_package_without_config_is_an_error() {
     let bytes = package(&[("readme.txt", "nothing here")]);
     assert!(matches!(parse_sxie(&bytes), Err(ImportError::Invalid(_))));
@@ -225,6 +248,142 @@ fn written_packages_hold_a_config_json_with_sharex_type_names() {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut archive.by_name("Config.json").unwrap(), &mut text).unwrap();
     assert!(text.contains(r#""$type":"Sepia""#) || text.contains(r#""$type": "Sepia""#), "{text}");
+}
+
+fn image_effect(path: &std::path::Path) -> Effect {
+    Effect::Draw(Draw::Image {
+        path: path.to_string_lossy().into_owned(),
+        placement: Placement::TopRight,
+        offset: (1, 2),
+        size_mode: SizeMode::Percentage(50.5),
+        opacity: 1.0,
+    })
+}
+
+fn image_path(effect: &Effect) -> String {
+    match effect {
+        Effect::Draw(Draw::Image { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_preset_without_images_packs_only_config_json() {
+    let preset = Preset { name: "Sepia".into(), effects: items(vec![Effect::Adjust(Adjust::Sepia { value: 50.0 })]) };
+    let archive = zip::ZipArchive::new(Cursor::new(write_sxie(&preset).unwrap())).unwrap();
+    assert_eq!(archive.len(), 1);
+}
+
+#[test]
+fn written_packages_carry_the_images_their_effects_use() {
+    let source = tempfile::tempdir().unwrap();
+    let logo = source.path().join("logo.png");
+    std::fs::write(&logo, b"logo pixels").unwrap();
+    let preset = Preset { name: "Logo".into(), effects: items(vec![image_effect(&logo)]) };
+
+    let bytes = write_sxie(&preset).unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    let imported = import_sxie(&bytes, assets.path()).unwrap();
+
+    let path = image_path(&imported.effects[0].effect);
+    assert_eq!(std::fs::read(&path).unwrap(), b"logo pixels");
+    assert!(std::path::Path::new(&path).starts_with(assets.path()));
+}
+
+#[test]
+fn same_named_images_from_two_folders_both_survive() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::write(first.path().join("dot.png"), b"first").unwrap();
+    std::fs::write(second.path().join("dot.png"), b"second").unwrap();
+    let preset = Preset {
+        name: "Dots".into(),
+        effects: items(vec![image_effect(&first.path().join("dot.png")), image_effect(&second.path().join("dot.png"))]),
+    };
+
+    let bytes = write_sxie(&preset).unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    let imported = import_sxie(&bytes, assets.path()).unwrap();
+
+    let contents: Vec<Vec<u8>> = imported.effects.iter().map(|item| std::fs::read(image_path(&item.effect)).unwrap()).collect();
+    assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
+}
+
+#[test]
+fn a_missing_image_keeps_the_path_it_has() {
+    let preset = Preset { name: "Gone".into(), effects: items(vec![image_effect(std::path::Path::new("/nonexistent/gone.png"))]) };
+    assert_eq!(round_trip(&preset), preset);
+}
+
+/// A package whose one effect draws logo.png, which holds the given pixels.
+fn logo_package(name: &str, pixels: &str) -> Vec<u8> {
+    let config = format!(
+        r#"{{ "Name": "{name}", "Effects": [
+            {{ "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true }}
+        ] }}"#
+    );
+    package(&[("Config.json", config.as_str()), ("logo.png", pixels)])
+}
+
+#[test]
+fn same_named_images_from_two_packages_both_survive() {
+    let assets = tempfile::tempdir().unwrap();
+    let first = import_sxie(&logo_package("Logo", "first"), assets.path()).unwrap();
+    let second = import_sxie(&logo_package("Logo", "second"), assets.path()).unwrap();
+
+    let (first_path, second_path) = (image_path(&first.effects[0].effect), image_path(&second.effects[0].effect));
+    assert_eq!(std::fs::read(&first_path).unwrap(), b"first");
+    assert_eq!(std::fs::read(&second_path).unwrap(), b"second");
+    assert_ne!(first_path, second_path);
+    assert_eq!(std::fs::read_dir(assets.path().join("Logo")).unwrap().count(), 2);
+}
+
+#[test]
+fn importing_the_same_package_twice_keeps_one_file() {
+    let assets = tempfile::tempdir().unwrap();
+    let bytes = logo_package("Logo", "pixels");
+    let first = import_sxie(&bytes, assets.path()).unwrap();
+    let second = import_sxie(&bytes, assets.path()).unwrap();
+
+    assert_eq!(image_path(&first.effects[0].effect), image_path(&second.effects[0].effect));
+    assert_eq!(std::fs::read_dir(assets.path().join("Logo")).unwrap().count(), 1);
+}
+
+#[test]
+fn two_effects_using_one_image_share_its_file() {
+    let config = r#"{ "Name": "Twice", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true },
+        { "$type": "DrawImage", "ImageLocation": "logo.png", "Enabled": true }
+    ] }"#;
+    let assets = tempfile::tempdir().unwrap();
+    let preset = import_sxie(&package(&[("Config.json", config), ("logo.png", "pixels")]), assets.path()).unwrap();
+
+    assert_eq!(image_path(&preset.effects[0].effect), image_path(&preset.effects[1].effect));
+    assert_eq!(std::fs::read_dir(assets.path().join("Twice")).unwrap().count(), 1);
+}
+
+/// A package whose one effect draws big.png, which is `size` zero bytes long. Deflated, so the zip stays small.
+fn big_image_package(size: usize) -> Vec<u8> {
+    let config = r#"{ "Name": "Big", "Effects": [
+        { "$type": "DrawImage", "ImageLocation": "big.png", "Enabled": true }
+    ] }"#;
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("Config.json", SimpleFileOptions::default()).unwrap();
+    writer.write_all(config.as_bytes()).unwrap();
+    writer.start_file("big.png", SimpleFileOptions::default()).unwrap();
+    writer.write_all(&vec![0_u8; size]).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn images_up_to_the_size_cap_import_and_one_byte_more_is_refused() {
+    // The cap on the images of one package: MOST_EXTRACTED in sxie.rs.
+    const CAP: usize = 100_000_000;
+    let assets = tempfile::tempdir().unwrap();
+
+    let preset = import_sxie(&big_image_package(CAP), assets.path()).unwrap();
+    assert_eq!(std::fs::metadata(image_path(&preset.effects[0].effect)).unwrap().len(), CAP as u64);
+    assert!(matches!(import_sxie(&big_image_package(CAP + 1), assets.path()), Err(ImportError::Invalid(_))));
 }
 
 /// A zip archive holding the given entries.

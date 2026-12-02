@@ -1,10 +1,12 @@
-//! Import of ShareX's `History.json`.
+//! Import of ShareX's history: the `History.db` it keeps now, and the `History.json` before it.
 //! Older ShareX builds write comma-separated objects without the enclosing array; both forms are read.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use laqta_domain::history::{HistoryKind, HistoryQuery, NewHistoryItem, kind_for_path};
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -26,7 +28,10 @@ pub struct ImportReport {
 /// part of its `DateTime` and drops the offset. `URL` is the link and `ShortenedURL` its short form.
 /// An entry whose `Type` is missing or unknown takes its kind from its file extension.
 pub fn import_sharex_history(history: &History, json: &str) -> Result<ImportReport, LibraryError> {
-    let entries = parse_entries(json)?;
+    import_entries(history, parse_entries(json)?)
+}
+
+fn import_entries(history: &History, entries: Vec<Value>) -> Result<ImportReport, LibraryError> {
     let mut report = ImportReport::default();
     for value in entries {
         let Some(item) = parse_entry(value) else {
@@ -43,10 +48,41 @@ pub fn import_sharex_history(history: &History, json: &str) -> Result<ImportRepo
     Ok(report)
 }
 
-/// Reads a `History.json` file and imports it. See [`import_sharex_history`].
+/// Imports a ShareX history file: `History.db`, or the `History.json` older versions write. See
+/// [`import_sharex_history`].
 pub fn import_sharex_history_file(history: &History, path: &Path) -> Result<ImportReport, LibraryError> {
+    let mut start = [0; 16];
+    let read = fs::File::open(path)?.read(&mut start)?;
+    if &start[..read] == b"SQLite format 3\0" {
+        return import_entries(history, database_entries(path)?);
+    }
     let json = fs::read_to_string(path)?;
     import_sharex_history(history, &json)
+}
+
+/// The rows of ShareX's `History` table, as the objects of `History.json`.
+fn database_entries(path: &Path) -> Result<Vec<Value>, LibraryError> {
+    const COLUMNS: [&str; 10] =
+        ["FileName", "FilePath", "DateTime", "Type", "Host", "URL", "ThumbnailURL", "DeletionURL", "ShortenedURL", "Tags"];
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut rows = db.prepare(&format!("SELECT {} FROM History ORDER BY Id", COLUMNS.join(", ")))?;
+    let entries = rows.query_map([], |row| {
+        let mut entry = serde_json::Map::new();
+        for (index, column) in COLUMNS.into_iter().enumerate() {
+            // SQLite keeps any type in any column; a number is read as its text, a blob is left out.
+            let text = match row.get_ref(index)? {
+                rusqlite::types::ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                rusqlite::types::ValueRef::Real(n) => n.to_string(),
+                rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => continue,
+            };
+            // Tags are an object, stored as text.
+            let value = if column == "Tags" { serde_json::from_str(&text).unwrap_or(Value::Null) } else { Value::String(text) };
+            entry.insert(column.to_owned(), value);
+        }
+        Ok(Value::Object(entry))
+    })?;
+    Ok(entries.collect::<Result<_, _>>()?)
 }
 
 /// One ShareX history object. Field names follow ShareX's JSON. Fields not listed here are ignored.

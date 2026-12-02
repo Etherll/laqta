@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, WindowOptions, div,
-    px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Window, WindowOptions, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -15,6 +15,7 @@ use laqta_ports::{RemoteEntry, RemoteStorage};
 
 use crate::assets::IconName;
 use crate::flash::{Flash, HasFlash};
+use crate::presenters::library::ListState;
 use crate::presenters::notice::Notice;
 use crate::runtime::UiState;
 use crate::widgets;
@@ -39,6 +40,7 @@ pub(crate) fn open(cx: &mut App) {
 }
 
 struct RemoteWindow {
+    focus: gpui::FocusHandle,
     stores: Vec<(String, Arc<dyn RemoteStorage>)>,
     current: usize,
     /// "" is the account's start folder.
@@ -50,6 +52,8 @@ struct RemoteWindow {
     busy: Option<&'static str>,
     /// Counts listings, so only the newest one fills the list when an older one answers late.
     listing: u64,
+    /// Why the list is empty: not listed yet, listed, or the listing failed.
+    listed: Option<Result<(), String>>,
 }
 
 fn parent(dir: &str) -> String {
@@ -74,7 +78,10 @@ impl RemoteWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stores = (cx.global::<UiState>().services.remote_storages)();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("New name or folder name"));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = RemoteWindow {
+            focus,
             stores,
             current: 0,
             dir: String::new(),
@@ -83,6 +90,7 @@ impl RemoteWindow {
             flash: Flash::default(),
             busy: None,
             listing: 0,
+            listed: None,
         };
         this.refresh(cx);
         this
@@ -148,9 +156,11 @@ impl RemoteWindow {
                     Ok(mut entries) => {
                         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                         this.entries = entries;
+                        this.listed = Some(Ok(()));
                     }
                     Err(e) => {
                         this.entries.clear();
+                        this.listed = Some(Err(e.to_string()));
                         Flash::notice(this, Notice::failure_text("Couldn't list the folder", &e.to_string()), cx);
                     }
                 }
@@ -158,6 +168,14 @@ impl RemoteWindow {
             });
         })
         .detach();
+    }
+
+    /// Goes to another folder or account. The old rows go first: their paths are not this one's.
+    fn go(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.dir = dir;
+        self.entries.clear();
+        self.listed = None;
+        self.refresh(cx);
     }
 
     fn upload(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +226,28 @@ impl RemoteWindow {
         self.run("Rename", async move { store.rename(entry.path, to).await.map(|()| "Renamed.".into()).map_err(|e| e.to_string()) }, cx);
     }
 
+    fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("Delete “{}”?", entry.name);
+        let detail = if entry.is_dir {
+            "The folder is deleted from the server. This can't be undone."
+        } else {
+            "The file is deleted from the server. This can't be undone."
+        };
+        let account = self.current;
+        let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(detail), &["Delete", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.current == account {
+                    this.delete(entry, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn delete(&mut self, entry: RemoteEntry, cx: &mut Context<Self>) {
         let Some(store) = self.store() else { return };
         self.run("Delete", async move { store.delete(entry.path).await.map(|()| "Deleted.".into()).map_err(|e| e.to_string()) }, cx);
@@ -229,7 +269,7 @@ impl Render for RemoteWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.stores.is_empty() {
             let dispatch = cx.global::<UiState>().services.dispatch.clone();
-            return crate::chrome::rounded(widgets::page(cx), window)
+            return widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
                 .child(crate::chrome::TitleBar::new().title("Remote storage").flat())
                 .child(
                     widgets::empty_state(
@@ -258,8 +298,7 @@ impl Render for RemoteWindow {
                             return;
                         }
                         this.current = i;
-                        this.dir.clear();
-                        this.refresh(cx);
+                        this.go(String::new(), cx);
                     }),
                 ),
             );
@@ -278,8 +317,7 @@ impl Render for RemoteWindow {
                 true,
                 if self.dir.is_empty() { Err("Already at the account's top folder".into()) } else { Ok(()) },
                 cx.listener(|this, _, _, cx| {
-                    this.dir = parent(&this.dir);
-                    this.refresh(cx);
+                    this.go(parent(&this.dir), cx);
                 }),
                 cx,
             ))
@@ -307,12 +345,13 @@ impl Render for RemoteWindow {
             .child(widgets::muted(format!("/{}", self.dir), cx));
         let mut list = div().flex().flex_col();
         if self.entries.is_empty() {
-            list = list.child(widgets::empty_state(
-                IconName::FolderOpen,
-                "This folder is empty",
-                "Upload files, or type a name above and choose New folder.",
-                cx,
-            ));
+            let state = match &self.listed {
+                Some(Ok(())) => ListState::Empty { hint: "Upload files, or type a name above and choose New folder.".into() },
+                Some(Err(reason)) => ListState::Error(reason.clone()),
+                None => ListState::Loading,
+            };
+            let retry = cx.listener(|this, _, _, cx| this.refresh(cx));
+            list = list.children(widgets::list_state(&state, "This folder is empty", |_, _, _| {}, retry, cx));
         }
         for (i, e) in self.entries.clone().into_iter().enumerate() {
             let size = e.size.map(crate::presenters::history::format_size).unwrap_or_default();
@@ -326,8 +365,7 @@ impl Render for RemoteWindow {
                         .small()
                         .ghost()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dir = open.path.clone();
-                            this.refresh(cx);
+                            this.go(open.path.clone(), cx);
                         })),
                 )
             } else {
@@ -365,22 +403,25 @@ impl Render for RemoteWindow {
                         .label("Delete")
                         .xsmall()
                         .ghost()
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete(del.clone(), cx))),
+                        .debug_selector(move || format!("rm-{i}"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete(del.clone(), window, cx))),
                 );
             list = list.child(row);
         }
-        crate::chrome::rounded(widgets::page(cx), window).child(crate::chrome::TitleBar::new().title("Remote storage").flat()).child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .p(px(12.))
-                .child(accounts)
-                .child(bar)
-                .child(div().flex_1().overflow_y_scrollbar().child(list))
-                .children(self.busy.map(|label| widgets::muted(format!("{label}…"), cx)))
-                .children(self.flash.render(cx.listener(|this, _, _, cx| Flash::dismiss(this, cx)), cx)),
-        )
+        widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
+            .child(crate::chrome::TitleBar::new().title("Remote storage").flat())
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(accounts)
+                    .child(bar)
+                    .child(div().flex_1().overflow_y_scrollbar().child(list))
+                    .children(self.busy.map(|label| widgets::muted(format!("{label}…"), cx)))
+                    .children(self.flash.render(cx.listener(|this, _, _, cx| Flash::dismiss(this, cx)), cx)),
+            )
     }
 }

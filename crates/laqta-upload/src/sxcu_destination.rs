@@ -1,6 +1,7 @@
 //! The `.sxcu` Destination and Shortener: one custom uploader run through the engine and
-//! `laqta_http::send_with_progress`. Prompt answers are remembered for the life of the destination,
-//! so an `{inputbox}` asks once instead of on every evaluation.
+//! `laqta_http::send_with_progress`. The answers to a bundled uploader's prompts (its key or server)
+//! are remembered until the service refuses them, so an `{inputbox}` asks once instead of on every
+//! evaluation. A user's own uploader asks once per upload: its prompt may be a title or a caption.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,20 +20,49 @@ pub struct SxcuDestination {
     id: String,
     uploader: CustomUploader,
     prompt: Arc<dyn Prompt>,
+    remembered: Remembered,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl SxcuDestination {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuDestination { id: id.into(), uploader, prompt: Arc::new(Remembered::new(prompt)), rng }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuDestination { id: id.into(), uploader, remembered: Remembered::new(prompt.clone()), prompt, rng, now_unix }
+    }
+
+    /// True when the file says where the response holds the link. An `{outputbox}` shows the response instead.
+    fn expects_link(&self) -> bool {
+        self.uploader.url.as_deref().is_some_and(|url| !url.trim().is_empty() && !url.contains("{outputbox"))
     }
 
     /// Builds the request, sends it and reads the response.
     async fn exchange(&self, input: &Input<'_>, progress: ProgressCallback) -> Result<UploadResult, UploadError> {
-        let env = Env { prompt: self.prompt.as_ref(), rng: self.rng.as_ref() };
-        let request = build_request(&self.uploader, input, &env).await?;
-        let response = laqta_http::send_with_progress(request, progress).await.map_err(http_error)?;
-        parse_response(&self.uploader, &response, input, &env).await
+        let own;
+        let prompt = if self.id.starts_with(CUSTOM_ID) {
+            own = Remembered::new(self.prompt.clone());
+            &own
+        } else {
+            &self.remembered
+        };
+        let env = Env { prompt, rng: self.rng.as_ref(), now_unix: (self.now_unix)() };
+        let result = async {
+            let request = build_request(&self.uploader, input, &env).await?;
+            let response = laqta_http::send_with_progress(request, progress).await.map_err(http_error)?;
+            parse_response(&self.uploader, &response, input, &env).await
+        }
+        .await;
+        // The service refused it, maybe for a mistyped key: ask again next time. A question the user cancelled
+        // says nothing about the answers already given.
+        if result.as_ref().is_err_and(|error| !error.is_retryable() && !matches!(error, UploadError::Cancelled)) {
+            prompt.forget();
+        }
+        result
     }
 }
 
@@ -56,7 +86,14 @@ impl Destination for SxcuDestination {
             // A text upload is also the `{input}` of the file; images and files have none.
             let text = (request.kind == UploadKind::Text).then(|| String::from_utf8_lossy(&data).into_owned());
             let input = Input { file_name: &request.file_name, data: &data, mime: &request.mime, text: text.as_deref() };
-            self.exchange(&input, progress).await
+            let result = self.exchange(&input, progress).await?;
+            if result.url.is_none() && self.expects_link() {
+                // An error the service answers with HTTP 200, or a template that doesn't fit the response.
+                self.remembered.forget();
+                let response: String = result.response.trim().chars().take(MAX_ERROR_CHARS).collect();
+                return Err(UploadError::BadResponse(format!("the response has no link: {response}")));
+            }
+            Ok(result)
         })
     }
 }
@@ -73,8 +110,14 @@ pub struct SxcuShortener {
 }
 
 impl SxcuShortener {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuShortener { inner: SxcuDestination::new(id, uploader, prompt, rng) }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuShortener { inner: SxcuDestination::new(id, uploader, prompt, rng, now_unix) }
     }
 }
 
@@ -101,8 +144,14 @@ pub struct SxcuSharer {
 }
 
 impl SxcuSharer {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuSharer { inner: SxcuDestination::new(id, uploader, prompt, rng) }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuSharer { inner: SxcuDestination::new(id, uploader, prompt, rng, now_unix) }
     }
 }
 
@@ -144,7 +193,13 @@ fn http_error(error: HttpError) -> UploadError {
     }
 }
 
-/// Answers each `{inputbox}` title once for the life of the destination. A cancelled or failed
+/// How much of a response an error quotes.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// What the id of a user's own uploader starts with.
+const CUSTOM_ID: &str = "custom:";
+
+/// Answers each `{inputbox}` title once, until `forget`. A cancelled or failed
 /// question is asked again next time. `{select}`, `{outputbox}` and confirmations always reach the
 /// user.
 struct Remembered {
@@ -155,6 +210,10 @@ struct Remembered {
 impl Remembered {
     fn new(inner: Arc<dyn Prompt>) -> Self {
         Remembered { inner, answers: Mutex::new(HashMap::new()) }
+    }
+
+    fn forget(&self) {
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 

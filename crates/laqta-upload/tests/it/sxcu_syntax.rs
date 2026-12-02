@@ -27,7 +27,7 @@ fn prompt_with(choices: &[usize], texts: &[&str]) -> FakePrompt {
 fn build(file: &str, text: Option<&str>, prompt: &FakePrompt) -> Result<Request, SxcuError> {
     let uploader = CustomUploader::parse(file)?;
     let rng = CountingRng::default();
-    let env = Env { prompt, rng: &rng };
+    let env = Env { prompt, rng: &rng, now_unix: 0 };
     block_on(build_request(&uploader, &input(text), &env))
 }
 
@@ -56,7 +56,7 @@ fn read_url(template: &str, response: &Response) -> Result<Option<String>, Uploa
     let uploader = CustomUploader::parse(&file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env)).map(|result| result.url)
 }
 
@@ -64,7 +64,7 @@ fn read_result(file: &str, response: &Response) -> Result<UploadResult, UploadEr
     let uploader = CustomUploader::parse(file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env))
 }
 
@@ -157,6 +157,22 @@ fn json_reads_a_path_in_either_form() {
     assert_eq!(read_url("{json:data.link}", &reply).unwrap().as_deref(), Some("https://i.example/q.png"));
     assert_eq!(read_url("{json:$.data.link}", &reply).unwrap().as_deref(), Some("https://i.example/q.png"));
     assert_eq!(read_url("{json:data.files[0].url}", &reply).unwrap().as_deref(), Some("https://f.example/0"));
+}
+
+#[test]
+fn json_reads_members_that_are_not_plain_names() {
+    let body = r#"{"data":{"direct-url":"https://d","it's":"https://q"},"0":{"url":"https://z"},"a":[{"b-c":"https://b"}],"none":null}"#;
+    let reply = response(200, "https://h/up", &[], body);
+    for (path, link) in [
+        ("data.direct-url", "https://d"),
+        ("data.it's", "https://q"),
+        ("0.url", "https://z"),
+        ("a[0].b-c", "https://b"),
+        ("a[?@['b-c']]['b-c']", "https://b"),
+    ] {
+        assert_eq!(read_url(&format!("{{json:{path}}}"), &reply).unwrap().as_deref(), Some(link), "{path}");
+    }
+    assert_eq!(read_url("{json:none}", &reply).unwrap(), None, "null is no link, not the word null");
 }
 
 #[test]
@@ -310,7 +326,7 @@ fn a_cancelled_prompt_reaches_upload_cancelled() {
     let uploader = CustomUploader::parse(&file).unwrap();
     let rng = CountingRng::default();
     let prompt = CancellingPrompt;
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     let error = block_on(build_request(&uploader, &input(None), &env)).unwrap_err();
     assert_eq!(error, SxcuError::Cancelled);
     assert_eq!(UploadError::from(error), UploadError::Cancelled);
@@ -329,7 +345,7 @@ fn the_request_and_response_futures_are_send() {
     let uploader = CustomUploader::parse(&json!({ "RequestURL": "https://h/{input}", "URL": "{json:a}" }).to_string()).unwrap();
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     let upload = Input { file_name: "f", data: b"x", mime: "text/plain", text: Some("abc") };
     let request = build_request(&uploader, &upload, &env);
     assert_send(&request);

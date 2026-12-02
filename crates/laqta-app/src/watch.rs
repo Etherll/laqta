@@ -6,19 +6,30 @@ use std::sync::{Arc, PoisonError};
 
 use laqta_domain::Action;
 use laqta_domain::settings::WatchFolder;
-use laqta_ports::WatchCallback;
+use laqta_ports::{Toast, WatchCallback};
 
 use crate::dispatcher::{ActionInput, App};
 use crate::files;
 
 impl App {
-    /// Replaces the running watches with the current settings' enabled folders. `main` calls it at
+    /// Makes the running watches those of the current settings' enabled folders. `main` calls it at
     /// start and after the settings change.
     pub fn start_watch_folders(self: &Arc<Self>) {
-        let settings = self.settings.get();
+        // The lock comes first, so of two calls at once the later one applies the later settings.
         let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
-        // Dropping the old handles stops their watches before the new ones start.
-        watches.clear();
+        let settings = self.settings.get();
+        let told = std::mem::take(&mut *self.watch_refused.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut refused: Vec<(PathBuf, String)> = Vec::new();
+        let mut refuse = |path: &Path, why: String| {
+            if !told.iter().any(|(p, w)| p == path && *w == why) {
+                self.watch_notice("Folder not watched", path, &why);
+            }
+            refused.push((path.to_path_buf(), why));
+        };
+        // A watch that stays the same goes on: starting it again would miss the files that arrive meanwhile.
+        let mut running = std::mem::take(&mut *watches);
+        // Dropping the other handles stops their watches before the new ones start.
+        running.retain(|(watched, _)| settings.watch_folders.contains(watched));
         let outputs = screenshot_folders(&settings);
         for folder in settings.watch_folders.iter().filter(|f| f.enabled && !f.folder.as_os_str().is_empty()) {
             // Laqta's own files must not come back as new ones, so a folder it saves captures into (the
@@ -26,13 +37,32 @@ impl App {
             // (an "Inbox" inside the screenshots folder) is.
             if saves_into(&folder.folder, &outputs, &subfolder_patterns(&settings)) {
                 tracing::warn!(folder = %folder.folder.display(), "watch folder skipped: it is a screenshots folder");
+                refuse(&folder.folder, "captures are saved there".to_owned());
+                continue;
+            }
+            if let Some(same) = running.iter().position(|(watched, _)| watched == folder) {
+                watches.push(running.swap_remove(same));
                 continue;
             }
             let on_file = self.watch_callback(folder.clone());
             match self.ports.watcher.watch(&folder.folder, folder.include_subfolders, on_file) {
-                Ok(handle) => watches.push(handle),
-                Err(error) => tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started"),
+                Ok(handle) => watches.push((folder.clone(), handle)),
+                Err(error) => {
+                    tracing::warn!(folder = %folder.folder.display(), %error, "watch folder not started");
+                    refuse(&folder.folder, error.to_string());
+                }
             }
+        }
+        *self.watch_refused.lock().unwrap_or_else(PoisonError::into_inner) = refused;
+    }
+
+    /// Tells the user what a watch does not do: nobody looks at the app when it happens.
+    fn watch_notice(&self, title: &str, path: &Path, why: &str) {
+        let options = self.settings.get().defaults.general.toast.clone();
+        let body = format!("{}: {why}", path.display());
+        if let Err(error) = self.ports.notifier.toast(Toast { title: title.to_owned(), body, image: None, path: None, url: None, options })
+        {
+            tracing::warn!(%error, "the watch folder notice was not shown");
         }
     }
 
@@ -77,6 +107,7 @@ impl App {
                 Ok(moved) => moved,
                 Err(error) => {
                     tracing::warn!(file = %path.display(), %error, "watched file not moved");
+                    self.watch_notice("File not uploaded", &path, &format!("it could not be moved to the screenshots folder: {error}"));
                     return;
                 }
             }

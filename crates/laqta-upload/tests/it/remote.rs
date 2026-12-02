@@ -17,7 +17,13 @@ use support_oauth::sign_in::NOW;
 use support_oauth::{Canned, Server};
 
 fn deps(secrets: Arc<dyn SecretStore>) -> HostDeps {
-    HostDeps { secrets, shell: Arc::new(FakeShell::default()), csprng: Arc::new(CountingRng::default()), now_unix: Arc::new(|| NOW) }
+    HostDeps {
+        secrets,
+        shell: Arc::new(FakeShell::default()),
+        csprng: Arc::new(CountingRng::default()),
+        now_unix: Arc::new(|| NOW),
+        signed_in_text: laqta_upload::oauth::english_signed_in_text(),
+    }
 }
 
 fn s3_account(endpoint: String) -> HostAccount {
@@ -34,6 +40,27 @@ fn s3_secrets() -> Arc<dyn SecretStore> {
     let secrets = FakeSecretStore::default();
     secrets.set(SECRET_KEY, "secret").unwrap();
     Arc::new(secrets)
+}
+
+#[test]
+fn an_s3_prefix_s_name_tokens_are_expanded_at_the_upload() {
+    let server = support_oauth::Server::start(vec![Canned::new(200, "")]);
+    let mut account = s3_account(server.url(""));
+    account.values.insert("path_prefix".to_owned(), "shots/%y/img_".to_owned());
+    let hosts = laqta_upload::native::native_hosts(&[account], &deps(s3_secrets()));
+    let s3 = hosts.destinations.iter().find(|destination| destination.id() == "s3").unwrap();
+    let request = laqta_ports::UploadRequest {
+        file_name: "a.png".to_owned(),
+        kind: laqta_ports::UploadKind::Image,
+        data: laqta_ports::UploadData::Bytes(b"PNG".to_vec()),
+        mime: "image/png".to_owned(),
+    };
+    let uploaded = block_on(s3.upload(request, Arc::new(|_, _| {}))).unwrap();
+
+    let target = &server.finish()[0].target;
+    // deps() reads NOW, 1_000_000 seconds after the epoch: 1970-01-12.
+    assert!(target.starts_with("/bucket/shots/1970/img_a.png?"), "{target}");
+    assert!(uploaded.url.unwrap().ends_with("/bucket/shots/1970/img_a.png"));
 }
 
 /// The first page of a listing: a truncated page that names its continuation token.

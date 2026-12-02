@@ -111,6 +111,9 @@ fn newer_version_is_an_error_and_is_left_alone() {
     assert!(matches!(error, LibraryError::TooNew { found: 9, supported: 3 }), "{error}");
     assert!(store.path().exists());
     assert!(!dir.path().join("settings.json.corrupt-1").exists());
+    // The next save replaces the file, so a copy stays.
+    store.save(&prefs("older", 1), 3, at(10)).unwrap();
+    assert_eq!(read_json(&dir.path().join("settings.json.version-9"))["name"], "future");
 }
 
 #[test]
@@ -177,6 +180,22 @@ fn backups_rotate_to_the_newest_five() {
     // The backup taken at hour 6 holds what was saved at hour 5.
     let newest = read_json(&dir.path().join("backups/settings-20261107-060000.json"));
     assert_eq!(newest["count"], 5);
+}
+
+#[test]
+fn the_newest_backup_of_each_of_the_last_seven_days_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    for day in 1..=10 {
+        for hour in [9, 10] {
+            store.save(&prefs("daily", 1), 1, date(2026, 11, day).at(hour, 0, 0, 0)).unwrap();
+        }
+    }
+    let names = backup_names(&dir);
+    let days: std::collections::BTreeSet<&str> = names.iter().map(|name| &name[9..17]).collect();
+    assert_eq!(days.into_iter().collect::<Vec<_>>(), ["20261104", "20261105", "20261106", "20261107", "20261108", "20261109", "20261110"]);
+    assert!(names.contains(&"settings-20261104-100000.json".to_owned()), "the day's newest: {names:?}");
+    assert_eq!(names.len(), 9, "the five newest, and one for each of the four days before them: {names:?}");
 }
 
 #[test]

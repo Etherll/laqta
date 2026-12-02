@@ -703,6 +703,27 @@ fn transcode_trims_and_a_thumbnail_is_one_frame() {
 }
 
 #[test]
+fn a_clip_with_odd_sides_is_converted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let Some(media) = media(dir.path()) else { return };
+    let source = dir.path().join("odd.gif");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=s=321x241:d=1:r=5"])
+        .arg(&source)
+        .status()
+        .expect("run ffmpeg");
+    assert!(made.success());
+
+    for (width, expected) in [(None, (320, 240)), (Some(153), (152, 114))] {
+        let out = dir.path().join(format!("{width:?}.mp4"));
+        let spec = TranscodeSpec { width, ..TranscodeSpec::default() };
+        block_on(media.transcode(&source, &out, spec)).expect("convert");
+        let info = probe(&media, &out);
+        assert_eq!((info.width, info.height), expected, "{width:?}");
+    }
+}
+
+#[test]
 fn crash_survival_keeps_a_playable_partial_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let Some(media) = media(dir.path()) else { return };
