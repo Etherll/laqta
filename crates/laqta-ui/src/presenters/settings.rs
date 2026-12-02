@@ -303,8 +303,11 @@ mod tests {
         let skip = file_exists_label(FileExistsAction::Skip, "Skip");
         crate::i18n::set_language(Some("en"));
         let same: Vec<&String> = english.iter().zip(&german).filter(|(e, g)| e == g).map(|(e, _)| &e.1).collect();
-        // ShareX has no text for the first one.
-        assert_eq!(same, ["Remove the background", "Show the file in the file manager"]);
+        // ShareX has no text for the first one. The second is Laqta's own words except on Windows, where ShareX's
+        // text (which names Explorer) fits.
+        let untranslated: &[&str] =
+            if cfg!(windows) { &["Remove the background"] } else { &["Remove the background", "Show the file in the file manager"] };
+        assert_eq!(same, untranslated);
         assert_eq!(skip, "Nicht speichern");
         assert_eq!(english, labels(), "English keeps Laqta's own words");
     }

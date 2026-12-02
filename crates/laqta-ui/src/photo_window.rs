@@ -1703,7 +1703,8 @@ mod tests {
         settle(&spawner, &mut vcx);
         let input = view.read_with(&vcx, |this, _| this.adjust.as_ref().unwrap().fields[0].1.clone().unwrap());
         vcx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
-        vcx.simulate_keystrokes("ctrl-a");
+        // A text field selects all with Cmd+A on macOS, where Ctrl+A goes to the start of the line.
+        vcx.simulate_keystrokes("secondary-a");
         vcx.simulate_input("40");
         settle(&spawner, &mut vcx);
         let value = |vcx: &mut VisualTestContext| {
