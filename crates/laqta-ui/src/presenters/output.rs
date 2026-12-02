@@ -1,7 +1,7 @@
 //! Editor output: encoding on the compute pool and file access, both off the UI thread.
 //!
 //! The views never call `std::fs` or wait on the pool (`tests/view_guards.rs`). They await
-//! [`encode`], and run the blocking file functions here from a background executor.
+//! [`encode`], and run the blocking file functions here through [`crate::runtime::blocking`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -45,7 +45,7 @@ pub fn options_for(path: &Path, image: &ImageSettings) -> EncodeOptions {
     EncodeOptions { format, jpeg_quality: image.jpeg_quality }
 }
 
-/// Writes `bytes` to `path`, creating its folder. Blocks: call it from a background executor.
+/// Writes `bytes` to `path`, creating its folder. Blocks: run it through [`crate::runtime::blocking`].
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -59,7 +59,7 @@ const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Writes a temporary file for an upload as `<dir>/<stem>_<time>_<n>.<ext>`, with the first free `n`, and
 /// removes the files in `dir` older than a day. An upload reads its file later, so the file can't be
 /// removed when this returns. The time (in seconds) keeps a name from being used again once its file
-/// is gone, as history may still point at it. Blocks: call it from a background executor.
+/// is gone, as history may still point at it. Blocks: run it through [`crate::runtime::blocking`].
 pub fn write_temp(dir: &Path, stem: &str, ext: &str, bytes: &[u8], now: SystemTime) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if let Ok(entries) = std::fs::read_dir(dir) {

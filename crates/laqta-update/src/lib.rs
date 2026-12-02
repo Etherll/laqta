@@ -140,6 +140,47 @@ fn latest_url() -> String {
 /// How long after a check the next one is due: a day.
 pub const CHECK_EVERY_SECS: i64 = 86_400;
 
+/// What the daily check keeps between starts: when it last ran, and the release it last told of. Its text is
+/// two lines, the time and the tag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckNote {
+    pub last: Option<i64>,
+    pub told: String,
+}
+
+impl CheckNote {
+    /// The note in `text`; a missing or unreadable one is a note of no check.
+    pub fn parse(text: &str) -> CheckNote {
+        let mut lines = text.lines();
+        let last = lines.next().and_then(|line| line.trim().parse().ok());
+        CheckNote { last, told: lines.next().unwrap_or_default().trim().to_owned() }
+    }
+
+    pub fn to_text(&self) -> String {
+        format!("{}\n{}\n", self.last.map(|last| last.to_string()).unwrap_or_default(), self.told)
+    }
+
+    /// The seconds until the next check is due at `now`: 0 when it is due.
+    pub fn due_in(&self, now: i64) -> u64 {
+        match self.last {
+            Some(last) if !check_due(Some(last), now) => u64::try_from(CHECK_EVERY_SECS - (now - last)).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Notes a check at `now` that found `release` (`None`: this copy is the newest). Returns the release when it is
+    /// one the note had not told of yet: each release is told once.
+    pub fn record<'a>(&mut self, now: i64, release: Option<&'a Release>) -> Option<&'a Release> {
+        self.last = Some(now);
+        let release = release?;
+        if release.tag == self.told {
+            return None;
+        }
+        self.told.clone_from(&release.tag);
+        Some(release)
+    }
+}
+
 /// Whether the daily update check is due. `last` is the time of the last check (`None` when there has
 /// been none) and `now` the current time, both in seconds on one clock. A last check in the future (the
 /// clock went back) counts as due, so the check cannot stop for good.
@@ -234,6 +275,21 @@ mod tests {
     use std::task::{Context, Poll, Wake, Waker};
 
     use super::*;
+
+    #[test]
+    fn the_note_says_when_the_next_check_is_due_and_tells_each_release_once() {
+        let mut note = CheckNote::parse("");
+        assert_eq!(note.due_in(1_000), 0, "never checked");
+        let release = Release { tag: "v9.0.0".into(), ..latest_release() };
+        assert_eq!(note.record(1_000, Some(&release)).map(|r| r.tag.as_str()), Some("v9.0.0"));
+        assert_eq!(note.due_in(1_000 + 3_600), 86_400 - 3_600);
+        assert_eq!(note.due_in(500), 0, "the clock went back");
+        assert!(note.record(2_000, Some(&release)).is_none(), "told already");
+        assert!(note.record(3_000, None).is_none());
+        let kept = CheckNote::parse(&note.to_text());
+        assert_eq!(kept, CheckNote { last: Some(3_000), told: "v9.0.0".into() });
+        assert_eq!(CheckNote::parse("1000\nv8.0.0\n"), CheckNote { last: Some(1_000), told: "v8.0.0".into() }, "an older note");
+    }
 
     const LATEST: &str = include_str!("../tests/fixtures/latest-release.json");
     const SUMS: &str = include_str!("../tests/fixtures/SHA256SUMS");

@@ -564,6 +564,7 @@ fn native_hosts_build_a_destination_for_each_ho_a_account() {
         shell: Arc::new(FakeShell::default()),
         csprng: Arc::new(CountingRng::default()),
         now_unix: Arc::new(|| 0),
+        signed_in_text: laqta_upload::oauth::english_signed_in_text(),
     };
 
     let hosts = native_hosts(&accounts, &deps);

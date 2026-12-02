@@ -75,6 +75,7 @@ pub struct Flickr {
     shell: Arc<dyn Shell>,
     rng: Arc<dyn Rng>,
     now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    signed_in: crate::oauth::SignedInText,
     /// The token for this session, kept when the platform has no keyring.
     session: Mutex<Option<Token>>,
 }
@@ -88,7 +89,14 @@ impl Flickr {
         rng: Arc<dyn Rng>,
         now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Flickr { config, secrets, shell, rng, now_unix, session: Mutex::new(None) }
+        Flickr { config, secrets, shell, rng, now_unix, signed_in: crate::oauth::english_signed_in_text(), session: Mutex::new(None) }
+    }
+
+    /// The sentence the browser shows after the sign-in, in place of the English one.
+    #[must_use]
+    pub fn with_signed_in_text(mut self, text: crate::oauth::SignedInText) -> Self {
+        self.signed_in = text;
+        self
     }
 
     fn session(&self) -> MutexGuard<'_, Option<Token>> {
@@ -161,7 +169,7 @@ impl Flickr {
     /// The three-legged sign-in: request token, the browser, then the access token.
     async fn sign_in(&self, consumer_secret: &str) -> Result<Token, UploadError> {
         let endpoints = &self.config.endpoints;
-        let (port, redirect) = laqta_http::loopback_once(crate::oauth::BROWSER_PAGE.to_owned()).await.map_err(http_error)?;
+        let (port, redirect) = laqta_http::loopback_once(crate::oauth::browser_page(&(self.signed_in)())).await.map_err(http_error)?;
         let callback = format!("http://127.0.0.1:{port}/callback");
 
         let oauth = self.oauth_params(None, &[("oauth_callback", callback)]);

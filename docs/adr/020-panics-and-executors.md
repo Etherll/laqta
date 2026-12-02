@@ -15,4 +15,4 @@ Status: accepted (2026-11-07)
 - **`panic = "abort"`:** about 5–10% smaller binary, at the cost of losing the process on any bug.
 - **Running each job in a worker subprocess:** process start-up cost and IPC for every task, which is premature.
 
-**Consequences.** Code inside `catch_unwind` must not leave shared state half-updated. Task state is owned per job, and shared state (the queue) is only updated outside the guarded section.
+**Consequences.** Code inside `catch_unwind` must not leave shared state half-updated. Task state is owned per job, and shared state (the queue) is only updated outside the guarded section. One exception: while a job waits for the user (a save dialog, a large-file question), `Slot::lend` gives its slot up and takes one again inside the guarded section. The slot is a `Permit` that frees itself when dropped, and a wait given up after its slot came passes the slot on, so a panic there leaves the queue whole.

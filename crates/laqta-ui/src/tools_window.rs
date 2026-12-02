@@ -16,6 +16,7 @@ use laqta_app as t;
 use laqta_domain::{Bitmap, ImageFormat, PixelFormat};
 use laqta_ports::{ClipboardContent, ToolKind};
 
+use crate::presenters::tool_fields;
 use crate::runtime::UiState;
 use crate::widgets::{self, Pill};
 
@@ -448,9 +449,11 @@ impl ToolsWindow {
             Ok(match kind {
                 ToolKind::ColorPicker => Job::Colour(f[0].clone()),
                 ToolKind::ImageViewer => Job::View(need(first, "an image")?),
-                ToolKind::ImageComparer => Job::Compare(need(first, "an image")?, need(second, "the second image")?, tolerance(&f[0])?),
+                ToolKind::ImageComparer => {
+                    Job::Compare(need(first, "an image")?, need(second, "the second image")?, tool_fields::tolerance(&f[0])?)
+                }
                 ToolKind::IconConverter => {
-                    let sizes = icon_sizes(&f[0])?;
+                    let sizes = tool_fields::icon_sizes(&f[0])?;
                     Job::Icon(need(first, "an image")?, sizes)
                 }
                 ToolKind::ImageCombiner => {
@@ -557,20 +560,6 @@ impl ToolsWindow {
         })
         .detach();
     }
-}
-
-/// The sizes in an icon converter's field, such as "16, 32".
-fn icon_sizes(text: &str) -> Result<Vec<u32>, String> {
-    let parse = |size: &str| size.parse().map_err(|_| format!("\"{size}\" is not a size"));
-    let sizes: Vec<u32> = text.split(',').map(str::trim).filter(|size| !size.is_empty()).map(parse).collect::<Result<_, _>>()?;
-    if sizes.is_empty() {
-        return Err("Type at least one size, such as 16, 32, 256".to_owned());
-    }
-    Ok(sizes)
-}
-
-fn tolerance(text: &str) -> Result<u8, String> {
-    text.parse().map_err(|_| "Tolerance must be a whole number from 0 to 255".to_owned())
 }
 
 enum Job {
@@ -985,9 +974,12 @@ impl Render for ToolsWindow {
                     Pill::Default,
                     cx.listener(move |_, _, _, cx| {
                         let out = out.clone();
+                        let spawner = cx.global::<crate::runtime::UiState>().services.spawner.clone();
                         let task = cx.background_spawn(async move {
                             let file = rfd::AsyncFileDialog::new().set_file_name(format!("index.{ext}")).save_file().await?;
-                            Some(match crate::presenters::output::write_file(file.path(), out.as_bytes()) {
+                            let path = file.path().to_path_buf();
+                            let write = move || crate::presenters::output::write_file(&path, out.as_bytes());
+                            Some(match crate::runtime::blocking(&spawner, write).await {
                                 Ok(()) => format!("Saved to {}.", file.path().display()),
                                 Err(e) => crate::presenters::notice::failure_line("Couldn't save the index", &e.to_string()),
                             })
@@ -1084,15 +1076,6 @@ mod tests {
 
     use super::*;
     use crate::headless_tests::{QueuedSpawner, install, services};
-
-    #[test]
-    fn a_bad_size_or_tolerance_is_named() {
-        assert_eq!(icon_sizes("16, 32,"), Ok(vec![16, 32]));
-        assert!(icon_sizes(" , ").is_err(), "a blank field is named, not sent to the codec");
-        assert_eq!(icon_sizes("16, 48x48"), Err("\"48x48\" is not a size".into()));
-        assert_eq!(tolerance("255"), Ok(255));
-        assert!(tolerance("300").is_err_and(|e| e.contains("0 to 255")));
-    }
 
     /// `-HashCheck file` opens the hash checker on the file and hashes it straight away.
     #[gpui::test]

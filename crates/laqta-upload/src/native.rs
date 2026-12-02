@@ -15,6 +15,8 @@ pub struct HostDeps {
     /// Must be a cryptographically secure generator: it makes the PKCE verifiers.
     pub csprng: Arc<dyn Rng>,
     pub now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// What the browser says once a sign-in comes back to Laqta, in the user's language.
+    pub signed_in_text: crate::oauth::SignedInText,
 }
 
 impl std::fmt::Debug for HostDeps {
@@ -40,6 +42,7 @@ impl std::fmt::Debug for NativeHosts {
 struct Prefixed {
     prefix: String,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     inner: Arc<dyn Destination>,
 }
 
@@ -53,7 +56,7 @@ impl Destination for Prefixed {
     }
 
     fn upload(&self, mut request: UploadRequest, progress: ProgressCallback) -> BoxFuture<'_, Result<UploadResult, UploadError>> {
-        let prefix = crate::sxcu::names::expand_one(&self.prefix, self.rng.as_ref());
+        let prefix = crate::sxcu::names::expand_one(&self.prefix, self.rng.as_ref(), (self.now_unix)());
         request.file_name = format!("{prefix}{}", request.file_name);
         self.inner.upload(request, progress)
     }
@@ -64,6 +67,7 @@ struct Dated {
     folder: String,
     link: String,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The destination for a folder and a link.
     make: Box<dyn Fn(String, String) -> Arc<dyn Destination> + Send + Sync>,
     inner: Arc<dyn Destination>,
@@ -75,7 +79,7 @@ impl Dated {
         // leaves alone the `%20` a link may have elsewhere.
         let at = crate::remote::literal_folder(&self.folder).len();
         let (head, tokens) = (&self.folder[..at], self.folder[at..].trim_end_matches('/'));
-        let today = crate::sxcu::names::expand_one(tokens, self.rng.as_ref());
+        let today = crate::sxcu::names::expand_one(tokens, self.rng.as_ref(), (self.now_unix)());
         (format!("{head}{today}"), self.link.replace(tokens, &today))
     }
 }
@@ -91,7 +95,7 @@ fn dated(
     if !folder.contains('%') {
         return inner;
     }
-    Arc::new(Dated { folder, link, rng: deps.csprng.clone(), make: Box::new(make), inner })
+    Arc::new(Dated { folder, link, rng: deps.csprng.clone(), now_unix: deps.now_unix.clone(), make: Box::new(make), inner })
 }
 
 impl Destination for Dated {
@@ -112,7 +116,7 @@ impl Destination for Dated {
 
 /// `inner`, under the account's path prefix.
 fn prefixed(deps: &HostDeps, account: &HostAccount, inner: Arc<dyn Destination>) -> Arc<dyn Destination> {
-    Arc::new(Prefixed { prefix: account.get("path_prefix").into(), rng: deps.csprng.clone(), inner })
+    Arc::new(Prefixed { prefix: account.get("path_prefix").into(), rng: deps.csprng.clone(), now_unix: deps.now_unix.clone(), inner })
 }
 
 fn oauth(deps: &HostDeps, mut config: crate::oauth::OAuthConfig, client_id: &str, secret: Option<String>, key: &str) -> Arc<OAuth> {
@@ -122,7 +126,10 @@ fn oauth(deps: &HostDeps, mut config: crate::oauth::OAuthConfig, client_id: &str
     if secret.is_some() {
         config.client_secret = secret;
     }
-    Arc::new(OAuth::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), key, deps.now_unix.clone()))
+    Arc::new(
+        OAuth::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), key, deps.now_unix.clone())
+            .with_signed_in_text(deps.signed_in_text.clone()),
+    )
 }
 
 fn secret(deps: &HostDeps, account: &HostAccount, field: &str) -> Option<String> {
@@ -299,11 +306,7 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
             }
             HostKind::Smtp => {
                 use crate::hosts::smtp;
-                let tls = match a.get("tls").trim().to_ascii_lowercase().as_str() {
-                    "tls" | "ssl" => smtp::SmtpTls::Tls,
-                    "none" => smtp::SmtpTls::None,
-                    _ => smtp::SmtpTls::StartTls,
-                };
+                let tls = smtp::SmtpTls::from_setting(a.get("tls"));
                 let config = smtp::SmtpConfig {
                     host: a.get("host").into(),
                     port: port(a, 587),
@@ -319,13 +322,8 @@ pub fn native_hosts(accounts: &[HostAccount], deps: &HostDeps) -> NativeHosts {
                 use crate::hosts::flickr::{Flickr, FlickrConfig, FlickrEndpoints};
                 let config =
                     FlickrConfig { api_key: a.get("api_key").into(), public: a.flag("public"), endpoints: FlickrEndpoints::production() };
-                out.destinations.push(Arc::new(Flickr::new(
-                    config,
-                    deps.secrets.clone(),
-                    deps.shell.clone(),
-                    deps.csprng.clone(),
-                    deps.now_unix.clone(),
-                )));
+                let flickr = Flickr::new(config, deps.secrets.clone(), deps.shell.clone(), deps.csprng.clone(), deps.now_unix.clone());
+                out.destinations.push(Arc::new(flickr.with_signed_in_text(deps.signed_in_text.clone())));
             }
             HostKind::Box => {
                 use crate::hosts::box_com as b;
@@ -409,12 +407,16 @@ mod tests {
         }
     }
 
+    /// 2026-06-15 12:00 UTC: the year is 2026 in any local time zone.
+    const NOW: i64 = 1_781_524_800;
+
     fn uploaded_to(directory: &str, url_base: &str) -> String {
         let deps = HostDeps {
             secrets: Arc::new(FakeSecretStore::default()),
             shell: Arc::new(FakeShell::default()),
             csprng: Arc::new(CountingRng::default()),
-            now_unix: Arc::new(|| 0),
+            now_unix: Arc::new(|| NOW),
+            signed_in_text: crate::oauth::english_signed_in_text(),
         };
         let mut account = HostAccount::new(HostKind::Ftp);
         account.values.insert("directory".into(), directory.into());
@@ -431,12 +433,11 @@ mod tests {
 
     #[test]
     fn a_folder_with_tokens_and_its_link_are_read_at_each_upload() {
-        let year = jiff::Zoned::now().year();
         assert_eq!(
             uploaded_to("/www/shots/in %y/", "https://x.test/My%20shots/in %y"),
-            format!("/www/shots/in {year} https://x.test/My%20shots/in {year}")
+            "/www/shots/in 2026 https://x.test/My%20shots/in 2026"
         );
-        assert_eq!(uploaded_to("%y", "https://x.test/%d0%9f"), format!("{year} https://x.test/%d0%9f"));
+        assert_eq!(uploaded_to("%y", "https://x.test/%d0%9f"), "2026 https://x.test/%d0%9f");
         assert_eq!(uploaded_to("/www/shots", "https://x.test/%y"), "/www/shots https://x.test/%y");
     }
 }

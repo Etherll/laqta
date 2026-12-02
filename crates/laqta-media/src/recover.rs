@@ -38,15 +38,21 @@ fn session_pid(name: &str) -> Option<u32> {
 /// The FFmpegs among the `running` processes that write into a session of `work_dir` whose process is gone. One that
 /// grabs the screen itself doesn't notice that and goes on recording.
 pub fn orphans(work_dir: &Path, running: &[(u32, Vec<OsString>)], alive: &dyn Fn(u32) -> bool) -> Vec<u32> {
+    let orphan = |line: &[OsString]| {
+        let is_ffmpeg = line.first().and_then(|program| Path::new(program).file_name()).is_some_and(|name| name == "ffmpeg");
+        is_ffmpeg && sessions_written(work_dir, line).into_iter().any(|pid| !alive(pid))
+    };
+    running.iter().filter(|(_, line)| orphan(line)).map(|(pid, _)| *pid).collect()
+}
+
+/// The process ids in the names of the sessions of `work_dir` that a command line writes into: `rec-<pid>-<n>`, the
+/// first folder below `work_dir` in each of its arguments.
+pub fn sessions_written(work_dir: &Path, line: &[OsString]) -> Vec<u32> {
     let owner = |arg: &OsString| -> Option<u32> {
         let session = Path::new(arg).strip_prefix(work_dir).ok()?.components().next()?;
         session_pid(session.as_os_str().to_str()?)
     };
-    let orphan = |line: &[OsString]| {
-        let is_ffmpeg = line.first().and_then(|program| Path::new(program).file_name()).is_some_and(|name| name == "ffmpeg");
-        is_ffmpeg && line.iter().skip(1).filter_map(owner).any(|pid| !alive(pid))
-    };
-    running.iter().filter(|(_, line)| orphan(line)).map(|(pid, _)| *pid).collect()
+    line.iter().skip(1).filter_map(owner).collect()
 }
 
 /// Moves the finished segments of one session folder. The folder is removed only when all of them moved.

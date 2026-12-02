@@ -74,51 +74,70 @@ impl Drop for Installing<'_> {
     }
 }
 
-/// Where the daily check is noted: when it last ran, and the release it last told of.
+/// Where the daily check is noted (`laqta_update::CheckNote`).
 const NOTE: &str = "update-check";
 /// The first check waits for start-up to be over.
 const FIRST_LOOK: Duration = Duration::from_secs(60);
-const NEXT_LOOK: Duration = Duration::from_secs(3600);
+/// A check that failed is tried again after this.
+const RETRY: Duration = Duration::from_secs(3600);
 
-/// Checks for an update once a day while `on` answers true, and passes each newer release to `tell` once. Never
-/// returns: it needs a thread of its own.
-pub fn watch(data: &Path, on: impl Fn() -> bool, tell: impl Fn(&Release)) {
+/// Checks for an update once a day while `on` answers true, and passes each newer release to `tell` once. It wakes
+/// only when a check is due: while checks are off it waits for `changed`, which the settings save signals. Returns when
+/// `changed` has no sender left; until then it needs a thread of its own.
+pub fn watch(data: &Path, on: impl Fn() -> bool, changed: &std::sync::mpsc::Receiver<()>, tell: impl Fn(&Release)) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let note = data.join(NOTE);
     let mut wait = FIRST_LOOK;
     loop {
-        std::thread::sleep(wait);
-        wait = NEXT_LOOK;
-        if on() {
-            let now = jiff::Timestamp::now().as_second();
-            daily(&data.join(NOTE), now, || futures_lite::future::block_on(laqta_http::run(check())), &tell);
+        if !on() {
+            if changed.recv().is_err() {
+                return;
+            }
+            continue;
         }
+        let due = Duration::from_secs(read(&note).due_in(jiff::Timestamp::now().as_second()));
+        match changed.recv_timeout(wait.max(due)) {
+            Ok(()) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !on() {
+            continue;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        let checked = daily(&note, now, || futures_lite::future::block_on(laqta_http::run(check())), &tell);
+        wait = if checked { Duration::ZERO } else { RETRY };
     }
 }
 
-/// The daily check, when it is due. One that fails is tried again at the next look.
-fn daily(note: &Path, now: i64, check: impl FnOnce() -> Result<Option<Release>, String>, tell: &dyn Fn(&Release)) {
-    let noted = std::fs::read_to_string(note).unwrap_or_default();
-    let mut lines = noted.lines();
-    let last = lines.next().and_then(|line| line.parse().ok());
-    let told = lines.next().unwrap_or_default();
-    if !laqta_update::check_due(last, now) {
-        return;
+fn read(note: &Path) -> laqta_update::CheckNote {
+    laqta_update::CheckNote::parse(&std::fs::read_to_string(note).unwrap_or_default())
+}
+
+/// The daily check, when it is due. False when it failed, or its note can't be kept, to be tried again later: a
+/// check whose note is lost would otherwise be due again at once.
+fn daily(note: &Path, now: i64, check: impl FnOnce() -> Result<Option<Release>, String>, tell: &dyn Fn(&Release)) -> bool {
+    let mut noted = read(note);
+    if noted.due_in(now) > 0 {
+        return true;
     }
     let release = match check() {
         Ok(release) => release,
         Err(error) => {
             tracing::info!(%error, "the daily update check failed");
-            return;
+            return false;
         }
     };
-    let tag = release.as_ref().map_or(told, |release| release.tag.as_str());
-    // Noted first: a note that can't be kept would tell of the same release every hour.
-    if let Err(error) = std::fs::write(note, format!("{now}\n{tag}\n")) {
+    let new = noted.record(now, release.as_ref()).cloned();
+    // Noted first: a note that can't be kept would tell of the same release at every check.
+    if let Err(error) = std::fs::write(note, noted.to_text()) {
         tracing::warn!(%error, "the daily update check can't be noted");
-        return;
+        return false;
     }
-    if let Some(release) = release.as_ref().filter(|release| release.tag != told) {
-        tell(release);
+    if let Some(release) = new {
+        tell(&release);
     }
+    true
 }
 
 /// The notice that `release` is out.
@@ -261,10 +280,14 @@ mod tests {
                 asked = true;
                 found
             };
-            daily(&note, now, check, &|release| told.borrow_mut().push(release.tag.clone()));
-            asked
+            let done = daily(&note, now, check, &|release| told.borrow_mut().push(release.tag.clone()));
+            (asked, done)
         };
-        assert!(look(1_000, Err("offline".into())));
+        assert_eq!(look(1_000, Err("offline".into())), (true, false), "a failed check is tried again later");
+        let unwritable = dir.path().join("a-folder");
+        std::fs::create_dir(&unwritable).unwrap();
+        assert!(!daily(&unwritable, 1_000, || Ok(None), &|_| {}), "a note that can't be kept waits like a failure");
+        let look = |now, found| look(now, found).0;
         assert!(look(2_000, Ok(Some("v9.0.0"))), "the failed check counted");
         assert!(!look(2_000 + 3_600, Ok(Some("v9.0.0"))), "checked twice in a day");
         assert!(look(2_000 + 86_400, Ok(Some("v9.0.0"))));

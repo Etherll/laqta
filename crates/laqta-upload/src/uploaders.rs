@@ -49,16 +49,7 @@ pub fn file_name_from_url(url: &str) -> String {
 
 /// `name` with the extension of the type the server named, for a URL that ends in none (`/photo/1234`).
 fn with_extension_of(name: String, mime: &str) -> String {
-    let extension = match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/bmp" => "bmp",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        _ => return name,
-    };
+    let Some(extension) = crate::media_types::download_extension(mime) else { return name };
     if name.contains('.') { name } else { format!("{name}.{extension}") }
 }
 

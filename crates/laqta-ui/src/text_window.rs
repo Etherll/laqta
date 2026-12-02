@@ -126,14 +126,15 @@ impl TextWindow {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        let dir = cx.global::<crate::runtime::UiState>().services.app.settings().screenshots_dir.clone();
+        let services = &cx.global::<crate::runtime::UiState>().services;
+        let (dir, spawner) = (services.app.settings().screenshots_dir.clone(), services.spawner.clone());
         cx.spawn(async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new().set_directory(&dir).set_file_name("Laqta_text.txt").save_file().await;
             let Some(file) = picked else { return };
             let path = file.path().to_path_buf();
-            // Off the UI thread: the write never blocks a frame.
+            // On the blocking pool: the write never blocks a frame.
             let written = text.clone();
-            let saved = cx.background_spawn(async move { crate::presenters::output::write_file(&path, text.as_bytes()) }).await;
+            let saved = crate::runtime::blocking(&spawner, move || crate::presenters::output::write_file(&path, text.as_bytes())).await;
             let _ = this.update(cx, |this, cx| {
                 this.saved = saved.is_ok().then_some(written);
                 this.notice = Some(if saved.is_ok() { "Saved" } else { "Couldn't save the file" });

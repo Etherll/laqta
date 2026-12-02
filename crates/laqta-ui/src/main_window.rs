@@ -181,23 +181,18 @@ impl MainWindow {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Bitmap, &mut Context<Self>) + 'static,
     ) {
-        let app = cx.global::<UiState>().services.app.clone();
+        let services = &cx.global::<UiState>().services;
+        let (app, spawner) = (services.app.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let decoded = app.decode_file(path.clone()).await;
-            // Only a file that is gone was moved or deleted; one that is there but unreadable says why.
-            (decoded, path.try_exists().unwrap_or(true))
+            let there = crate::runtime::blocking(&spawner, move || Ok(path.try_exists().unwrap_or(true))).await.unwrap_or(true);
+            (decoded, there)
         });
         cx.spawn(async move |this, cx| {
             let (image, there) = task.await;
             let _ = this.update(cx, |this, cx| match image {
                 Ok(image) => then(this, image, cx),
-                Err(laqta_ports::AppError::Unsupported(_)) => {
-                    Flash::fail(this, "Couldn't read the image. The file may be damaged or in a format Laqta can't open.", cx);
-                }
-                Err(error) if there => {
-                    Flash::fail(this, crate::presenters::notice::failure_line("Couldn't open the image", &error.to_string()), cx)
-                }
-                Err(_) => Flash::fail(this, "Couldn't open the image. It may have been moved or deleted.", cx),
+                Err(error) => Flash::fail(this, crate::presenters::notice::open_image_failure(&error, there), cx),
             });
         })
         .detach();

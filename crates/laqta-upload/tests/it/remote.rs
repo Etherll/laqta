@@ -17,7 +17,13 @@ use support_oauth::sign_in::NOW;
 use support_oauth::{Canned, Server};
 
 fn deps(secrets: Arc<dyn SecretStore>) -> HostDeps {
-    HostDeps { secrets, shell: Arc::new(FakeShell::default()), csprng: Arc::new(CountingRng::default()), now_unix: Arc::new(|| NOW) }
+    HostDeps {
+        secrets,
+        shell: Arc::new(FakeShell::default()),
+        csprng: Arc::new(CountingRng::default()),
+        now_unix: Arc::new(|| NOW),
+        signed_in_text: laqta_upload::oauth::english_signed_in_text(),
+    }
 }
 
 fn s3_account(endpoint: String) -> HostAccount {
@@ -52,9 +58,9 @@ fn an_s3_prefix_s_name_tokens_are_expanded_at_the_upload() {
     let uploaded = block_on(s3.upload(request, Arc::new(|_, _| {}))).unwrap();
 
     let target = &server.finish()[0].target;
-    let year = jiff::Zoned::now().year();
-    assert!(target.starts_with(&format!("/bucket/shots/{year}/img_a.png?")), "{target}");
-    assert!(uploaded.url.unwrap().ends_with(&format!("/bucket/shots/{year}/img_a.png")));
+    // deps() reads NOW, 1_000_000 seconds after the epoch: 1970-01-12.
+    assert!(target.starts_with("/bucket/shots/1970/img_a.png?"), "{target}");
+    assert!(uploaded.url.unwrap().ends_with("/bucket/shots/1970/img_a.png"));
 }
 
 /// The first page of a listing: a truncated page that names its continuation token.

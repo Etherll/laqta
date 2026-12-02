@@ -48,8 +48,10 @@ const GUTTER: f32 = 10.0;
 /// Space around the image inside the stage. The bottom keeps the zoom controls off the image.
 const PAD: f32 = 28.0;
 use crate::presenters::editor_toolbar::{MAX_ZOOM, MIN_ZOOM};
+use crate::presenters::viewport::{Frame, Limits, Viewport};
 /// A picture is never drawn smaller than this, however large it is.
 const SMALLEST: f32 = 0.05;
+const LIMITS: Limits = Limits { smallest: SMALLEST, least: MIN_ZOOM, most: MAX_ZOOM };
 /// How far one notch of the wheel moves the view.
 const SCROLL_LINE: f32 = 48.0;
 const PAD_BOTTOM: f32 = 76.0;
@@ -146,9 +148,8 @@ struct EditorWindow {
     path: Option<PathBuf>,
     focus: FocusHandle,
     message: Option<Notice>,
-    zoom: f32,
-    /// How far the view has moved over a picture larger than the stage.
-    pan: (f32, f32),
+    /// The zoom, and how far the view has moved over a picture larger than the stage.
+    view: Viewport,
     emoji_open: bool,
     /// The stage's bounds from the last frame; the canvas is laid out inside them.
     stage: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -267,8 +268,7 @@ impl EditorWindow {
             path,
             focus,
             message: None,
-            zoom: 1.0,
-            pan: (0.0, 0.0),
+            view: Viewport::default(),
             emoji_open: false,
             stage: Rc::new(Cell::new(None)),
             toast_for: None,
@@ -572,7 +572,7 @@ impl EditorWindow {
                 Some(p) => {
                     let opts = output::options_for(&p, &image_settings);
                     let bytes = output::encode(pool, services.codecs.clone(), image, opts).await?;
-                    output::write_file(&p, &bytes).map(|()| Some(p))
+                    crate::runtime::blocking(&services.spawner, move || output::write_file(&p, &bytes).map(|()| Some(p))).await
                 }
                 None => Ok(None),
             }
@@ -683,9 +683,10 @@ impl EditorWindow {
         let services = cx.global::<UiState>().services.clone();
         let dir = services.data_dir.join("edits");
         let stem = format!("Laqta_edit_{}", std::process::id());
+        let spawner = services.spawner.clone();
         let written = cx.background_spawn(async move {
             let bytes = encoded.await?;
-            output::write_temp(&dir, &stem, "png", &bytes, std::time::SystemTime::now())
+            crate::runtime::blocking(&spawner, move || output::write_temp(&dir, &stem, "png", &bytes, std::time::SystemTime::now())).await
         });
         cx.spawn(async move |this, cx| {
             // Submitted here, not in the view update: the upload goes ahead even if the editor was
@@ -835,60 +836,45 @@ impl EditorWindow {
 
     /// Window position → image pixels.
     fn to_image(&self, pos: gpui::Point<Pixels>, window: &Window) -> (f32, f32) {
-        let (sx, sy, _, _) = self.stage_rect(window);
-        let (ox, oy, z) = self.layout(window);
-        ((f32::from(pos.x) - sx - ox) / z, (f32::from(pos.y) - sy - oy) / z)
+        self.view.to_image((f32::from(pos.x), f32::from(pos.y)), self.frame(window), LIMITS)
+    }
+
+    /// The room the picture is shown in: the stage less its padding.
+    fn frame(&self, window: &Window) -> Frame {
+        let (sx, sy, w, h) = self.stage_rect(window);
+        Frame {
+            left: sx + PAD,
+            top: sy + PAD,
+            width: (w - 2.0 * PAD).max(1.0),
+            height: (h - PAD - PAD_BOTTOM).max(1.0),
+            picture: (self.chrome.canvas.0, self.chrome.canvas.1),
+        }
     }
 
     /// The canvas origin inside the stage and the zoom: fit to the stage, times the user's zoom.
     fn layout(&self, window: &Window) -> (f32, f32, f32) {
-        let (_, _, w, h) = self.stage_rect(window);
-        let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
-        let z = (self.fit(window) * self.zoom).clamp(SMALLEST, MAX_ZOOM);
-        let origin = |room: f32, size: f32, pan: f32| {
-            let free = room - size;
-            PAD + if free > 0.0 { free / 2.0 } else { -pan.clamp(0.0, -free) }
-        };
-        (origin((w - 2.0 * PAD).max(1.0), cw * z, self.pan.0), origin((h - PAD - PAD_BOTTOM).max(1.0), ch * z, self.pan.1), z)
-    }
-
-    /// The zoom that shows the whole picture, at most its own size.
-    fn fit(&self, window: &Window) -> f32 {
-        let (_, _, w, h) = self.stage_rect(window);
-        let (cw, ch) = (self.chrome.canvas.0.max(1) as f32, self.chrome.canvas.1.max(1) as f32);
-        ((w - 2.0 * PAD).max(1.0) / cw).min((h - PAD - PAD_BOTTOM).max(1.0) / ch).min(1.0)
+        let (sx, sy, _, _) = self.stage_rect(window);
+        let (ox, oy, z) = self.view.layout(self.frame(window), LIMITS);
+        (ox - sx, oy - sy, z)
     }
 
     /// The smallest zoom: the view's limit, or what shows the whole of a larger picture.
     fn least(&self, window: &Window) -> f32 {
-        self.fit(window).clamp(SMALLEST, MIN_ZOOM)
+        Viewport::least(self.frame(window), LIMITS)
     }
 
     /// Zooms to `z`, keeping what is at `at` (the stage's middle when `None`) in its place.
     fn zoom_to(&mut self, z: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
         let (sx, sy, w, h) = self.stage_rect(window);
-        let (x, y) = at.map_or((w / 2.0, h / 2.0), |at| (f32::from(at.x) - sx, f32::from(at.y) - sy));
-        let (ox, oy, old) = self.layout(window);
-        self.zoom = z.clamp(self.least(window), MAX_ZOOM) / self.fit(window);
-        let z = self.layout(window).2;
-        self.pan = (PAD + (x - ox) / old * z - x, PAD + (y - oy) / old * z - y);
-        self.keep_pan(window);
+        let at = at.map_or((sx + w / 2.0, sy + h / 2.0), |at| (f32::from(at.x), f32::from(at.y)));
+        self.view.zoom_to(z, Some(at), self.frame(window), LIMITS);
         cx.notify();
     }
 
     /// Moves the view by `by`, as far as the picture goes.
     fn scroll(&mut self, by: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        // The window or the picture may have changed size since.
-        self.keep_pan(window);
-        self.pan = (self.pan.0 - f32::from(by.x), self.pan.1 - f32::from(by.y));
-        self.keep_pan(window);
+        self.view.scroll((f32::from(by.x), f32::from(by.y)), self.frame(window), LIMITS);
         cx.notify();
-    }
-
-    /// Keeps the pan where `layout` shows it, so going back starts at once.
-    fn keep_pan(&mut self, window: &Window) {
-        let (ox, oy, _) = self.layout(window);
-        self.pan = ((PAD - ox).max(0.0), (PAD - oy).max(0.0));
     }
 
     fn pick_tool(&mut self, t: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1713,10 +1699,10 @@ impl EditorWindow {
                 "zoom-fit",
                 IconName::Maximize,
                 "Fit to window",
-                self.zoom == 1.0,
+                self.view.zoom == 1.0,
                 cx.listener(|this, _, _, cx| {
-                    this.zoom = 1.0;
-                    this.pan = (0.0, 0.0);
+                    this.view.zoom = 1.0;
+                    this.view.pan = (0.0, 0.0);
                     cx.notify();
                 }),
                 cx,

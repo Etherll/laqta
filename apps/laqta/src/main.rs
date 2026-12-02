@@ -6,6 +6,7 @@
 mod blocking_pool;
 mod cli;
 mod cloud;
+mod event_log;
 mod fonts;
 mod imports;
 mod local_models;

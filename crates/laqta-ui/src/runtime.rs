@@ -447,7 +447,23 @@ pub trait ModelService: Send + Sync {
 }
 
 pub type RemoteStores = Arc<dyn Fn() -> Vec<(String, Arc<dyn laqta_ports::RemoteStorage>)> + Send + Sync>;
-/// Work on one file, with what it made. It blocks: call it from a background executor.
+/// Runs blocking file work on `main`'s blocking pool and gives back what it made: GPUI's executors run UI work only
+/// (ADR 020). A panic in `work` comes back as a panic of the awaiting task, as the pool resumes it.
+pub fn blocking<T: Send + 'static>(
+    spawner: &Arc<dyn laqta_ports::Spawner>,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, String>> + Send + 'static {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let run = spawner.run_blocking(Box::new(move || {
+        let _ = tx.send(work());
+    }));
+    async move {
+        run.await;
+        rx.await.unwrap_or_else(|_| Err("the work stopped before it was done".into()))
+    }
+}
+
+/// Work on one file, with what it made. It blocks: run it through [`blocking`].
 pub type FileTask<T> = Arc<dyn Fn(&Path) -> Result<T, String> + Send + Sync>;
 pub type SxieRead = FileTask<laqta_domain::effects::Preset>;
 pub type SxieWrite = Arc<dyn Fn(&laqta_domain::effects::Preset) -> Result<Vec<u8>, String> + Send + Sync>;

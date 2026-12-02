@@ -180,6 +180,27 @@ impl History {
         }));
     }
 
+    /// Lists a recording that Laqta recovered at start (a crash or a kill ended it), as the file it is now: no task
+    /// made it, so no task event lists it.
+    pub fn add_recovered(&self, file: &Path, time: jiff::civil::DateTime) -> Result<i64, LibraryError> {
+        self.add(&NewHistoryItem {
+            time,
+            kind: HistoryKind::File,
+            file_name: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: Some(file.to_path_buf()),
+            url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            short_url: None,
+            host: None,
+            width: None,
+            height: None,
+            size_bytes: fs::metadata(file).ok().map(|meta| meta.len()),
+            thumbnail_path: None,
+            tags: Vec::new(),
+        })
+    }
+
     /// Stores an entry with its tags and returns its id.
     pub fn add(&self, item: &NewHistoryItem) -> Result<i64, LibraryError> {
         let path = item.path.as_deref().map(text_of).transpose()?;

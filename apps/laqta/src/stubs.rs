@@ -20,6 +20,25 @@ pub fn system_rng() -> Arc<dyn Rng> {
     Arc::new(SystemRng(std::sync::Mutex::new(fastrand::Rng::new())))
 }
 
+/// The `Processes` port where the platform has none: nothing can be listed or stopped, and every process is taken to
+/// run, so recovery leaves every recording alone.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub struct NoProcesses;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl laqta_ports::Processes for NoProcesses {
+    fn alive(&self, _: u32) -> bool {
+        true
+    }
+    fn running(&self) -> Result<Vec<(u32, Vec<std::ffi::OsString>)>, PortError> {
+        Err(PortError::Unsupported("listing processes".into()))
+    }
+    fn interrupt(&self, _: u32) -> Result<(), PortError> {
+        Err(PortError::Unsupported("stopping a process".into()))
+    }
+}
+
 pub fn host_info() -> HostInfo {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let user = if cfg!(windows) { env("USERNAME") } else { env("USER") };

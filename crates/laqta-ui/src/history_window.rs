@@ -235,12 +235,13 @@ impl HistoryWindow {
 
     /// Opens the file, or shows it in its folder. A file that is gone says so.
     fn open_item(&mut self, path: PathBuf, reveal: bool, cx: &mut Context<Self>) {
-        let shell = cx.global::<UiState>().services.shell.clone();
+        let services = &cx.global::<UiState>().services;
+        let (shell, spawner) = (services.shell.clone(), services.spawner.clone());
         let file = path.clone();
         // A file that can't be looked at (no permission) is there as far as this goes: opening it says why.
-        let there = cx.background_spawn(async move { file.try_exists().unwrap_or(true) });
+        let there = crate::runtime::blocking(&spawner, move || Ok(file.try_exists().unwrap_or(true)));
         cx.spawn(async move |this, cx| {
-            let there = there.await;
+            let there = there.await.unwrap_or(true);
             let _ = this.update(cx, |this, cx| {
                 let opened = match (there, reveal) {
                     (false, _) => Err("File not found".to_owned()),

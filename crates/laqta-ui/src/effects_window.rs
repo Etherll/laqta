@@ -139,12 +139,6 @@ struct EffectsWindow {
     flash: crate::flash::Flash,
 }
 
-/// The first "Preset N", counting on from the number of presets, that no preset has: presets are looked up
-/// by name.
-fn free_name(presets: &[Preset]) -> String {
-    (presets.len() + 1..).map(|n| format!("Preset {n}")).find(|name| presets.iter().all(|p| p.name != *name)).unwrap_or_default()
-}
-
 /// A checkerboard-and-gradient sample, used until the user opens an image.
 fn sample_image() -> Bitmap {
     let (w, h) = (480u32, 300u32);
@@ -547,7 +541,7 @@ impl EffectsWindow {
             let image = result.await?;
             let opts = output::options_for(&to, &image_settings);
             let bytes = output::encode(pool, services.codecs.clone(), Box::pin(async move { Some(image) }), opts).await?;
-            output::write_file(&to, &bytes).map(|()| Some(to))
+            crate::runtime::blocking(&services.spawner, move || output::write_file(&to, &bytes).map(|()| Some(to))).await
         });
         cx.spawn(async move |this, cx| {
             let saved: Result<Option<PathBuf>, String> = task.await;
@@ -577,9 +571,8 @@ impl EffectsWindow {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        // Presets are found by name, so two with one name would run the first for both.
-        if let Some(twice) = self.presets.iter().enumerate().find(|(i, p)| self.presets[..*i].iter().any(|q| q.name == p.name)) {
-            let said = format!("Two presets are named “{}”. Give one another name, then save.", twice.1.name);
+        if let Some(twice) = Preset::shared_name(&self.presets) {
+            let said = format!("Two presets are named “{twice}”. Give one another name, then save.");
             self.say((said, false), cx);
             cx.notify();
             return;
@@ -600,10 +593,12 @@ impl EffectsWindow {
     }
 
     fn import_sxie(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let read = cx.global::<UiState>().services.sxie_read.clone();
+        let services = &cx.global::<UiState>().services;
+        let (read, spawner) = (services.sxie_read.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX effect", &["sxie"]).pick_file().await else { return Ok(None) };
-            read(file.path()).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || read(&path).map(Some)).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -626,14 +621,17 @@ impl EffectsWindow {
 
     fn export_sxie(&mut self, cx: &mut Context<Self>) {
         let Some(preset) = self.presets.get(self.selected).cloned() else { return };
-        let write = cx.global::<UiState>().services.sxie_write.clone();
+        let services = &cx.global::<UiState>().services;
+        let (write, spawner) = (services.sxie_write.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
-            let bytes = write(&preset)?;
-            let Some(file) = rfd::AsyncFileDialog::new().set_file_name(format!("{}.sxie", preset.name)).save_file().await else {
+            let name = format!("{}.sxie", preset.name);
+            // The package reads the images its effects use, so it is made on the blocking pool too.
+            let bytes = crate::runtime::blocking(&spawner, move || write(&preset)).await?;
+            let Some(file) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await else {
                 return Ok(None);
             };
-            output::write_file(file.path(), &bytes)?;
-            Ok::<_, String>(Some(file.path().display().to_string()))
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || output::write_file(&path, &bytes).map(|()| Some(path.display().to_string()))).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -771,7 +769,7 @@ impl EffectsWindow {
                         "New preset",
                         false,
                         cx.listener(|this, _, w, cx| {
-                            this.presets.push(Preset { name: free_name(&this.presets), effects: Vec::new() });
+                            this.presets.push(Preset { name: Preset::free_name(&this.presets), effects: Vec::new() });
                             let last = this.presets.len() - 1;
                             this.select_preset(last, w, cx);
                         }),
@@ -1199,11 +1197,7 @@ impl EffectsWindow {
                     false,
                     cx.listener(|this, _, w, cx| {
                         if this.presets.len() > 1 {
-                            let removed = this.presets.remove(this.selected);
-                            // Empty means the first preset; a name no preset has would fail every capture.
-                            if this.after_capture == removed.name {
-                                this.after_capture.clear();
-                            }
+                            Preset::remove(&mut this.presets, this.selected, &mut this.after_capture);
                             let i = this.selected.saturating_sub(1);
                             this.select_preset(i, w, cx);
                         }
@@ -1478,12 +1472,5 @@ mod tests {
         spawner.run_all();
         vcx.run_until_parked();
         assert_eq!(spawner.calls(), first + 1, "then one more, with the newest settings");
-    }
-
-    #[test]
-    fn a_new_preset_takes_a_name_no_preset_has() {
-        let presets: Vec<Preset> = ["Preset 2", "Preset 3"].map(|name| Preset { name: name.into(), effects: Vec::new() }).into();
-        assert_eq!(free_name(&presets), "Preset 4");
-        assert_eq!(free_name(&presets[..1]), "Preset 3");
     }
 }

@@ -31,6 +31,23 @@ pub fn interrupt(pid: u32) {
     }
 }
 
+/// The `Processes` port, through `/proc` and signals.
+#[derive(Debug, Default)]
+pub struct LinuxProcesses;
+
+impl laqta_ports::Processes for LinuxProcesses {
+    fn alive(&self, pid: u32) -> bool {
+        alive(pid)
+    }
+    fn running(&self) -> Result<Vec<(u32, Vec<OsString>)>, laqta_ports::PortError> {
+        Ok(running())
+    }
+    fn interrupt(&self, pid: u32) -> Result<(), laqta_ports::PortError> {
+        interrupt(pid);
+        Ok(())
+    }
+}
+
 /// The computer's name: the kernel's, or else the one in `/etc/hostname`.
 pub fn computer_name() -> Option<String> {
     let name = |path| std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());

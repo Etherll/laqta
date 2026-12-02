@@ -11,11 +11,11 @@ use crate::files;
 use crate::task::compute;
 
 impl App {
-    /// Reads the image file at `path` and decodes it. A file that can be read but not decoded is `Unsupported`.
+    /// Reads the image file at `path` and decodes it. A file that can be read but not decoded is `Unreadable`.
     pub async fn decode_file(&self, path: PathBuf) -> Result<Bitmap, AppError> {
         let bytes = files::read(self.ports.spawner.as_ref(), path).await.map_err(|error| AppError::Io(error.to_string()))?;
         let codecs = self.ports.codecs.clone();
-        let work = move || -> Result<Bitmap, AppError> { codecs.decode(&bytes).map_err(|error| AppError::Unsupported(error.to_string())) };
+        let work = move || -> Result<Bitmap, AppError> { codecs.decode(&bytes).map_err(|error| AppError::Unreadable(error.to_string())) };
         compute(self.ports.spawner.as_ref(), work).await
     }
 
@@ -24,7 +24,7 @@ impl App {
         let bytes = files::read(self.ports.spawner.as_ref(), path).await.map_err(|error| AppError::Io(error.to_string()))?;
         let codecs = self.ports.codecs.clone();
         let work = move || -> Result<Bitmap, AppError> {
-            let decoded = codecs.decode(&bytes).map_err(|error| AppError::Unsupported(error.to_string()))?;
+            let decoded = codecs.decode(&bytes).map_err(|error| AppError::Unreadable(error.to_string()))?;
             Ok(laqta_imaging::thumbnail(&decoded, max_side, max_side))
         };
         compute(self.ports.spawner.as_ref(), work).await
@@ -169,7 +169,7 @@ mod tests {
 
         let result = in_compute_pool(|| block_on(app().decode_file(path)));
 
-        assert!(matches!(result, Err(AppError::Unsupported(_))));
+        assert!(matches!(result, Err(AppError::Unreadable(_))));
     }
 
     #[test]

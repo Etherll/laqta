@@ -151,7 +151,7 @@ impl Drop for StopOnDrop {
 pub fn file_url(url_base: &str, name: &str) -> Option<String> {
     let base = url_base.trim();
     let encoded = utf8_percent_encode(name, SEGMENT);
-    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::sxcu::with_scheme(base.to_owned()).trim_end_matches('/')))
+    (!base.is_empty()).then(|| format!("{}/{encoded}", crate::address::with_scheme(base.to_owned()).trim_end_matches('/')))
 }
 
 /// Characters that stay literal in a URL path segment.

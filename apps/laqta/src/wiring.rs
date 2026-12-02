@@ -604,21 +604,6 @@ fn repair_loaded(s: &mut Settings) {
     }
 }
 
-/// Asks before a quit that would drop what is being uploaded or saved.
-async fn may_exit(app: &App, prompt: &dyn laqta_ports::Prompt) -> bool {
-    let text = match app.unfinished_tasks().len() {
-        0 => return true,
-        1 => "A capture or upload is not finished, and is lost if Laqta exits now. Exit?".to_owned(),
-        n => format!("{n} captures or uploads are not finished, and are lost if Laqta exits now. Exit?"),
-    };
-    match prompt.confirm("Exit Laqta", &text).await {
-        Ok(exit) => exit,
-        Err(PortError::Cancelled) => false,
-        // No way to ask.
-        Err(_) => true,
-    }
-}
-
 /// Stops a running recording, and holds a quit while its file is being made and for a moment after, so Task can
 /// record the file. A second quit ends the wait.
 fn wait_for_recording(app: &App, quit: &mpsc::Receiver<()>) {
@@ -689,15 +674,15 @@ fn clamp_limits(s: &mut Settings) {
     }
 }
 
-/// The platform's answers for recording recovery. Where there are none, every recording is taken to run and left alone.
-fn processes() -> crate::recover::Processes {
+/// The platform's `Processes` port for recording recovery. Where there is none, every recording is taken to run and
+/// left alone.
+fn processes() -> Box<dyn laqta_ports::Processes> {
     #[cfg(target_os = "linux")]
-    use laqta_platform_linux::process::{alive, interrupt, running};
+    return Box::new(laqta_platform_linux::process::LinuxProcesses);
     #[cfg(target_os = "macos")]
-    use laqta_platform_macos::process::{alive, interrupt, running};
+    return Box::new(laqta_platform_macos::process::MacProcesses);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let (alive, running, interrupt) = (|_| true, Vec::new, |_| {});
-    crate::recover::Processes { alive, running, interrupt }
+    Box::new(stubs::NoProcesses)
 }
 
 /// The toast of an action that could not start.
@@ -1164,9 +1149,9 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             match events.recv().await {
                 // A tick per second, or per percent of an upload, would bury the rest.
                 Ok(event @ (laqta_ports::TaskEvent::Progress { .. } | laqta_ports::TaskEvent::RecordingTick { .. })) => {
-                    tracing::debug!(event = event.describe(), "task event")
+                    tracing::debug!(event = crate::event_log::describe(&event), "task event")
                 }
-                Ok(event) => tracing::info!(event = event.describe(), "task event"),
+                Ok(event) => tracing::info!(event = crate::event_log::describe(&event), "task event"),
                 Err(async_broadcast::RecvError::Overflowed(skipped)) => tracing::warn!(skipped, "task events were skipped"),
                 Err(async_broadcast::RecvError::Closed) => break,
             }
@@ -1216,10 +1201,8 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         let notifier = notifier.clone();
         let save_slot = save_slot.clone();
         let app = app.clone();
-        let prompt: Arc<dyn laqta_ports::Prompt> = Arc::new(ui.clone());
         Arc::new(move |action: Action, workflow: Option<WorkflowId>| {
             let app = app.clone();
-            let prompt = prompt.clone();
             let quit_tx = quit_tx.clone();
             let hotkeys = hotkeys.clone();
             let registered = registered.clone();
@@ -1230,9 +1213,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             spawner.spawn(Box::pin(async move {
                 match app.dispatch(action, workflow).await {
                     Ok(Dispatched::Exit) => {
-                        if may_exit(&app, prompt.as_ref()).await {
-                            let _ = quit_tx.send(());
-                        }
+                        let _ = quit_tx.send(());
                     }
                     Ok(Dispatched::HotkeysToggled(off)) => {
                         // The toggle is a setting: it goes through the save path, which keeps it across a restart,
@@ -1304,6 +1285,8 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
 
     // Sandbox mode writes no settings; `-NoHotkeys` registers none.
     let use_hotkeys = !args.no_hotkeys;
+    // The settings save tells the update watcher when its switch flips, so the watcher sleeps while it is off.
+    let (update_switch, update_watch) = std::sync::mpsc::channel::<()>();
     let save_settings: crate::imports::SaveSettings = {
         let model_options = model_options.clone();
         let cloud_options = cloud_options.clone();
@@ -1328,6 +1311,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             // A value no process could read the same way is refused before anything is written or applied.
             // A problem the saved settings already have is not this save's (a theme click, the shortcuts
             // switch, an import of something else), so only what this save introduces blocks it.
+            let checked_updates = app.settings().check_updates;
             let before = laqta_domain::settings::validate(&app.settings());
             if let Some(issue) = laqta_domain::settings::validate(&s).into_iter().find(|issue| !before.contains(issue)) {
                 return Err(issue.to_string());
@@ -1354,6 +1338,9 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 new_ffmpeg = Some(p.clone()).filter(|path| !path.trim().is_empty());
             }
             app.set_settings(s.clone());
+            if s.check_updates != checked_updates {
+                let _ = update_switch.send(());
+            }
             // Keyring reads and the hotkey portal can each take seconds; the caller (often the UI
             // thread) returns at once. Hotkeys re-register only when the bindings changed.
             let (app_b, hotkeys, registered, hotkey_dispatch) = (app.clone(), hotkeys.clone(), registered.clone(), hotkey_dispatch.clone());
@@ -1551,7 +1538,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                         history.as_deref(),
                         notifier.as_ref(),
                         options,
-                        &processes(),
+                        processes().as_ref(),
                     );
                 }))
                 .await;
@@ -1641,7 +1628,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                         tracing::warn!(%error, "the update notice was not shown");
                     }
                 };
-                crate::updates::watch(&data, || app.settings().check_updates, tell);
+                crate::updates::watch(&data, || app.settings().check_updates, &update_watch, tell);
             };
             if let Err(error) = std::thread::Builder::new().name("laqta-updates".into()).spawn(watch) {
                 tracing::warn!(%error, "no daily update check");
@@ -1705,7 +1692,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             clock: clock.clone(),
             host: stubs::host_info(),
             dispatch: dispatch.clone(),
-            save_settings,
+            save_settings: save_settings.clone(),
             data_dir: data.clone(),
             uploaders: uploaders.clone(),
             secrets: platform.secrets.clone(),
@@ -1798,9 +1785,20 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                 Arc::new(move |path: &std::path::Path| importer.uploader(path))
             },
             remove_custom_uploader: {
-                let uploaders = uploaders.clone();
+                let (uploaders, app, save) = (uploaders.clone(), app.clone(), save_settings.clone());
                 let dir = data.join("uploaders");
-                Arc::new(move |id: String| crate::uploads::remove_custom(&uploaders, &dir, &id))
+                Arc::new(move |id: String| {
+                    crate::uploads::remove_custom(&uploaders, &dir, &id)?;
+                    // Its file is gone, so the saved settings stop sending uploads to it now, saved or not in a window.
+                    let mut settings = app.settings();
+                    // The removal is done; a save that fails is retried by the window's own save, which forgets it too.
+                    if settings.forget_destination(&default_settings().defaults.upload, &id)
+                        && let Err(error) = save(settings)
+                    {
+                        tracing::warn!(%error, "the settings still name a removed uploader");
+                    }
+                    Ok(())
+                })
             },
         };
         laqta_ui::run(services, ui_rx);

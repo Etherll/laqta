@@ -58,10 +58,24 @@ impl Token {
     }
 }
 
-/// What the browser shows once it comes back from the service. It is sent before the answer is checked, so it
+/// The sentence the browser shows once it comes back from the service, in the user's language: `main` passes it in
+/// (`HostDeps::signed_in_text`), since the words are the UI's. It is sent before the answer is checked, so it
 /// doesn't say that the sign-in worked.
-pub(crate) const BROWSER_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
-<title>Laqta</title><p style=\"font-family:system-ui;margin:3rem\">Back to Laqta. You can close this tab.</p>";
+pub type SignedInText = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// The sentence where none is passed in.
+pub fn english_signed_in_text() -> SignedInText {
+    Arc::new(|| "Back to Laqta. You can close this tab.".to_owned())
+}
+
+/// The page that holds `text`.
+pub(crate) fn browser_page(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+<title>Laqta</title><p style=\"font-family:system-ui;margin:3rem\">{text}</p>"
+    )
+}
 
 /// The token endpoint's reply. `refresh_token` is optional on refresh, so the old one is kept then.
 #[derive(Deserialize)]
@@ -83,6 +97,7 @@ pub struct OAuth {
     /// The `SecretStore` key that holds the token JSON, e.g. `laqta/dropbox`.
     key: String,
     now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    signed_in: SignedInText,
     session: Mutex<Option<Token>>,
 }
 
@@ -101,7 +116,14 @@ impl OAuth {
         key: impl Into<String>,
         now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        OAuth { config, secrets, shell, rng, key: key.into(), now_unix, session: Mutex::new(None) }
+        OAuth { config, secrets, shell, rng, key: key.into(), now_unix, signed_in: english_signed_in_text(), session: Mutex::new(None) }
+    }
+
+    /// The sentence the browser shows after the sign-in, in place of the English one.
+    #[must_use]
+    pub fn with_signed_in_text(mut self, text: SignedInText) -> Self {
+        self.signed_in = text;
+        self
     }
 
     /// A valid access token. Uses the session's token, then the stored one (refreshed if it has
@@ -184,7 +206,7 @@ impl OAuth {
     async fn sign_in(&self) -> Result<Token, UploadError> {
         let verifier = random_token(&*self.rng, 32);
         let state = random_token(&*self.rng, 16);
-        let (port, redirect) = laqta_http::loopback_once(BROWSER_PAGE.to_owned()).await.map_err(http_error)?;
+        let (port, redirect) = laqta_http::loopback_once(browser_page(&(self.signed_in)())).await.map_err(http_error)?;
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         let auth_url = authorize_url(&self.config, &redirect_uri, &state, &pkce_challenge(&verifier))?;
         self.shell.open_url(&auth_url).map_err(port_error)?;
@@ -283,4 +305,13 @@ fn authorized_code(target: &str, expected_state: &str) -> Result<String, UploadE
         return Err(UploadError::Auth(description.unwrap_or(error)));
     }
     code.ok_or_else(|| UploadError::BadResponse("the sign-in redirect has no code".into()))
+}
+
+#[cfg(test)]
+mod page_tests {
+    #[test]
+    fn the_page_shows_the_sentence_as_text() {
+        let page = super::browser_page("Zurück zu <Laqta> & fertig");
+        assert!(page.contains("Zurück zu &lt;Laqta&gt; &amp; fertig</p>"), "{page}");
+    }
 }

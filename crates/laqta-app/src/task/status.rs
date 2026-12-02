@@ -46,9 +46,31 @@ impl Queue {
         if let Some(rx) = wait {
             // The releasing permit hands its slot to this job, so `running` already counts it.
             // The sender lives in `self`, which this future keeps alive, so the wait is not cancelled.
-            let _ = rx.await;
+            let mut waiting = Waiting { rx: Some(rx), queue: Arc::clone(&self) };
+            if let Some(rx) = waiting.rx.as_mut() {
+                let _ = rx.await;
+            }
+            // Handed over: the permit below holds it now.
+            waiting.rx = None;
         }
         Permit { queue: self }
+    }
+}
+
+/// A wait for a slot. Dropped before it ends (a stop won the race), it closes the wait, and a slot already handed to
+/// it goes on to the next waiter: otherwise it would stay counted as running for good.
+struct Waiting {
+    rx: Option<oneshot::Receiver<()>>,
+    queue: Arc<Queue>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else { return };
+        rx.close();
+        if let Ok(Some(())) = rx.try_recv() {
+            drop(Permit { queue: Arc::clone(&self.queue) });
+        }
     }
 }
 
@@ -219,5 +241,27 @@ impl Reporter {
 
     pub(super) fn emit(&self, event: TaskEvent) {
         let _ = self.events.try_broadcast(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures_lite::future::{block_on, poll_once};
+
+    use super::Queue;
+
+    /// A wait dropped after the slot was handed to it (a stop won the race) passes the slot on.
+    #[test]
+    fn a_wait_given_up_after_its_slot_came_frees_it() {
+        let queue = Arc::new(Queue::new(1));
+        let first = block_on(Arc::clone(&queue).acquire());
+        let mut second = Box::pin(Arc::clone(&queue).acquire());
+        assert!(block_on(poll_once(&mut second)).is_none(), "the one slot is taken");
+        drop(first);
+        drop(second);
+        let third = block_on(poll_once(Box::pin(Arc::clone(&queue).acquire())));
+        assert!(third.is_some(), "the slot is free again");
     }
 }

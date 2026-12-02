@@ -40,6 +40,7 @@ impl Notice {
             AppError::PermissionDenied => ("Permission was denied.".to_owned(), ""),
             AppError::Unsupported(m)
             | AppError::Io(m)
+            | AppError::Unreadable(m)
             | AppError::Network(m)
             | AppError::Auth(m)
             | AppError::Quota(m)
@@ -137,9 +138,26 @@ pub fn failure_line(title: &str, message: &str) -> String {
     if reason.is_empty() { format!("{title}.") } else { format!("{title}. {reason}") }
 }
 
+/// The line for an image that couldn't be opened. `there`: the file is still where it was.
+pub fn open_image_failure(error: &AppError, there: bool) -> String {
+    match error {
+        AppError::Unreadable(_) => "Couldn't read the image. The file may be damaged or in a format Laqta can't open.".to_owned(),
+        // Only a file that is gone was moved or deleted; one that is there but unreadable says why.
+        error if there => failure_line("Couldn't open the image", &error.to_string()),
+        _ => "Couldn't open the image. It may have been moved or deleted.".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_that_fails_to_open_says_whether_it_is_damaged_gone_or_why() {
+        assert!(open_image_failure(&AppError::Unreadable("bad header".into()), true).contains("damaged"));
+        assert!(open_image_failure(&AppError::Io("not found".into()), false).contains("moved or deleted"));
+        assert_eq!(open_image_failure(&AppError::Io("permission denied".into()), true), "Couldn't open the image. I/o: permission denied");
+    }
 
     #[test]
     fn a_failure_line_is_the_title_then_the_reason_as_a_sentence() {

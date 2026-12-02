@@ -17,20 +17,21 @@ use crate::sxcu_destination::{SxcuDestination, SxcuSharer, SxcuShortener};
 pub struct Registry {
     prompt: Arc<dyn Prompt>,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
     destinations: Vec<Arc<dyn Destination>>,
     shorteners: Vec<Arc<dyn Shortener>>,
     sharers: Vec<Arc<dyn Sharer>>,
 }
 
 impl Registry {
-    /// An empty registry. `prompt` and `rng` go to every `.sxcu` host that the registry builds.
-    pub fn new(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        Registry { prompt, rng, destinations: Vec::new(), shorteners: Vec::new(), sharers: Vec::new() }
+    /// An empty registry. `prompt`, `rng` and `now_unix` go to every `.sxcu` host that the registry builds.
+    pub fn new(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>, now_unix: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Registry { prompt, rng, now_unix, destinations: Vec::new(), shorteners: Vec::new(), sharers: Vec::new() }
     }
 
     /// A registry with every bundled `.sxcu` file and every sharer.
-    pub fn with_catalog(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        let mut registry = Registry::new(prompt, rng);
+    pub fn with_catalog(prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>, now_unix: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        let mut registry = Registry::new(prompt, rng, now_unix);
         for (id, uploader) in catalog() {
             registry.add_uploader(id, uploader);
         }
@@ -110,15 +111,33 @@ impl Registry {
             self.sharers.retain(|entry| entry.id() != id);
         }
         if file_host {
-            let destination = SxcuDestination::new(id.clone(), uploader.clone(), Arc::clone(&self.prompt), Arc::clone(&self.rng));
+            let destination = SxcuDestination::new(
+                id.clone(),
+                uploader.clone(),
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            );
             self.add_destination(Arc::new(destination));
         }
         if shortener {
-            let short = SxcuShortener::new(id.clone(), uploader.clone(), Arc::clone(&self.prompt), Arc::clone(&self.rng));
+            let short = SxcuShortener::new(
+                id.clone(),
+                uploader.clone(),
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            );
             self.add_shortener(Arc::new(short));
         }
         if sharer {
-            self.add_sharer(Arc::new(SxcuSharer::new(id, uploader, Arc::clone(&self.prompt), Arc::clone(&self.rng))));
+            self.add_sharer(Arc::new(SxcuSharer::new(
+                id,
+                uploader,
+                Arc::clone(&self.prompt),
+                Arc::clone(&self.rng),
+                Arc::clone(&self.now_unix),
+            )));
         }
         true
     }
@@ -172,7 +191,7 @@ fn named(json: &str) -> Result<(String, CustomUploader), SxcuError> {
     // (`CustomUploaderItem.ToString`).
     let name = match uploader.name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => name.to_owned(),
-        _ => url::Url::parse(&crate::sxcu::with_scheme(uploader.request_url.clone()))
+        _ => url::Url::parse(&crate::address::with_scheme(uploader.request_url.clone()))
             .ok()
             .and_then(|url| url.host_str().map(without_www))
             .filter(|host| !host.is_empty())

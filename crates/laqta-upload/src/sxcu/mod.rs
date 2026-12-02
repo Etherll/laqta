@@ -10,6 +10,8 @@ mod xml;
 use laqta_http::{Body, Method, Part, Request, Response};
 use laqta_ports::{Prompt, Rng, UploadError, UploadResult};
 
+use crate::address::with_scheme;
+
 pub use model::{BodyType, CustomUploader, DestinationType, RequestMethod};
 pub use names::set_host_info;
 use syntax::{Ctx, Escape};
@@ -24,11 +26,13 @@ pub struct Input<'a> {
     pub text: Option<&'a str>,
 }
 
-/// The questions a template can ask and the randomness it can draw on.
+/// The questions a template can ask, the randomness it can draw on and the time its name tokens read.
 #[derive(Clone, Copy)]
 pub struct Env<'a> {
     pub prompt: &'a dyn Prompt,
     pub rng: &'a dyn Rng,
+    /// Unix seconds, for the name tokens such as `%y`.
+    pub now_unix: i64,
 }
 
 impl std::fmt::Debug for Env<'_> {
@@ -64,21 +68,15 @@ impl From<SxcuError> for UploadError {
     }
 }
 
-/// `url`, with `https://` when it names no scheme, as ShareX reads a request URL.
-pub(crate) fn with_scheme(url: String) -> String {
-    let scheme = url.split_once("://").is_some_and(|(scheme, _)| scheme.chars().all(|c| c.is_ascii_alphanumeric()));
-    if url.is_empty() || scheme { url } else { format!("https://{url}") }
-}
-
 /// Builds the request for one upload. Templates in the URL, `Parameters`, `Headers`, `Arguments`
 /// and `Data` are evaluated in that order. The response-only functions are errors here.
 pub async fn build_request(u: &CustomUploader, input: &Input<'_>, env: &Env<'_>) -> Result<Request, SxcuError> {
     let ctx = Ctx { input, env, response: None };
     let url = with_scheme(syntax::render(&ctx, &u.request_url, Escape::Url).await?);
     let mut request = Request::new(method(u.request_method), url);
-    request.query = rendered(&ctx, &names::expand_values(&u.parameters, env.rng)).await?;
-    let mut headers = rendered(&ctx, &names::expand_values(&u.headers, env.rng)).await?;
-    let arguments = names::expand_values(&u.arguments, env.rng);
+    request.query = rendered(&ctx, &names::expand_values(&u.parameters, env.rng, env.now_unix)).await?;
+    let mut headers = rendered(&ctx, &names::expand_values(&u.headers, env.rng, env.now_unix)).await?;
+    let arguments = names::expand_values(&u.arguments, env.rng, env.now_unix);
     request.body = match u.body {
         BodyType::None => Body::Empty,
         BodyType::MultipartFormData => {
@@ -157,7 +155,7 @@ async fn text_body(
     escape: Escape,
 ) -> Result<Body, SxcuError> {
     let data = match &u.data {
-        Some(template) => syntax::render_data(ctx, &names::expand_one(template, ctx.env.rng), escape).await?,
+        Some(template) => syntax::render_data(ctx, &names::expand_one(template, ctx.env.rng, ctx.env.now_unix), escape).await?,
         None => String::new(),
     };
     let content_type = take_content_type(headers).unwrap_or_else(|| default_type.to_string());

@@ -104,24 +104,8 @@ fn leaf(path: &Path) -> Result<String, UploadError> {
 /// The content type for an upload to remote storage, from the extension.
 #[cfg(feature = "host-s3")]
 fn mime_for(name: &str) -> &'static str {
-    match name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("txt" | "log" | "md") => "text/plain",
-        Some("html" | "htm") => "text/html",
-        Some("pdf") => "application/pdf",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mkv") => "video/x-matroska",
-        Some("mov") => "video/quicktime",
-        Some("svg") => "image/svg+xml",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.and_then(crate::media_types::mime_for_extension).unwrap_or("application/octet-stream")
 }
 
 /// One entry of a directory listing, as the line parsers read it.

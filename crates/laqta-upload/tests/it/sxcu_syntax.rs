@@ -27,7 +27,7 @@ fn prompt_with(choices: &[usize], texts: &[&str]) -> FakePrompt {
 fn build(file: &str, text: Option<&str>, prompt: &FakePrompt) -> Result<Request, SxcuError> {
     let uploader = CustomUploader::parse(file)?;
     let rng = CountingRng::default();
-    let env = Env { prompt, rng: &rng };
+    let env = Env { prompt, rng: &rng, now_unix: 0 };
     block_on(build_request(&uploader, &input(text), &env))
 }
 
@@ -56,7 +56,7 @@ fn read_url(template: &str, response: &Response) -> Result<Option<String>, Uploa
     let uploader = CustomUploader::parse(&file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env)).map(|result| result.url)
 }
 
@@ -64,7 +64,7 @@ fn read_result(file: &str, response: &Response) -> Result<UploadResult, UploadEr
     let uploader = CustomUploader::parse(file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env))
 }
 
@@ -326,7 +326,7 @@ fn a_cancelled_prompt_reaches_upload_cancelled() {
     let uploader = CustomUploader::parse(&file).unwrap();
     let rng = CountingRng::default();
     let prompt = CancellingPrompt;
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     let error = block_on(build_request(&uploader, &input(None), &env)).unwrap_err();
     assert_eq!(error, SxcuError::Cancelled);
     assert_eq!(UploadError::from(error), UploadError::Cancelled);
@@ -345,7 +345,7 @@ fn the_request_and_response_futures_are_send() {
     let uploader = CustomUploader::parse(&json!({ "RequestURL": "https://h/{input}", "URL": "{json:a}" }).to_string()).unwrap();
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     let upload = Input { file_name: "f", data: b"x", mime: "text/plain", text: Some("abc") };
     let request = build_request(&uploader, &upload, &env);
     assert_send(&request);

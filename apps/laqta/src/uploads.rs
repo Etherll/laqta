@@ -23,13 +23,15 @@ impl Rng for OsRng {
     }
 }
 
+/// The current time in Unix seconds: the clock of the hosts and of the name tokens.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 pub fn host_deps(secrets: Arc<dyn SecretStore>, shell: Arc<dyn Shell>) -> HostDeps {
-    HostDeps {
-        secrets,
-        shell,
-        csprng: Arc::new(OsRng),
-        now_unix: Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)),
-    }
+    // The sign-in page's words are UI text, so they follow the language setting.
+    let signed_in_text = Arc::new(|| laqta_ui::i18n::t("LaqtaSignedIn", "Back to Laqta. You can close this tab."));
+    HostDeps { secrets, shell, csprng: Arc::new(OsRng), now_unix: Arc::new(unix_now), signed_in_text }
 }
 
 /// Replaces the native hosts with the ones `accounts` describe.
@@ -49,7 +51,7 @@ pub fn apply_accounts(registry: &SharedRegistry, accounts: &[HostAccount], deps:
 /// `<data>/uploaders/*.sxcu` are the user's custom uploaders.
 pub fn registry(data: &Path, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Arc<SharedRegistry> {
     laqta_upload::sxcu::set_host_info(crate::stubs::host_info());
-    let mut reg = Registry::with_catalog(prompt, rng);
+    let mut reg = Registry::with_catalog(prompt, rng, Arc::new(unix_now));
     let dir = data.join("uploaders");
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {

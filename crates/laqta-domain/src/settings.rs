@@ -127,6 +127,10 @@ pub enum SettingsIssue {
     RelativeScreenshotsDir { workflow: Option<WorkflowId>, path: PathBuf },
     /// An automatic capture interval outside [`AutoCaptureOptions::MIN_INTERVAL_MS`, `MAX_INTERVAL_MS`].
     AutoCaptureInterval { interval_ms: u32 },
+    /// A custom action that is on but names no program: every capture that runs it would fail.
+    ActionWithoutProgram { name: String },
+    /// Two effect presets with one name: presets are found by name, so the first would run for both.
+    PresetNamedTwice { name: String },
 }
 
 impl std::fmt::Display for SettingsIssue {
@@ -145,6 +149,13 @@ impl std::fmt::Display for SettingsIssue {
                 seconds(AutoCaptureOptions::MAX_INTERVAL_MS),
                 seconds(*interval_ms)
             ),
+            SettingsIssue::ActionWithoutProgram { name } if name.trim().is_empty() => {
+                write!(f, "A custom action has no program. Choose one, or remove the action")
+            }
+            SettingsIssue::ActionWithoutProgram { name } => {
+                write!(f, "The custom action “{name}” has no program. Choose one, or remove the action")
+            }
+            SettingsIssue::PresetNamedTwice { name } => write!(f, "Two presets are named “{name}”. Give one another name"),
         }
     }
 }
@@ -176,6 +187,12 @@ pub fn validate(settings: &Settings) -> Vec<SettingsIssue> {
     if !(AutoCaptureOptions::MIN_INTERVAL_MS..=AutoCaptureOptions::MAX_INTERVAL_MS).contains(&interval) {
         issues.push(SettingsIssue::AutoCaptureInterval { interval_ms: interval });
     }
+    for action in settings.actions.iter().filter(|a| a.enabled && a.program.as_os_str().is_empty()) {
+        issues.push(SettingsIssue::ActionWithoutProgram { name: action.name.clone() });
+    }
+    if let Some(name) = crate::effects::Preset::shared_name(&settings.effect_presets) {
+        issues.push(SettingsIssue::PresetNamedTwice { name: name.to_owned() });
+    }
     issues
 }
 
@@ -189,6 +206,28 @@ pub enum Adjustment {
 }
 
 impl Settings {
+    /// Points every destination that names `id` (the defaults' and each workflow's) back at its default in
+    /// `defaults`: a removed uploader would fail every upload sent to it. Whether any did.
+    pub fn forget_destination(&mut self, defaults: &crate::workflow::UploadSettings, id: &str) -> bool {
+        let patches = self.workflows.iter_mut().filter_map(|w| w.patch.upload.as_mut());
+        let mut moved = false;
+        for u in std::iter::once(&mut self.defaults.upload).chain(patches) {
+            for (field, default) in [
+                (&mut u.image_destination, &defaults.image_destination),
+                (&mut u.text_destination, &defaults.text_destination),
+                (&mut u.file_destination, &defaults.file_destination),
+                (&mut u.url_shortener, &defaults.url_shortener),
+                (&mut u.url_sharer, &defaults.url_sharer),
+            ] {
+                if *field == id {
+                    field.clone_from(default);
+                    moved = true;
+                }
+            }
+        }
+        moved
+    }
+
     /// Brings each bounded number of the defaults back inside its [`limits`] range, so a hand-edited or
     /// imported file cannot hand a reader a value the window would refuse. Zero means no limit where the
     /// setting says so. Returns what changed, in the order it was checked; a second call returns nothing.
@@ -581,6 +620,40 @@ mod tests {
     use crate::image::ImageFormat;
     use crate::workflow::ImageSettings;
     use serde::Deserialize;
+
+    #[test]
+    fn an_action_that_is_on_needs_a_program() {
+        let mut s = Settings::default_for(std::env::temp_dir());
+        let action = |name: &str, enabled| crate::workflow::ExternalAction { name: name.into(), enabled, ..Default::default() };
+        s.actions = vec![action("off", false), action("tidy", true), action(" ", true)];
+        let said: Vec<String> = validate(&s).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "The custom action “tidy” has no program. Choose one, or remove the action",
+                "A custom action has no program. Choose one, or remove the action",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removed_uploader_leaves_no_destination_naming_it() {
+        let dir = std::env::temp_dir();
+        let mut s = Settings::default_for(dir.clone());
+        let defaults = Settings::default_for(dir).defaults.upload;
+        s.defaults.upload.image_destination = "custom:mine".into();
+        let mut patch = defaults.clone();
+        patch.url_sharer = "custom:mine".into();
+        let mut w = s.workflows[0].clone();
+        w.patch.upload = Some(patch);
+        s.workflows.push(w);
+
+        assert!(s.forget_destination(&defaults, "custom:mine"));
+        assert_eq!(s.defaults.upload.image_destination, defaults.image_destination);
+        let last = s.workflows.last().and_then(|w| w.patch.upload.clone()).unwrap_or_default();
+        assert_eq!(last.url_sharer, defaults.url_sharer);
+        assert!(!s.forget_destination(&defaults, "custom:mine"), "nothing names it any more");
+    }
 
     #[test]
     fn validate_accepts_the_defaults_and_names_a_relative_screenshots_folder() {

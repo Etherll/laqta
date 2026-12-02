@@ -69,7 +69,7 @@ const SHORTENER_IDS: &[&str] = &[
 ];
 
 fn registry() -> Registry {
-    Registry::with_catalog(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()))
+    Registry::with_catalog(Arc::new(FakePrompt::default()), Arc::new(CountingRng::default()), Arc::new(|| 0))
 }
 
 const CUSTOM: &str = r#"{
@@ -123,7 +123,7 @@ fn the_catalog_has_every_m2_host() {
 fn every_template_builds_a_request() {
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     let input = Input { file_name: "shot.txt", data: b"hello", mime: "text/plain", text: Some("hello") };
     for (id, uploader) in catalog() {
         let built = block_on(build_request(&uploader, &input, &env));

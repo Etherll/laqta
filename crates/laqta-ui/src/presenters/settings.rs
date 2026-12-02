@@ -137,28 +137,6 @@ pub fn addable_accounts(hosts: &[laqta_domain::hosts::HostAccount]) -> Vec<laqta
     laqta_domain::hosts::HostKind::ALL.into_iter().filter(|kind| hosts.iter().all(|host| host.kind != *kind)).collect()
 }
 
-/// Points every destination in `settings` that names `id` (the defaults' and each workflow's) back at its
-/// default in `defaults`: a removed uploader would fail every upload sent to it. Whether any did.
-pub fn forget_destination(settings: &mut laqta_domain::Settings, defaults: &laqta_domain::workflow::UploadSettings, id: &str) -> bool {
-    let patches = settings.workflows.iter_mut().filter_map(|w| w.patch.upload.as_mut());
-    let mut moved = false;
-    for u in std::iter::once(&mut settings.defaults.upload).chain(patches) {
-        for (field, default) in [
-            (&mut u.image_destination, &defaults.image_destination),
-            (&mut u.text_destination, &defaults.text_destination),
-            (&mut u.file_destination, &defaults.file_destination),
-            (&mut u.url_shortener, &defaults.url_shortener),
-            (&mut u.url_sharer, &defaults.url_sharer),
-        ] {
-            if *field == id {
-                field.clone_from(default);
-                moved = true;
-            }
-        }
-    }
-    moved
-}
-
 /// The bundled sharing services, then the user's own `.sxcu` ones.
 pub fn sharer_choices(custom: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = SHARERS.iter().map(|(id, n)| (id.to_string(), n.to_string())).collect();
@@ -293,25 +271,6 @@ pub fn extensions(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_removed_uploader_leaves_no_destination_naming_it() {
-        let dir = std::env::temp_dir();
-        let mut s = laqta_domain::Settings::default_for(dir.clone());
-        let defaults = laqta_domain::Settings::default_for(dir).defaults.upload;
-        s.defaults.upload.image_destination = "custom:mine".into();
-        let mut patch = defaults.clone();
-        patch.url_sharer = "custom:mine".into();
-        let mut w = s.workflows.first().cloned().expect("a default workflow");
-        w.patch.upload = Some(patch);
-        s.workflows.push(w);
-
-        assert!(forget_destination(&mut s, &defaults, "custom:mine"));
-        assert_eq!(s.defaults.upload.image_destination, defaults.image_destination);
-        let last = s.workflows.last().and_then(|w| w.patch.upload.clone()).unwrap_or_default();
-        assert_eq!(last.url_sharer, defaults.url_sharer);
-        assert!(!forget_destination(&mut s, &defaults, "custom:mine"), "nothing names it any more");
-    }
 
     #[test]
     fn a_custom_action_starts_with_the_program_and_the_saved_file() {

@@ -18,6 +18,9 @@ pub enum AppError {
     Unsupported(String),
     #[error("i/o: {0}")]
     Io(String),
+    /// The data is there but not in a form Laqta reads: an image file that doesn't decode.
+    #[error("unreadable: {0}")]
+    Unreadable(String),
     #[error("network: {0}")]
     Network(String),
     /// The service couldn't be reached: nothing listening, no route, a name that doesn't resolve.
@@ -242,25 +245,6 @@ pub enum TaskEvent {
 }
 
 impl TaskEvent {
-    /// The event for a log line. Text that was read and links that were made don't belong in a log people
-    /// attach to bug reports: a QR code can hold a password, a deletion link deletes the upload.
-    pub fn describe(&self) -> String {
-        let name = match self {
-            TaskEvent::TextFound { step, text, .. } => {
-                return format!("TextFound {{ id: {:?}, step: {step:?}, characters: {} }}", self.id(), text.chars().count());
-            }
-            TaskEvent::Uploaded { .. } => "Uploaded",
-            TaskEvent::Shortened { .. } => "Shortened",
-            TaskEvent::UrlCopied { .. } => "UrlCopied",
-            TaskEvent::UrlOpened { .. } => "UrlOpened",
-            TaskEvent::Shared { .. } => "Shared",
-            TaskEvent::ShowUrl { .. } => "ShowUrl",
-            // A reason can quote the link that failed, with a key in its query.
-            other => return hide_links(&format!("{other:?}")),
-        };
-        format!("{name} {{ id: {:?} }}", self.id())
-    }
-
     pub fn id(&self) -> TaskId {
         match self {
             TaskEvent::StatusChanged { id, .. }
@@ -299,66 +283,5 @@ impl TaskEvent {
             | TaskEvent::RecordingStopped { id, .. }
             | TaskEvent::RecordingFailed { id, .. } => *id,
         }
-    }
-}
-
-/// `text` with every http(s) link in it replaced by `<link>`. A link ends at white space, a quote or a bracket.
-fn hide_links(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
-        out.push_str(&rest[..at]);
-        let link = &rest[at..];
-        let end = link.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | '\\')).unwrap_or(link.len());
-        out.push_str("<link>");
-        rest = &link[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reason_keeps_its_links_out_of_the_log() {
-        let id = TaskId(1);
-        let reason = || "error sending request for url (https://h.example/up?key=SECRET): timed out".to_owned();
-        for event in [
-            TaskEvent::StepFailed { id, step: "upload", reason: reason() },
-            TaskEvent::UploadRetry { id, attempt: 2, reason: reason() },
-            TaskEvent::CopyFailed { id, reason: format!("see http://x/?t=SECRET and {}", reason()) },
-        ] {
-            let line = event.describe();
-            assert!(!line.contains("SECRET") && line.contains("<link>") && line.contains("timed out"), "{line}");
-        }
-    }
-
-    #[test]
-    fn describe_leaves_read_text_and_links_out() {
-        let id = TaskId(1);
-        let secret = || "SECRET".to_owned();
-        let events = [
-            TaskEvent::TextFound { id, step: "qr", text: secret() },
-            TaskEvent::Uploaded {
-                id,
-                url: secret(),
-                thumbnail_url: Some(secret()),
-                deletion_url: Some(secret()),
-                path: None,
-                file_name: secret(),
-            },
-            TaskEvent::Shortened { id, url: secret() },
-            TaskEvent::UrlCopied { id, text: secret() },
-            TaskEvent::UrlOpened { id, url: secret() },
-            TaskEvent::Shared { id, url: secret() },
-            TaskEvent::ShowUrl { id, url: secret(), qr: true },
-        ];
-        for event in events {
-            let line = event.describe();
-            assert!(line.contains("TaskId(1)") && !line.contains("SECRET"), "{line}");
-        }
-        assert_eq!(TaskEvent::Copied { id }.describe(), "Copied { id: TaskId(1) }");
     }
 }

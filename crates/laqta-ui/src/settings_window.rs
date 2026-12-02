@@ -586,12 +586,6 @@ impl SettingsWindow {
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let said = match self.collect(cx) {
             Err(e) => (false, e),
-            // An action with no program would fail every capture that runs it.
-            Ok(()) if let Some(a) = self.draft.actions.iter().find(|a| a.enabled && a.program.as_os_str().is_empty()) => {
-                let name =
-                    if a.name.trim().is_empty() { "A custom action".to_owned() } else { format!("The custom action “{}”", a.name) };
-                (false, format!("{name} has no program. Choose one, or remove the action."))
-            }
             Ok(()) => {
                 let conflicts = present::hotkey_conflicts(&self.draft);
                 let services = cx.global::<UiState>().services.clone();
@@ -2594,7 +2588,8 @@ impl SettingsWindow {
                 rfd::AsyncFileDialog::new().add_filter("ShareX backup", &["sxb"]).pick_file().await
             };
             let Some(path) = picked else { return Ok(None) };
-            (services.import_sharex)(path.path().to_path_buf()).map(Some)
+            let (import, path) = (services.import_sharex.clone(), path.path().to_path_buf());
+            crate::runtime::blocking(&services.spawner, move || import(path).map(Some)).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -2852,12 +2847,14 @@ impl SettingsWindow {
         widgets::dropdown("clip-format", opts, cx)
     }
     fn import_sxcu(&mut self, cx: &mut Context<Self>) {
-        let add = cx.global::<UiState>().services.add_custom_uploader.clone();
+        let services = &cx.global::<UiState>().services;
+        let (add, spawner) = (services.add_custom_uploader.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Custom uploader", &["sxcu", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            add(file.path()).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || add(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2875,17 +2872,21 @@ impl SettingsWindow {
         let message = format!("Remove “{name}”?");
         let detail = "Its .sxcu file is deleted from Laqta's folder.";
         let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
-        let remove = cx.global::<UiState>().services.remove_custom_uploader.clone();
+        let services = &cx.global::<UiState>().services;
+        let (remove, spawner) = (services.remove_custom_uploader.clone(), services.spawner.clone());
         cx.spawn(async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
             let id_used = id.clone();
-            let removed = cx.background_spawn(async move { remove(id) }).await;
+            let removed = crate::runtime::blocking(&spawner, move || remove(id)).await;
             let _ = this.update(cx, |this, cx| {
                 let said = removed.map(|()| {
-                    if present::forget_destination(&mut this.draft, &this.defaults.defaults.upload, &id_used) {
-                        format!("Removed {name}. Its uploads go to the default host once you save.")
+                    // The saved settings already send its uploads to the default host; the window follows.
+                    let defaults = &this.defaults.defaults.upload;
+                    this.opened.forget_destination(defaults, &id_used);
+                    if this.draft.forget_destination(defaults, &id_used) {
+                        format!("Removed {name}. Its uploads now go to the default host.")
                     } else {
                         format!("Removed {name}.")
                     }
@@ -2906,13 +2907,15 @@ impl SettingsWindow {
     }
 
     fn export_archive(&mut self, cx: &mut Context<Self>) {
-        let export = cx.global::<UiState>().services.export_backup.clone();
+        let services = &cx.global::<UiState>().services;
+        let (export, spawner) = (services.export_backup.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().set_file_name("Laqta-backup.zip").add_filter("Zip", &["zip"]).save_file().await
             else {
                 return Ok(None);
             };
-            export(file.path()).map(|()| Some(file.path().display().to_string()))
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || export(&path).map(|()| Some(path.display().to_string()))).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2926,12 +2929,14 @@ impl SettingsWindow {
     }
 
     fn import_archive(&mut self, cx: &mut Context<Self>) {
-        let stage = cx.global::<UiState>().services.stage_backup.clone();
+        let services = &cx.global::<UiState>().services;
+        let (stage, spawner) = (services.stage_backup.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("Zip", &["zip"]).pick_file().await else {
                 return Ok(None);
             };
-            stage(file.path()).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || stage(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -2956,12 +2961,13 @@ impl SettingsWindow {
             self.report(Err("History is turned off.".into()), cx);
             return;
         }
-        let import = services.import_history.clone();
+        let (import, spawner) = (services.import_history.clone(), services.spawner.clone());
         let task = cx.background_spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter("ShareX history", &["db", "json"]).pick_file().await else {
                 return Ok(None);
             };
-            import(file.path()).map(Some)
+            let path = file.path().to_path_buf();
+            crate::runtime::blocking(&spawner, move || import(&path).map(Some)).await
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;

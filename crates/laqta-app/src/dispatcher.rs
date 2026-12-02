@@ -341,6 +341,22 @@ impl App {
         Ok(self.upload_files(files, workflow))
     }
 
+    /// Exit, after asking when a quit would drop what is being uploaded or saved, whichever way the exit was asked
+    /// for: a shortcut, the tray, the command line or another instance. A no changes nothing.
+    async fn may_exit(&self) -> Dispatched {
+        let text = match self.task.unfinished().len() {
+            0 => return Dispatched::Exit,
+            1 => "A capture or upload is not finished, and is lost if Laqta exits now. Exit?".to_owned(),
+            n => format!("{n} captures or uploads are not finished, and are lost if Laqta exits now. Exit?"),
+        };
+        match self.ports.prompt.confirm("Exit Laqta", &text).await {
+            Ok(true) => Dispatched::Exit,
+            Ok(false) | Err(PortError::Cancelled) => Dispatched::Done,
+            // No way to ask.
+            Err(_) => Dispatched::Exit,
+        }
+    }
+
     /// Whether the user says yes to an upload.
     async fn confirmed(&self, title: &str, text: &str) -> Result<bool, AppError> {
         match self.ports.prompt.confirm(title, text).await {
@@ -651,7 +667,7 @@ impl App {
                 self.recording_abort();
                 Ok(Dispatched::Done)
             }
-            Action::ExitLaqta => Ok(Dispatched::Exit),
+            Action::ExitLaqta => Ok(self.may_exit().await),
             a if let Some(r) = self.guarded_tool_route(a, &ts, given.clone()).await => r,
             Action::ScrollingCapture => self.scrolling_capture(ts, workflow).await,
             Action::AutoCapture => self.auto_capture(None),

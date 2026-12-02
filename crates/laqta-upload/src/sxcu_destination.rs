@@ -22,11 +22,18 @@ pub struct SxcuDestination {
     prompt: Arc<dyn Prompt>,
     remembered: Remembered,
     rng: Arc<dyn Rng>,
+    now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl SxcuDestination {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuDestination { id: id.into(), uploader, remembered: Remembered::new(prompt.clone()), prompt, rng }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuDestination { id: id.into(), uploader, remembered: Remembered::new(prompt.clone()), prompt, rng, now_unix }
     }
 
     /// True when the file says where the response holds the link. An `{outputbox}` shows the response instead.
@@ -43,7 +50,7 @@ impl SxcuDestination {
         } else {
             &self.remembered
         };
-        let env = Env { prompt, rng: self.rng.as_ref() };
+        let env = Env { prompt, rng: self.rng.as_ref(), now_unix: (self.now_unix)() };
         let result = async {
             let request = build_request(&self.uploader, input, &env).await?;
             let response = laqta_http::send_with_progress(request, progress).await.map_err(http_error)?;
@@ -103,8 +110,14 @@ pub struct SxcuShortener {
 }
 
 impl SxcuShortener {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuShortener { inner: SxcuDestination::new(id, uploader, prompt, rng) }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuShortener { inner: SxcuDestination::new(id, uploader, prompt, rng, now_unix) }
     }
 }
 
@@ -131,8 +144,14 @@ pub struct SxcuSharer {
 }
 
 impl SxcuSharer {
-    pub fn new(id: impl Into<String>, uploader: CustomUploader, prompt: Arc<dyn Prompt>, rng: Arc<dyn Rng>) -> Self {
-        SxcuSharer { inner: SxcuDestination::new(id, uploader, prompt, rng) }
+    pub fn new(
+        id: impl Into<String>,
+        uploader: CustomUploader,
+        prompt: Arc<dyn Prompt>,
+        rng: Arc<dyn Rng>,
+        now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        SxcuSharer { inner: SxcuDestination::new(id, uploader, prompt, rng, now_unix) }
     }
 }
 

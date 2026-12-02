@@ -218,7 +218,8 @@ impl Task {
             if !jobs.contains(id) {
                 return;
             }
-            // The slot is taken and released outside the guarded body (ADR 020). Upload jobs take a slot too.
+            // The slot is taken and released outside the guarded body (ADR 020); only `Slot::lend` gives it up and takes
+            // it again inside, and its permit frees itself on a panic. Upload jobs take a slot too.
             let slot = Arc::new(Slot::take(capture_slots).await);
             let held = Arc::clone(&slot);
             let Some(stop) = jobs.start(id) else { return };

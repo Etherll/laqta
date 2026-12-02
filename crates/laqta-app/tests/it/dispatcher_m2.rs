@@ -502,6 +502,20 @@ fn dispatch_with_a_url_downloads_it_and_shortens_it_without_asking() {
 }
 
 #[test]
+fn an_exit_that_would_drop_an_upload_asks_first() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path());
+    // Spawned, not run: the upload is unfinished.
+    let _ = h.app.upload_source(laqta_app::UploadSource::Text("x".into()), None);
+    assert_eq!(h.app.unfinished_tasks().len(), 1);
+
+    h.prompt.confirms.lock().unwrap().push_back(false);
+    assert_eq!(block_on(h.app.dispatch(Action::ExitLaqta, None)).unwrap(), Dispatched::Done, "a no keeps Laqta running");
+    h.prompt.confirms.lock().unwrap().push_back(true);
+    assert_eq!(block_on(h.app.dispatch(Action::ExitLaqta, None)).unwrap(), Dispatched::Exit);
+}
+
+#[test]
 fn dispatch_with_several_files_returns_every_task() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path());

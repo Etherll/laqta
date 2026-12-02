@@ -101,12 +101,18 @@ pub fn expand(pattern: &str, ctx: &mut NameContext<'_>) -> String {
     out
 }
 
+/// Whether `c` can't be in a file name on every system Laqta runs on: `\ / : * ? " < > |` (Windows refuses them)
+/// and control characters.
+pub fn not_in_file_names(c: char) -> bool {
+    c.is_control() || "\\/:*?\"<>|".contains(c)
+}
+
 /// [`expand`], then made safe as a file name: `\ / : * ? " < > |` and control characters become
 /// `_`, the result is cut to 200 characters and 220 bytes, trailing dots and spaces are dropped, and
 /// an empty result becomes `Laqta`.
 pub fn file_name(pattern: &str, ctx: &mut NameContext<'_>) -> String {
     let expanded = expand(pattern, ctx);
-    let safe: String = expanded.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let safe: String = expanded.chars().map(|c| if not_in_file_names(c) { '_' } else { c }).collect();
     let trimmed = shortened(&safe);
     if trimmed.is_empty() { "Laqta".to_owned() } else { trimmed.to_owned() }
 }

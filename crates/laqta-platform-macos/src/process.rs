@@ -64,6 +64,23 @@ fn arguments(pid: u32, size: usize) -> Option<Vec<OsString>> {
     crate::procargs::arguments(&buf)
 }
 
+/// The `Processes` port, through `libproc`, `sysctl` and signals.
+#[derive(Debug, Default)]
+pub struct MacProcesses;
+
+impl laqta_ports::Processes for MacProcesses {
+    fn alive(&self, pid: u32) -> bool {
+        alive(pid)
+    }
+    fn running(&self) -> Result<Vec<(u32, Vec<OsString>)>, laqta_ports::PortError> {
+        Ok(running())
+    }
+    fn interrupt(&self, pid: u32) -> Result<(), laqta_ports::PortError> {
+        interrupt(pid);
+        Ok(())
+    }
+}
+
 /// The computer's name from the kernel.
 pub fn computer_name() -> Option<String> {
     let mut buf = [0u8; 256];

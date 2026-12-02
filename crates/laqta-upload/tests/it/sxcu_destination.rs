@@ -36,7 +36,7 @@ fn catalog_entry(stem: &str) -> CustomUploader {
 }
 
 fn destination_for(stem: &str, uploader: CustomUploader, prompt: Arc<dyn Prompt>) -> SxcuDestination {
-    SxcuDestination::new(format!("sxcu:{stem}"), uploader, prompt, Arc::new(CountingRng::default()))
+    SxcuDestination::new(format!("sxcu:{stem}"), uploader, prompt, Arc::new(CountingRng::default()), Arc::new(|| 0))
 }
 
 fn fake_prompt() -> Arc<dyn Prompt> {
@@ -198,7 +198,8 @@ fn hastebin_asks_once_and_sends_the_text_as_the_body() {
     let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#), Canned::ok(r#"{"key":"def"}"#)]);
     let base = server.url("");
     let asker = Arc::new(Asker::answering(&base));
-    let destination = SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+    let destination =
+        SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     let first = upload(&destination, text("one")).unwrap();
     let second = upload(&destination, text("two")).unwrap();
@@ -223,6 +224,7 @@ fn a_refused_answer_is_asked_again() {
         uploader_at("paste-ee", &server, "/v1/pastes"),
         asker.clone(),
         Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
     );
 
     assert!(upload(&destination, text("one")).is_err());
@@ -237,7 +239,8 @@ fn a_users_own_uploader_asks_on_every_upload() {
     let server = Server::start(vec![Canned::ok(r#"{"key":"abc"}"#), Canned::ok(r#"{"key":"def"}"#)]);
     let base = server.url("");
     let asker = Arc::new(Asker::answering(&base));
-    let destination = SxcuDestination::new("custom:mine", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+    let destination =
+        SxcuDestination::new("custom:mine", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     upload(&destination, text("one")).unwrap();
     upload(&destination, text("two")).unwrap();
@@ -255,7 +258,8 @@ fn a_cancelled_question_cancels_the_upload_and_is_asked_again() {
         answer: base.clone(),
         asked: AtomicUsize::new(0),
     });
-    let destination = SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()));
+    let destination =
+        SxcuDestination::new("sxcu:hastebin", catalog_entry("hastebin"), asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     let cancelled = upload(&destination, text("one"));
     let answered = upload(&destination, text("two")).unwrap();
@@ -280,7 +284,7 @@ fn a_cancelled_question_keeps_the_answers_already_given() {
         answer: "album".to_owned(),
         asked: AtomicUsize::new(0),
     });
-    let destination = SxcuDestination::new("sxcu:two", uploader, asker.clone(), Arc::new(CountingRng::default()));
+    let destination = SxcuDestination::new("sxcu:two", uploader, asker.clone(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     assert_eq!(upload(&destination, text("one")), Err(UploadError::Cancelled));
     upload(&destination, text("two")).unwrap();
@@ -292,8 +296,13 @@ fn a_cancelled_question_keeps_the_answers_already_given() {
 #[test]
 fn is_gd_shortens_through_query_parameters_and_reads_the_short_url() {
     let server = Server::start(vec![Canned::ok("https://is.gd/abc12\n")]);
-    let shortener =
-        SxcuShortener::new("sxcu:is-gd", uploader_at("is-gd", &server, "/create.php"), fake_prompt(), Arc::new(CountingRng::default()));
+    let shortener = SxcuShortener::new(
+        "sxcu:is-gd",
+        uploader_at("is-gd", &server, "/create.php"),
+        fake_prompt(),
+        Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
+    );
 
     let short = block_on(shortener.shorten("https://example.com/a?b=c&d=e f")).unwrap();
     let seen = server.finish();
@@ -312,8 +321,13 @@ fn is_gd_shortens_through_query_parameters_and_reads_the_short_url() {
 #[test]
 fn a_shortener_reply_without_a_short_url_is_a_bad_response() {
     let server = Server::start(vec![Canned::ok("Error: invalid URL")]);
-    let shortener =
-        SxcuShortener::new("sxcu:is-gd", uploader_at("is-gd", &server, "/create.php"), fake_prompt(), Arc::new(CountingRng::default()));
+    let shortener = SxcuShortener::new(
+        "sxcu:is-gd",
+        uploader_at("is-gd", &server, "/create.php"),
+        fake_prompt(),
+        Arc::new(CountingRng::default()),
+        Arc::new(|| 0),
+    );
 
     let result = block_on(shortener.shorten("https://example.com/"));
     server.finish();
@@ -398,7 +412,7 @@ fn a_broken_deletion_template_keeps_the_link() {
     let file =
         format!(r#"{{"RequestURL": "{}", "Body": "Binary", "URL": "{{json:link}}", "DeletionURL": "{{regex:(}}"}}"#, server.url("/up"));
     let uploader = CustomUploader::parse(&file).unwrap();
-    let destination = SxcuDestination::new("custom:mine", uploader, fake_prompt(), Arc::new(CountingRng::default()));
+    let destination = SxcuDestination::new("custom:mine", uploader, fake_prompt(), Arc::new(CountingRng::default()), Arc::new(|| 0));
 
     let result = upload(&destination, image(b"PNG")).unwrap();
     server.finish();

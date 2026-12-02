@@ -17,7 +17,7 @@ fn build(file: &str, text: Option<&str>) -> Result<Request, SxcuError> {
     let uploader = CustomUploader::parse(file)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(build_request(&uploader, &input(text), &env))
 }
 
@@ -29,7 +29,7 @@ fn read(file: &str, response: &Response) -> Result<UploadResult, UploadError> {
     let uploader = CustomUploader::parse(file).map_err(UploadError::from)?;
     let prompt = FakePrompt::default();
     let rng = CountingRng::default();
-    let env = Env { prompt: &prompt, rng: &rng };
+    let env = Env { prompt: &prompt, rng: &rng, now_unix: 0 };
     block_on(parse_response(&uploader, response, &input(None), &env))
 }
 
