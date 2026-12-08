@@ -8,7 +8,7 @@ runs:
       shell: bash
       run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
     - id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: C:\vcpkg\installed
         key: vcpkg-sqlite-${{ steps.image.outputs.version }}
@@ -17,7 +17,7 @@ runs:
       run: vcpkg install "sqlite3[fts5]:x64-windows-static-md"
     # Only main saves, as for the cargo caches.
     - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: C:\vcpkg\installed
         key: vcpkg-sqlite-${{ steps.image.outputs.version }}

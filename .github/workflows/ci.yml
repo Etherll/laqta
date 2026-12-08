@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-deny@0.20.2" }
@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
@@ -70,7 +70,7 @@ jobs:
         env: { DISPLAY: ":99" }
       - name: Keep the test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-linux-x11
           path: target/nextest/ci/junit.xml
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
@@ -98,7 +98,7 @@ jobs:
       - run: cargo nextest run -p laqta-platform-linux --profile ci
       - name: Keep the test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-linux-wayland
           path: target/nextest/ci/junit.xml
@@ -114,7 +114,7 @@ jobs:
     env:
       VCPKGRS_TRIPLET: x64-windows-static-md
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: samypr100/setup-dev-drive@v4
         with: { drive-size: 12GB, workspace-copy: true }
       - uses: ./.github/actions/cargo-cache
@@ -131,7 +131,7 @@ jobs:
     env:
       VCPKGRS_TRIPLET: x64-windows-static-md
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: samypr100/setup-dev-drive@v4
         with: { drive-size: 12GB, workspace-copy: true }
       - uses: ./.github/actions/cargo-cache
@@ -143,7 +143,7 @@ jobs:
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
       - name: Keep the test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-windows
           path: ${{ env.DEV_DRIVE_WORKSPACE }}/target/nextest/ci/junit.xml
@@ -158,7 +158,7 @@ jobs:
     timeout-minutes: 75
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/cargo-cache
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9.151" }
@@ -185,7 +185,7 @@ jobs:
         run: ci/mac-smoke.sh target/mac/Laqta.app target/mac/smoke
       - name: Keep the screenshots, logs and test report
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-smoke
           path: |
