@@ -70,11 +70,6 @@ pub fn clock(secs: u32) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// A failure in plain words, as its toast gives the reason, without the error's kind in front.
-fn failure_text(error: &AppError) -> String {
-    super::notice::Notice::failure("", error).reason.unwrap_or_else(|| error.to_string())
-}
-
 /// How a status reads at a glance: the view picks a colour per tone and always shows the label too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusTone {
@@ -176,8 +171,8 @@ impl TaskList {
             TaskEvent::Copied { .. } => row.detail = "Copied to clipboard".into(),
             TaskEvent::CopyFailed { reason, .. } => row.detail = format!("Copy failed: {reason}"),
             TaskEvent::Failed { error, .. } => {
-                row.error = Some(failure_text(error));
-                row.detail = failure_text(error);
+                row.error = Some(super::notice::reason(error));
+                row.detail = super::notice::reason(error);
             }
             TaskEvent::UploadStarted { destination, file_name, .. } => {
                 // A file picked for upload is not saved first, so no event named it yet.
@@ -232,8 +227,8 @@ impl TaskList {
                     row.detail = status_label(TaskStatus::Stopped).to_string();
                 } else {
                     row.status = TaskStatus::Failed;
-                    row.error = Some(failure_text(error));
-                    row.detail = failure_text(error);
+                    row.error = Some(super::notice::reason(error));
+                    row.detail = super::notice::reason(error);
                     row.path = partial.clone().or(row.path.take());
                 }
             }

@@ -689,7 +689,7 @@ fn processes() -> Box<dyn laqta_ports::Processes> {
 fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
     laqta_ports::Toast {
         title: format!("{} failed", laqta_ui::i18n::action_label(action)),
-        body: laqta_ui::presenters::notice::Notice::failure("", error).reason.unwrap_or_else(|| error.to_string()),
+        body: laqta_ui::presenters::notice::reason(error),
         image: None,
         path: None,
         url: None,
