@@ -129,6 +129,18 @@ pub fn destination_note(id: &str, hosts: &[laqta_domain::hosts::HostAccount]) ->
     (id == "imgur" && !imgur_ready).then_some("Needs an Imgur account. Add one under Accounts.")
 }
 
+/// What a connected AI service's model list means for the typed `model`: `known` when the list has it.
+pub fn models_note(count: usize, known: bool, model: &str) -> String {
+    use super::copy::count as n;
+    match (count, known, model.is_empty()) {
+        (0, _, _) => "Connected. The service lists no models.".to_owned(),
+        (c, true, _) => format!("Connected. {} available.", n(c, "model", "models")),
+        (1, false, true) => "Connected. Pick its model below, or type a name.".to_owned(),
+        (c, false, true) => format!("Connected. Pick one of its {c} models below, or type a name."),
+        (c, false, false) => format!("Connected, but it has no model named \"{model}\" ({}).", n(c, "other", "others")),
+    }
+}
+
 /// The user's own uploaders as (id, name), each once whatever it uploads.
 pub fn custom_uploaders(uploaders: &dyn laqta_ports::Uploaders) -> Vec<(String, String)> {
     let destinations = uploaders.destination_list().into_iter().filter(|(id, _)| id.starts_with("custom:"));
@@ -279,6 +291,14 @@ pub fn extensions(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_with_one_model_says_it_in_the_singular() {
+        assert_eq!(models_note(1, true, "llava"), "Connected. 1 model available.");
+        assert_eq!(models_note(1, false, ""), "Connected. Pick its model below, or type a name.");
+        assert_eq!(models_note(1, false, "x"), "Connected, but it has no model named \"x\" (1 other).");
+        assert_eq!(models_note(3, true, "llava"), "Connected. 3 models available.");
+    }
 
     #[test]
     fn imgur_without_a_client_id_says_it_needs_an_account() {

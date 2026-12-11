@@ -695,12 +695,7 @@ impl SettingsWindow {
             Some(Ok(list)) => {
                 // A blank model (Ollama, LM Studio) needs one picked from the list too.
                 let known = !model.is_empty() && list.contains(&model);
-                let note = match (list.len(), known, model.is_empty()) {
-                    (0, _, _) => "Connected. The service lists no models.".to_owned(),
-                    (n, true, _) => format!("Connected. {n} models available."),
-                    (n, false, true) => format!("Connected. Pick one of its {n} models below, or type a name."),
-                    (n, false, false) => format!("Connected, but it has no model named \"{model}\" ({n} others)."),
-                };
+                let note = crate::presenters::settings::models_note(list.len(), known, &model);
                 // An unknown or blank name: offer the closest ones the service has.
                 let q = model.to_lowercase();
                 let picks =
