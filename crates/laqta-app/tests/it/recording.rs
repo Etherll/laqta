@@ -597,6 +597,7 @@ fn an_unsupported_active_window_reports_a_failure_and_a_toast() {
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].title, "Recording failed");
         assert!(toasts[0].body.contains("needs sway"), "the toast says why: {}", toasts[0].body);
+        assert!(!toasts[0].body.starts_with("unsupported:"), "without the kind of error: {}", toasts[0].body);
     });
 }
 

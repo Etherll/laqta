@@ -523,7 +523,7 @@ impl App {
         if !matches!(error, AppError::Cancelled) {
             let toast = Toast {
                 title: "Recording failed".to_owned(),
-                body: error.to_string(),
+                body: crate::task::reason(&error),
                 image: None,
                 path: None,
                 url: None,

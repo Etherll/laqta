@@ -909,7 +909,7 @@ impl Job {
     pub(super) fn fail_upload(&self, error: AppError) -> Halt {
         if !matches!(error, AppError::Cancelled) {
             let kept = self.file.clone().filter(|_| !self.settings.after_capture.contains(AfterCaptureTasks::DELETE_FILE));
-            self.notice("Upload failed", reason(&error), kept, None);
+            self.notice("Upload failed", super::reason(&error), kept, None);
         }
         self.fail(error)
     }
@@ -952,23 +952,6 @@ impl Job {
     pub(super) fn emit(&self, event: TaskEvent) {
         self.cx.reporter.emit(event);
     }
-}
-
-/// A failure's words without its kind ("authentication: "), for a toast's body.
-pub(super) fn reason(error: &AppError) -> String {
-    let text = match error {
-        AppError::Unsupported(m)
-        | AppError::Io(m)
-        | AppError::Unreadable(m)
-        | AppError::Network(m)
-        | AppError::Unreachable(m)
-        | AppError::Auth(m)
-        | AppError::Quota(m)
-        | AppError::Panic(m) => m.clone(),
-        other => other.to_string(),
-    };
-    let mut chars = text.chars();
-    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// The quick menu's flags for a choice. `None` is Cancel, or an index the menu does not have.

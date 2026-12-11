@@ -267,7 +267,7 @@ impl Job {
                 }
                 // Shortening is all the job does: the long URL is not a result.
                 Err(error) if sent.shorten_only => {
-                    self.notice("Shortening failed", super::run::reason(&error), None, None);
+                    self.notice("Shortening failed", super::reason(&error), None, None);
                     return Err(self.fail(error));
                 }
                 Err(error) => self.step_failed("shorten", error),

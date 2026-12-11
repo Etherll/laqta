@@ -27,6 +27,23 @@ use laqta_ports::{AppError, BoxFuture, Spawner, TaskEvent, TaskId, TaskStatus};
 use crate::dispatcher::{Ports, SettingsCell};
 use status::{Jobs, Queue, Reporter, Slot, Stop};
 
+/// A failure's words without its kind ("authentication: "), for a toast's body.
+pub(crate) fn reason(error: &AppError) -> String {
+    let text = match error {
+        AppError::Unsupported(m)
+        | AppError::Io(m)
+        | AppError::Unreadable(m)
+        | AppError::Network(m)
+        | AppError::Unreachable(m)
+        | AppError::Auth(m)
+        | AppError::Quota(m)
+        | AppError::Panic(m) => m.clone(),
+        other => other.to_string(),
+    };
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
 /// Capture jobs that may run at once. Further jobs wait in `InQueue`.
 const CAPTURE_SLOTS: usize = 2;
 /// Choosing a file name and writing it happen one at a time, so two jobs never pick the same name.
