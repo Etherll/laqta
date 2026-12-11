@@ -478,6 +478,7 @@ fn glyph_icon(g: CardGlyph) -> IconName {
         CardGlyph::Image => IconName::Image,
         CardGlyph::Text => IconName::Type,
         CardGlyph::File => IconName::File,
+        CardGlyph::Video => IconName::Video,
         CardGlyph::Link => IconName::Link,
     }
 }

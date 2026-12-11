@@ -98,6 +98,7 @@ pub enum CardGlyph {
     Image,
     Text,
     File,
+    Video,
     Link,
 }
 
@@ -136,6 +137,7 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
         glyph: match item.kind {
             HistoryKind::Image => CardGlyph::Image,
             HistoryKind::Text => CardGlyph::Text,
+            HistoryKind::File if is_video(&item.file_name) => CardGlyph::Video,
             HistoryKind::File => CardGlyph::File,
             HistoryKind::Url => CardGlyph::Link,
         },
@@ -146,6 +148,14 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
         is_image: item.kind == HistoryKind::Image,
         missing: false,
     }
+}
+
+/// A recording or another video, told by its extension.
+fn is_video(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["mp4", "webm", "mkv", "mov", "avi", "m4v"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -257,6 +267,10 @@ mod tests {
         };
         let c = card(&item, date(2026, 11, 8).at(12, 0, 0, 0));
         assert_eq!(c.meta, "10×5 · 2.0 KB");
+        let video = HistoryItem { kind: HistoryKind::File, file_name: "Laqta_1.MP4".into(), ..item.clone() };
+        assert_eq!(card(&video, date(2026, 11, 8).at(12, 0, 0, 0)).glyph, CardGlyph::Video);
+        let file = HistoryItem { kind: HistoryKind::File, file_name: "notes.zip".into(), ..item.clone() };
+        assert_eq!(card(&file, date(2026, 11, 8).at(12, 0, 0, 0)).glyph, CardGlyph::File);
         assert_eq!(c.when, "Today 00:00");
         assert_eq!(c.short_url, None);
         let shortened = HistoryItem { url: Some("https://h/a.png".into()), short_url: Some("https://s/x".into()), ..item };
