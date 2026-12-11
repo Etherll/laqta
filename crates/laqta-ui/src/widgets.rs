@@ -366,7 +366,8 @@ pub(crate) fn overlay_button(
         .justify_center()
         .rounded(radius::PILL)
         .border_1()
-        .border_color(gpui::transparent_black())
+        // A light rim keeps the button visible on a dark picture.
+        .border_color(gpui::white().opacity(0.25))
         .bg(gpui::black().opacity(0.62))
         .hover(|s| s.bg(gpui::black().opacity(0.8)))
         // Out of the way until the card is hovered, so the thumbnails read as pictures; a button
