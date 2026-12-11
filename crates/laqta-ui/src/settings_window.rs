@@ -3022,8 +3022,15 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| match r {
-                Ok(Some(rep)) => this
-                    .report(Ok(format!("Imported {} items ({} already there, {} unreadable).", rep.imported, rep.skipped, rep.failed)), cx),
+                Ok(Some(rep)) => this.report(
+                    Ok(format!(
+                        "Imported {} ({} already there, {} unreadable).",
+                        crate::presenters::copy::count(rep.imported as usize, "item", "items"),
+                        rep.skipped,
+                        rep.failed
+                    )),
+                    cx,
+                ),
                 Ok(None) => {}
                 Err(e) => this.report(Err(format!("Import failed: {e}")), cx),
             });

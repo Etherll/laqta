@@ -81,7 +81,13 @@ pub fn page_reason(first: bool, more: bool) -> (Result<(), &'static str>, Result
 /// "1,204 items · 980 images · 1.2 GB".
 pub fn stats_line(stats: &HistoryStats) -> String {
     let images = stats.by_kind.iter().find(|(k, _)| *k == HistoryKind::Image).map(|(_, n)| *n).unwrap_or(0);
-    format!("{} items · {} images · {}", stats.total, images, format_size(stats.total_bytes))
+    use super::copy::count;
+    format!(
+        "{} · {} · {}",
+        count(stats.total as usize, "item", "items"),
+        count(images as usize, "image", "images"),
+        format_size(stats.total_bytes)
+    )
 }
 
 /// Tags typed as "work, bug 12, todo" → trimmed, non-empty, de-duplicated, in order.
@@ -136,6 +142,8 @@ mod tests {
         assert_eq!(parse_tags(" work, ,bug 12,work "), vec!["work".to_string(), "bug 12".to_string()]);
         let st = HistoryStats { total: 3, by_kind: vec![(HistoryKind::Image, 2), (HistoryKind::Text, 1)], total_bytes: 2048 };
         assert_eq!(stats_line(&st), "3 items · 2 images · 2.0 KB");
+        let one = HistoryStats { total: 1, by_kind: vec![(HistoryKind::Image, 1)], total_bytes: 512 };
+        assert_eq!(stats_line(&one), "1 item · 1 image · 512 B");
     }
 
     #[test]
