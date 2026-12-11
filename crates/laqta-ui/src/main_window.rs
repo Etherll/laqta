@@ -828,6 +828,17 @@ impl MainWindow {
                 cx.listener(move |this, _, _, cx| this.copy_item(p.clone(), cx)),
                 cx,
             ));
+            if c.glyph == CardGlyph::Video {
+                let gif = path.clone();
+                bar = bar.child(overlay_button(
+                    group,
+                    SharedString::from(format!("lib-gif-{}", c.id)),
+                    IconName::Film,
+                    "Make a GIF",
+                    move |_, _, cx| crate::tools_window::open(laqta_ports::ToolKind::GifMaker, vec![gif.clone()], cx),
+                    cx,
+                ));
+            }
             if c.is_image {
                 let (edit, text, pin) = (path.clone(), path.clone(), path.clone());
                 bar = bar
