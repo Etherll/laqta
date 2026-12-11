@@ -689,7 +689,7 @@ fn processes() -> Box<dyn laqta_ports::Processes> {
 fn action_failed(action: Action, error: &laqta_ports::AppError, options: laqta_domain::workflow::ToastOptions) -> laqta_ports::Toast {
     laqta_ports::Toast {
         title: format!("{} failed", laqta_ui::i18n::action_label(action)),
-        body: error.to_string(),
+        body: laqta_ui::presenters::notice::Notice::failure("", error).reason.unwrap_or_else(|| error.to_string()),
         image: None,
         path: None,
         url: None,
@@ -1817,6 +1817,13 @@ mod tests {
     use laqta_ports::{HotkeyCallback, HotkeyRegistrar, PortError};
 
     use super::*;
+
+    #[test]
+    fn a_failed_action_says_why_without_the_error_kind() {
+        let error = laqta_ports::AppError::Unsupported("clipboard is empty".into());
+        let toast = action_failed(Action::ClipboardUpload, &error, Default::default());
+        assert_eq!(toast.body, "Clipboard is empty");
+    }
 
     #[derive(Default)]
     struct Grabbing {
