@@ -584,7 +584,7 @@ impl Render for Bar {
         let app = cx.global::<UiState>().services.app.clone();
         let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
         let paused = self.paused;
-        let time = format!("{:02}:{:02}", self.elapsed / 60, self.elapsed % 60);
+        let time = crate::presenters::task_list::clock(self.elapsed);
         let t = cx.theme();
         let x = crate::theme::extra(cx);
         // Paused reads as amber plus the word, so colour is never the only cue.
@@ -612,7 +612,7 @@ impl Render for Bar {
             .text_color(t.foreground)
             .child(div().size(px(8.)).rounded(radius::PILL).bg(dot))
             .child(div().text_size(text::CAPTION).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(state))
-            .child(div().w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
+            .child(div().min_w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
             // Once stopped, the file is still being written: nothing left to press.
             .when(saving, |d| {
                 d.child(div().text_size(text::CAPTION).text_color(t.muted_foreground).child("Writing the file, this can take a moment"))

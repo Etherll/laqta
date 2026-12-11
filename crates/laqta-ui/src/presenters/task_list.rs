@@ -58,6 +58,12 @@ pub fn status_label(status: TaskStatus) -> &'static str {
     }
 }
 
+/// A recording's length as a clock: "4:05", and past an hour "1:15:12".
+pub fn clock(secs: u32) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
 /// A failure in plain words, as its toast gives the reason, without the error's kind in front.
 fn failure_text(error: &AppError) -> String {
     super::notice::Notice::failure("", error).reason.unwrap_or_else(|| error.to_string())
@@ -198,7 +204,7 @@ impl TaskList {
             }
             TaskEvent::RecordingTick { elapsed_secs, .. } => {
                 row.status = TaskStatus::Working;
-                row.detail = format!("Recording {}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+                row.detail = format!("Recording {}", clock(*elapsed_secs));
             }
             TaskEvent::RecordingPaused { .. } => row.detail = "Paused".into(),
             // The row keeps its "Recording" state until the file is done; the recording bar shows the wait.
@@ -296,6 +302,13 @@ mod tests {
         list.apply(&TaskEvent::Failed { id, error: laqta_ports::AppError::Io("disk full".into()) });
         list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Failed });
         assert_eq!(list.rows()[0].detail, "Disk full");
+    }
+
+    #[test]
+    fn a_long_recording_counts_hours() {
+        assert_eq!(clock(5), "0:05");
+        assert_eq!(clock(59 * 60 + 59), "59:59");
+        assert_eq!(clock(75 * 60 + 12), "1:15:12");
     }
 
     #[test]
