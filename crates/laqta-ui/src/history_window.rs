@@ -516,8 +516,49 @@ impl Render for HistoryWindow {
             let mut grid = div().grid().grid_cols(4).gap(space::S5);
             for r in &self.rows {
                 let title = r.title.clone();
+                let (id, group) = (r.id, SharedString::from(format!("g-group-{}", r.id)));
+                // As on the list's rows: a file that is gone keeps only its removal.
+                let mut bar = div().flex().justify_end().gap(space::S1);
+                if let Some(path) = r.path.clone().filter(|_| !r.missing) {
+                    let copy = path.clone();
+                    bar = bar
+                        .child(widgets::overlay_button(
+                            &group,
+                            SharedString::from(format!("g-copy-{id}")),
+                            IconName::Copy,
+                            "Copy",
+                            cx.listener(move |this, _, _, cx| this.copy_item(copy.clone(), cx)),
+                            cx,
+                        ))
+                        .child(widgets::overlay_button(
+                            &group,
+                            SharedString::from(format!("g-folder-{id}")),
+                            IconName::FolderOpen,
+                            "Show in folder",
+                            cx.listener(move |this, _, _, cx| this.open_item(path.clone(), true, cx)),
+                            cx,
+                        ));
+                }
+                let remove = widgets::overlay_button(
+                    &group,
+                    SharedString::from(format!("g-del-{id}")),
+                    IconName::Trash,
+                    "Remove from history (keeps the file)",
+                    cx.listener(move |this, _, _, cx| this.delete(id, cx)),
+                    cx,
+                );
+                let corner = div()
+                    .absolute()
+                    .inset_0()
+                    .p(space::S2)
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(bar)
+                    .child(div().flex().child(remove));
                 let mut tile = div()
                     .id(SharedString::from(format!("g-{}", r.id)))
+                    .group(group.clone())
                     .flex()
                     .flex_col()
                     .gap(space::S2)
@@ -526,7 +567,12 @@ impl Render for HistoryWindow {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .hover(move |s| s.bg(wash))
-                    .child(thumb(r, r.thumbnail.as_deref().and_then(|p| thumbnails::get(p, cx)), None, 132., radius::MD))
+                    .child(
+                        div()
+                            .relative()
+                            .child(thumb(r, r.thumbnail.as_deref().and_then(|p| thumbnails::get(p, cx)), None, 132., radius::MD))
+                            .child(corner),
+                    )
                     .child(
                         div()
                             .px(space::S1)
