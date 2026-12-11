@@ -55,7 +55,7 @@ pub fn row(item: &HistoryItem) -> HistoryRow {
             (Some(w), Some(h)) => format!("{w}×{h}"),
             _ => String::new(),
         },
-        kind: kind_label(&item.kind),
+        kind: if item.kind == HistoryKind::File && super::library::is_video(&item.file_name) { "Video" } else { kind_label(&item.kind) },
         path: item.path.clone(),
         url: item.url.clone(),
         short_url: item.short_url.clone(),
@@ -145,6 +145,29 @@ mod tests {
         assert_eq!(page_reason(false, false), (Ok(()), Err("No more captures")));
         assert_eq!(page_reason(true, false), (Err("Already on the first page"), Err("No more captures")));
         assert_eq!(page_reason(false, true), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn a_recording_reads_as_a_video() {
+        let item = HistoryItem {
+            id: 1,
+            time: jiff::civil::date(2026, 12, 1).at(9, 0, 0, 0),
+            kind: HistoryKind::File,
+            file_name: "Laqta_1.webm".into(),
+            path: None,
+            url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            short_url: None,
+            host: None,
+            width: None,
+            height: None,
+            size_bytes: None,
+            thumbnail_path: None,
+            tags: vec![],
+        };
+        assert_eq!(row(&item).kind, "Video");
+        assert_eq!(row(&HistoryItem { file_name: "notes.zip".into(), ..item }).kind, "File");
     }
 
     #[test]

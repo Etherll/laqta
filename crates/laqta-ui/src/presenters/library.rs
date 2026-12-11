@@ -151,7 +151,7 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
 }
 
 /// A recording or another video, told by its extension.
-fn is_video(name: &str) -> bool {
+pub(crate) fn is_video(name: &str) -> bool {
     std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
