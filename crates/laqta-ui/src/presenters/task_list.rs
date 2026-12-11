@@ -58,6 +58,12 @@ pub fn status_label(status: TaskStatus) -> &'static str {
     }
 }
 
+/// Whether `detail` only names an earlier status, so the next status replaces it.
+fn is_status_word(detail: &str) -> bool {
+    use TaskStatus::*;
+    [InQueue, Preparing, Working, Stopping, Stopped, Failed, Completed].into_iter().any(|s| status_label(s) == detail)
+}
+
 /// A recording's length as a clock: "4:05", and past an hour "1:15:12".
 pub fn clock(secs: u32) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
@@ -156,7 +162,9 @@ impl TaskList {
                 row.status = *status;
                 let settled = matches!(status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Stopped);
                 row.uploading &= !settled;
-                if (row.detail.is_empty() || settled) && (row.error.is_none() || *status != TaskStatus::Failed) {
+                if (row.detail.is_empty() || settled || is_status_word(&row.detail))
+                    && (row.error.is_none() || *status != TaskStatus::Failed)
+                {
                     row.detail = status_label(*status).to_string();
                 }
             }
@@ -302,6 +310,19 @@ mod tests {
         list.apply(&TaskEvent::Failed { id, error: laqta_ports::AppError::Io("disk full".into()) });
         list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Failed });
         assert_eq!(list.rows()[0].detail, "Disk full");
+    }
+
+    #[test]
+    fn a_newer_status_replaces_an_older_one_but_not_progress() {
+        let mut list = TaskList::default();
+        let id = TaskId(6);
+        for status in [TaskStatus::InQueue, TaskStatus::Preparing, TaskStatus::Working] {
+            list.apply(&TaskEvent::StatusChanged { id, status });
+        }
+        assert_eq!(list.rows()[0].detail, "Working");
+        list.apply(&TaskEvent::Copied { id });
+        list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Working });
+        assert_eq!(list.rows()[0].detail, "Copied to clipboard");
     }
 
     #[test]
