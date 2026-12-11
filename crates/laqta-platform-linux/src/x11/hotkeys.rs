@@ -319,7 +319,7 @@ impl HotkeyRegistrar for X11Hotkeys {
             };
             let modifiers = mod_mask(chord.modifiers);
             if !grab_chord(&session.conn, session.root, keycode, modifiers) {
-                results.push((*chord, Err(PortError::Failed("key already grabbed by another client".into()))));
+                results.push((*chord, Err(PortError::Failed("another app already uses this shortcut".into()))));
                 continue;
             }
             // A chord registered again replaces its earlier binding, so one key press fires once.
