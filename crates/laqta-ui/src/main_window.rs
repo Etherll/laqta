@@ -535,7 +535,9 @@ impl MainWindow {
         if rows.is_empty() {
             return None;
         }
-        let mut list = widgets::card(cx).p(space::S1).flex().flex_col().gap(px(2.));
+        // Running tasks and those that ended without a result are listed under their own headings.
+        let new_list = || widgets::card(cx).p(space::S1).flex().flex_col().gap(px(2.));
+        let (mut running, mut ended) = (None::<Div>, None::<Div>);
         for (i, r) in rows.iter().enumerate() {
             let label = status_label(r.status);
             let detail = r.error.clone().unwrap_or_else(|| r.detail.clone());
@@ -551,49 +553,55 @@ impl MainWindow {
                 let color = if r.error.is_some() { t.danger } else { t.muted_foreground };
                 text_col = text_col.child(div().truncate().text_size(text::CAPTION).text_color(color).child(detail));
             }
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("task-{i}")))
-                    .flex()
-                    .items_center()
-                    .gap(space::S3)
-                    .px(space::S4)
-                    .py(space::S3)
-                    .child(text_col)
-                    .child(widgets::badge(label, tone(r.status), cx))
-                    .when(r.uploading, |d| {
-                        let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
-                        d.child(widgets::icon_button(
-                            SharedString::from(format!("task-stop-{i}")),
-                            IconName::CircleStop,
-                            "Stop upload",
-                            false,
-                            move |_, _, _| {
-                                app.stop(id);
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(settled(r.status), |d| {
-                        // A failed or stopped task stays until it is dismissed, so its reason can be read.
-                        let (tasks, id) = (self.tasks.clone(), r.id);
-                        d.child(widgets::icon_button(
-                            SharedString::from(format!("task-dismiss-{i}")),
-                            IconName::CircleX,
-                            "Dismiss",
-                            false,
-                            move |_, _, cx| {
-                                tasks.update(cx, |t, cx| {
-                                    t.dismiss(id);
-                                    cx.notify();
-                                })
-                            },
-                            cx,
-                        ))
-                    }),
+            let list = if settled(r.status) { &mut ended } else { &mut running };
+            *list = Some(
+                list.take().unwrap_or_else(new_list).child(
+                    div()
+                        .id(SharedString::from(format!("task-{i}")))
+                        .flex()
+                        .items_center()
+                        .gap(space::S3)
+                        .px(space::S4)
+                        .py(space::S3)
+                        .child(text_col)
+                        .child(widgets::badge(label, tone(r.status), cx))
+                        .when(r.uploading, |d| {
+                            let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-stop-{i}")),
+                                IconName::CircleStop,
+                                "Stop upload",
+                                false,
+                                move |_, _, _| {
+                                    app.stop(id);
+                                },
+                                cx,
+                            ))
+                        })
+                        .when(settled(r.status), |d| {
+                            // A failed or stopped task stays until it is dismissed, so its reason can be read.
+                            let (tasks, id) = (self.tasks.clone(), r.id);
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-dismiss-{i}")),
+                                IconName::CircleX,
+                                "Dismiss",
+                                false,
+                                move |_, _, cx| {
+                                    tasks.update(cx, |t, cx| {
+                                        t.dismiss(id);
+                                        cx.notify();
+                                    })
+                                },
+                                cx,
+                            ))
+                        }),
+                ),
             );
         }
-        Some(div().flex().flex_col().child(widgets::group_title("In progress", cx).pb(space::S3)).child(list))
+        let group = |title: &'static str, list: Option<Div>| {
+            list.map(|l| div().flex().flex_col().child(widgets::group_title(title, cx).pb(space::S3)).child(l))
+        };
+        Some(div().flex().flex_col().gap(space::S8).children(group("In progress", running)).children(group("Didn't finish", ended)))
     }
 
     fn library_header(&self, cx: &mut Context<Self>) -> Div {
