@@ -85,7 +85,7 @@ fn spec(kind: ToolKind) -> Spec {
             s(Pick::OneFile, Some("Second image"), &[("Tolerance (0–255)", "0")], &[], Some("Compare"), "Changed pixels show in red.")
         }
         ToolKind::IconConverter => {
-            s(Pick::OneFile, None, &[("Sizes", "16,24,32,48,64,128,256")], &[], Some("Make .ico"), "Writes <name>.ico next to the image.")
+            s(Pick::OneFile, None, &[("Sizes", "16,24,32,48,64,128,256")], &[], Some("Make .ico"), "Writes an icon file next to the image.")
         }
         ToolKind::ImageCombiner => s(
             Pick::Files,
