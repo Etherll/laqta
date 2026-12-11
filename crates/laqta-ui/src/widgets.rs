@@ -497,30 +497,14 @@ pub(crate) fn nav_row(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    let id: ElementId = id.into();
-    let selector = id.to_string();
-    let row = nav_row_body(glyph, label, active, cx).id(id).debug_selector(move || selector);
-    clickable(row, on_click, cx).into_any_element()
-}
-
-/// A sidebar row that opens a menu of `items`; an item with no label separates groups.
-pub(crate) fn nav_menu_row(id: &'static str, glyph: IconName, label: impl Into<SharedString>, items: Vec<Choice>, cx: &App) -> AnyElement {
-    use gpui_component::button::{Button, ButtonVariants as _};
-    use gpui_component::menu::DropdownMenu as _;
-    let items = std::rc::Rc::new(items);
-    Button::new(id)
-        .text()
-        .w_full()
-        .child(nav_row_body(glyph, label, false, cx).w_full().debug_selector(move || id.to_owned()))
-        .dropdown_menu(move |menu, _, _| fill_menu(menu, &items))
-        .into_any_element()
-}
-
-fn nav_row_body(glyph: IconName, label: impl Into<SharedString>, active: bool, cx: &App) -> gpui::Div {
     let t = cx.theme();
     let wash = theme::extra(cx).wash;
     let (fg, ic) = if active { (t.foreground, t.foreground) } else { (t.foreground.opacity(0.86), t.muted_foreground) };
+    let id: ElementId = id.into();
+    let selector = id.to_string();
     let mut row = div()
+        .id(id)
+        .debug_selector(move || selector)
         .h(theme::NAV_ROW_H)
         .px(space::S3)
         .flex()
@@ -538,7 +522,7 @@ fn nav_row_body(glyph: IconName, label: impl Into<SharedString>, active: bool, c
     if active {
         row = row.bg(t.accent).font_weight(FontWeight::MEDIUM);
     }
-    row
+    clickable(row, on_click, cx).into_any_element()
 }
 
 /// A small group label in a nav list.
@@ -795,31 +779,31 @@ pub(crate) fn menu_button_with(
     items: Vec<Choice>,
 ) -> AnyElement {
     use gpui_component::button::{Button, ButtonVariants as _};
-    use gpui_component::menu::DropdownMenu as _;
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
     let id: SharedString = id.into();
     let label: SharedString = label.into();
+    // Long menus scroll instead of running off the window.
+    let long = items.len() > 12;
     let items = std::rc::Rc::new(items);
     let button = Button::new(ElementId::Name(id)).icon(Icon::new(glyph));
     let button = if label.is_empty() { button.ghost() } else { button.label(label).outline() };
-    button.dropdown_menu(move |menu, _, _| fill_menu(menu, &items)).into_any_element()
-}
-
-fn fill_menu(mut menu: gpui_component::menu::PopupMenu, items: &[Choice]) -> gpui_component::menu::PopupMenu {
-    use gpui_component::menu::PopupMenuItem;
-    // Long menus scroll instead of running off the window.
-    if items.len() > 12 {
-        menu = menu.scrollable(true).max_h(px(360.));
-    }
-    for o in items {
-        // An item with no label is a separator between groups.
-        if o.label.is_empty() {
-            menu = menu.separator();
-            continue;
-        }
-        let h = o.on_click.clone();
-        menu = menu.item(PopupMenuItem::new(o.label.clone()).on_click(move |e, w, cx| h(e, w, cx)));
-    }
-    menu
+    button
+        .dropdown_menu(move |mut menu, _, _| {
+            if long {
+                menu = menu.scrollable(true).max_h(px(360.));
+            }
+            for o in items.iter() {
+                // An item with no label is a separator between groups.
+                if o.label.is_empty() {
+                    menu = menu.separator();
+                    continue;
+                }
+                let h = o.on_click.clone();
+                menu = menu.item(PopupMenuItem::new(o.label.clone()).on_click(move |e, w, cx| h(e, w, cx)));
+            }
+            menu
+        })
+        .into_any_element()
 }
 
 /// A square icon button for toolbars and tool rails, with a tooltip. `active` marks the chosen

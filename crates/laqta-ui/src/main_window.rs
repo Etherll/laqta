@@ -340,44 +340,12 @@ fn sidebar(cx: &App) -> gpui::Stateful<Div> {
         .child(nav("nav-editor", IconName::Image, "Image editor", Action::ImageEditor))
         .child(nav("nav-effects", IconName::Sparkles, "Effects", Action::ImageEffects))
         .child(nav("nav-picker", IconName::Pipette, "Color picker", Action::ColorPicker))
-        .child(widgets::nav_menu_row("nav-tools", IconName::Wrench, "More tools", more_tools(cx), cx))
         .child(widgets::nav_group("AI tools", cx))
         .child(nav("nav-ocr", IconName::ScanLine, "Read text (OCR)", Action::Ocr))
         .child(nav("nav-rembg", IconName::WandSparkles, "Remove background", Action::RemoveBackground))
         .child(nav("nav-analyze", IconName::Eye, "Analyze image", Action::AnalyzeImage))
         .child(div().flex_1())
         .child(nav("nav-settings", IconName::Settings, "Settings", Action::OpenSettings))
-}
-
-/// The tools with no row of their own, by kind. Each opens the window its shortcut opens.
-const MORE_TOOLS: [&[Action]; 4] = [
-    &[
-        Action::PhotoEditor,
-        Action::ImageBeautifier,
-        Action::ImageViewer,
-        Action::ImageComparer,
-        Action::ImageCombiner,
-        Action::ImageSplitter,
-        Action::ImageResizer,
-        Action::ImageConverter,
-        Action::ImageWatermark,
-        Action::ImageThumbnailer,
-        Action::IconConverter,
-    ],
-    &[Action::VideoConverter, Action::VideoTrimmer, Action::VideoThumbnailer, Action::GifMaker, Action::GifTrimmer],
-    &[Action::Ruler, Action::QrCode, Action::QrCodeScanRegion, Action::PinToScreenFromFile, Action::MonitorTest],
-    &[Action::HashCheck, Action::Metadata, Action::StripMetadata, Action::IndexFolder, Action::ClipboardViewer, Action::NetworkMonitor],
-];
-
-fn more_tools(cx: &App) -> Vec<widgets::Choice> {
-    let mut items = Vec::new();
-    for group in MORE_TOOLS {
-        if !items.is_empty() {
-            items.push(widgets::Choice::new("", false, |_, _, _| {}));
-        }
-        items.extend(group.iter().map(|&a| widgets::Choice::new(crate::i18n::action_label(a), false, on_dispatch(a, cx))));
-    }
-    items
 }
 
 struct CaptureCard {
@@ -1079,38 +1047,5 @@ impl Render for MainWindow {
                     .child(sidebar(cx))
                     .child(chrome::sheet(window, cx).flex_1().min_w_0().h_full().flex().child(content)),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use laqta_domain::action::ActionCategory;
-
-    use super::*;
-
-    #[test]
-    fn every_tool_has_a_way_in_from_the_main_window() {
-        let rows =
-            [Action::ImageEditor, Action::ImageEffects, Action::ColorPicker, Action::Ocr, Action::RemoveBackground, Action::AnalyzeImage];
-        // Pins and the screen color picker have their own ways in; the window tools act on the active window,
-        // which is this one; the highlighter is for recordings.
-        let elsewhere = [
-            Action::ScreenColorPicker,
-            Action::PinToScreen,
-            Action::PinToScreenFromScreen,
-            Action::PinToScreenFromClipboard,
-            Action::PinToScreenCloseAll,
-            Action::QrCodeDecodeFromScreen,
-            Action::BorderlessWindow,
-            Action::ActiveWindowBorderless,
-            Action::ActiveWindowTopMost,
-            Action::InspectWindow,
-            Action::MouseHighlighter,
-        ];
-        let menu: Vec<Action> = MORE_TOOLS.iter().flat_map(|g| g.iter().copied()).collect();
-        for action in Action::ALL.iter().copied().filter(|a| a.category() == ActionCategory::Tools) {
-            let places = [rows.contains(&action), menu.contains(&action), elsewhere.contains(&action)];
-            assert_eq!(places.iter().filter(|p| **p).count(), 1, "{action:?}");
-        }
     }
 }
