@@ -417,7 +417,9 @@ fn capture_card(c: &CaptureCard, featured: bool, hotkeys: &[(KeyChord, Action)],
         top = top.child(widgets::kbd(keys, cx));
     } else {
         // No shortcut yet: a quiet way to add one, shown when the card is hovered or reached by Tab.
-        let open = on_dispatch(Action::OpenSettings, cx);
+        let open = |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            crate::settings_window::open_on(crate::settings_window::Link::Shortcuts, cx)
+        };
         let link = div()
             .id(SharedString::from(format!("{}-set-key", c.id)))
             .h(px(20.))
@@ -988,7 +990,14 @@ impl Render for MainWindow {
             .text_color(t.muted_foreground)
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.foreground).child("After capture"))
             .child(div().min_w_0().truncate().child(after_capture::summary(&settings, home.as_deref())))
-            .child(widgets::pill("after-change", "Change", Pill::Ghost, true, on_dispatch(Action::OpenSettings, cx), cx));
+            .child(widgets::pill(
+                "after-change",
+                "Change",
+                Pill::Ghost,
+                true,
+                |_, _, cx| crate::settings_window::open_on(crate::settings_window::Link::AfterCapture, cx),
+                cx,
+            ));
         let mut grid = div().grid().grid_cols(capture_cols).gap(space::S3);
         for (i, c) in CAPTURES.iter().enumerate() {
             grid = grid.child(capture_card(c, i == 0, &hotkeys, cx));

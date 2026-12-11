@@ -53,6 +53,30 @@ pub(crate) fn open(cx: &mut App) {
     }
 }
 
+/// A settings page another window links to.
+#[derive(Clone, Copy)]
+pub(crate) enum Link {
+    AfterCapture,
+    Shortcuts,
+}
+
+/// Opens Settings on the page `link` names.
+pub(crate) fn open_on(link: Link, cx: &mut App) {
+    open(cx);
+    let page = match link {
+        Link::AfterCapture => Page::AfterCapture,
+        Link::Shortcuts => Page::Workflows,
+    };
+    let Some(handle) = cx.global::<UiState>().settings else { return };
+    let _ = handle.update(cx, |root, window, cx| {
+        if let Ok(root) = root.downcast::<Root>()
+            && let Ok(view) = root.read(cx).view().clone().downcast::<SettingsWindow>()
+        {
+            view.update(cx, |this, cx| this.show_page(page, window, cx));
+        }
+    });
+}
+
 /// What a path setting's Browse button picks.
 #[derive(Clone, Copy)]
 enum PathPick {
@@ -705,6 +729,19 @@ impl SettingsWindow {
         })
         .detach();
         input
+    }
+
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.highlight = None;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        // Leaving the page ends a recording, so the global shortcuts work again.
+        self.recording = None;
+        self.sync_key_hook(window, cx);
+        cx.notify();
     }
 
     /// Opens a search result: its page, with its row highlighted, and the search emptied.
@@ -3914,18 +3951,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut nav = div().w(px(232.)).flex_none().flex().flex_col().gap(px(2.)).p(space::S3).pt(space::S1);
         for (page, label, glyph) in PAGES {
-            let listener = cx.listener(move |this, _, window, cx| {
-                this.page = page;
-                this.highlight = None;
-                if !this.query.is_empty() {
-                    this.query.clear();
-                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                }
-                // Leaving the page ends a recording, so the global shortcuts work again.
-                this.recording = None;
-                this.sync_key_hook(window, cx);
-                cx.notify();
-            });
+            let listener = cx.listener(move |this, _, window, cx| this.show_page(page, window, cx));
             // While searching, no page is the current one: the results stand in for a page.
             let current = self.page == page && self.query.trim().is_empty();
             nav = nav.child(widgets::nav_row(SharedString::from(format!("nav-{label}")), glyph, label, current, listener, cx));
