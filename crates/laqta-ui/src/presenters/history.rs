@@ -20,6 +20,8 @@ pub struct HistoryRow {
     pub short_url: Option<String>,
     pub thumbnail: Option<PathBuf>,
     pub tags: Vec<String>,
+    /// The file was moved or deleted since. Filled in by the caller, which can check.
+    pub missing: bool,
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -59,6 +61,7 @@ pub fn row(item: &HistoryItem) -> HistoryRow {
         short_url: item.short_url.clone(),
         thumbnail: item.thumbnail_path.clone().or_else(|| if item.kind == HistoryKind::Image { item.path.clone() } else { None }),
         tags: item.tags.clone(),
+        missing: false,
     }
 }
 

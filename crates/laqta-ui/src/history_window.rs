@@ -145,7 +145,16 @@ impl HistoryWindow {
         let reload = self.reloads;
         let q = history::page_query(&self.search.read(cx).value(), self.images_only, self.page);
         let task = cx.background_spawn(async move {
-            let rows = store.query(&q).map(|items| items.iter().map(history::row).collect::<Vec<_>>());
+            let rows = store.query(&q).map(|items| {
+                items
+                    .iter()
+                    .map(|i| {
+                        let mut row = history::row(i);
+                        row.missing = row.path.as_ref().is_some_and(|p| !p.exists());
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            });
             // A failed count leaves the list usable; the line says the totals are missing instead of going blank.
             let stats = store.stats().map(|s| history::stats_line(&s)).unwrap_or_else(|_| "Couldn't count the items".into());
             rows.map(|r| (r, stats))
@@ -495,6 +504,7 @@ impl Render for HistoryWindow {
                 None => frame.w_full(),
             };
             match image {
+                _ if row.missing => frame.child(widgets::icon(IconName::TriangleAlert, t.warning)),
                 Some(image) => frame.child(img(image).size_full().rounded(r).object_fit(gpui::ObjectFit::Cover)),
                 None => frame.child(div().text_size(text::CAPTION).text_color(t.muted_foreground).child(row.kind)),
             }
@@ -526,15 +536,17 @@ impl Render for HistoryWindow {
                             .child(div().text_size(text::LABEL).font_weight(FontWeight::MEDIUM).child(r.when.clone()))
                             .child(
                                 div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(
-                                    [r.dimensions.clone(), r.size.clone()]
+                                    r.missing
+                                        .then(|| "File not found".to_owned())
                                         .into_iter()
+                                        .chain([r.dimensions.clone(), r.size.clone()])
                                         .filter(|s| !s.is_empty())
                                         .collect::<Vec<_>>()
                                         .join(" · "),
                                 ),
                             ),
                     );
-                if let Some(path) = r.path.clone() {
+                if let Some(path) = r.path.clone().filter(|_| !r.missing) {
                     tile = widgets::clickable(tile, cx.listener(move |this, _, _, cx| this.open_item(path.clone(), false, cx)), cx);
                 }
                 // The full file name lives in a tooltip; the time is the readable title.
@@ -547,8 +559,9 @@ impl Render for HistoryWindow {
             let mut list = widgets::card(cx).p(space::S1).flex().flex_col().gap(px(2.));
             for r in &self.rows {
                 let id = r.id;
+                let gone = r.missing.then(|| "File not found".to_owned());
                 let meta: Vec<String> =
-                    [r.when.clone(), r.size.clone(), r.dimensions.clone()].into_iter().filter(|s| !s.is_empty()).collect();
+                    gone.into_iter().chain([r.when.clone(), r.size.clone(), r.dimensions.clone()]).filter(|s| !s.is_empty()).collect();
                 let group = SharedString::from(format!("row-{id}"));
                 // Copy, Copy link and Open stay visible; the icon actions appear while the row is hovered.
                 let mut hover_actions = div()
@@ -587,7 +600,8 @@ impl Render for HistoryWindow {
                                 d.child(chips)
                             }),
                     );
-                if let Some(path) = r.path.clone() {
+                // A file that is gone keeps only what still works: its link, tags and removal.
+                if let Some(path) = r.path.clone().filter(|_| !r.missing) {
                     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path);
                     hover_actions = hover_actions
                         .child(icon_button(
@@ -783,5 +797,50 @@ mod tests {
         let shown = view.read_with(cx, |this, _| this.flash.current().cloned()).unwrap();
         assert_eq!((shown.title.as_str(), shown.reason.as_deref()), ("Couldn't open gone.png", Some("File not found")));
         assert!(shown.error);
+    }
+
+    /// A capture whose file was deleted is marked, so its row offers only what still works.
+    #[gpui::test]
+    fn a_capture_whose_file_is_gone_is_marked(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.png");
+        std::fs::write(&kept, b"png").unwrap();
+        let store = laqta_library::History::open_in_memory().unwrap();
+        for path in [kept, dir.path().join("gone.png")] {
+            store
+                .add(&laqta_domain::history::NewHistoryItem {
+                    time: jiff::civil::date(2026, 12, 1).at(9, 0, 0, 0),
+                    kind: laqta_domain::history::HistoryKind::Image,
+                    file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                    path: Some(path),
+                    url: None,
+                    thumbnail_url: None,
+                    deletion_url: None,
+                    short_url: None,
+                    host: None,
+                    width: None,
+                    height: None,
+                    size_bytes: None,
+                    thumbnail_path: None,
+                    tags: vec![],
+                })
+                .unwrap();
+        }
+        let mut s = services(QueuedSpawner::default(), dir.path());
+        s.history = Some(std::sync::Arc::new(store));
+        install(cx, s);
+        let mut view = None;
+        cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let history = cx.new(|cx| HistoryWindow::new(false, window, cx));
+                view = Some(history.clone());
+                cx.new(|cx| Root::new(history, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let mut rows = view.unwrap().read_with(cx, |this, _| this.rows.iter().map(|r| (r.title.clone(), r.missing)).collect::<Vec<_>>());
+        rows.sort();
+        assert_eq!(rows, [("gone.png".to_owned(), true), ("kept.png".to_owned(), false)]);
     }
 }
