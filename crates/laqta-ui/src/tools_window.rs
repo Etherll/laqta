@@ -947,10 +947,13 @@ impl Render for ToolsWindow {
         // Footer: secondary actions, then the one primary that names what it does.
         let mut actions: Vec<widgets::FooterAction> = Vec::new();
         if !self.output.is_empty() && !self.failed && !self.busy {
-            let out = self.output.clone();
-            actions.push(widgets::FooterAction::new("copy", "Copy result", Pill::Ghost, move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(out.clone()));
-            }));
+            // The clipboard viewer's text describes the clipboard: copying it would replace what it shows.
+            if self.kind != ToolKind::ClipboardViewer {
+                let out = self.output.clone();
+                actions.push(widgets::FooterAction::new("copy", "Copy result", Pill::Ghost, move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(out.clone()));
+                }));
+            }
             if let Some(image) = &self.made {
                 let image = image.clone();
                 actions.push(widgets::FooterAction::new(
