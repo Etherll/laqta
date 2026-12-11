@@ -711,7 +711,7 @@ fn upload_auth_fails_no_retry() {
         let toasts = rig.notifier.toasts.lock().unwrap();
         assert_eq!(toasts.len(), 1, "the failure is told even with no window open");
         assert_eq!((toasts[0].title.as_str(), toasts[0].path.clone()), ("Upload failed", Some(saved_png(tmp.path()))));
-        assert!(toasts[0].body.contains("bad token"), "{}", toasts[0].body);
+        assert_eq!(toasts[0].body, "Bad token", "the body says why, without the kind of error");
     });
 }
 
