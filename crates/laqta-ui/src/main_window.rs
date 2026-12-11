@@ -288,7 +288,7 @@ fn open_path(path: std::path::PathBuf, reveal: bool, cx: &App) -> impl Fn(&gpui:
     }
 }
 
-fn sidebar(cx: &App) -> Div {
+fn sidebar(cx: &App) -> gpui::Stateful<Div> {
     let t = cx.theme();
     let hover = t.secondary_hover;
     let new_capture = widgets::clickable(
@@ -320,9 +320,12 @@ fn sidebar(cx: &App) -> Div {
     };
 
     div()
+        .id("sidebar")
         .w(theme::SIDEBAR_W)
         .h_full()
         .flex_none()
+        // A short window scrolls the rows rather than cutting off Settings.
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(2.))
