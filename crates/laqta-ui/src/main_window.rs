@@ -913,9 +913,11 @@ impl MainWindow {
             .items_center()
             .justify_center()
             .child(match c.thumbnail.as_deref().and_then(|p| thumbnails::get(p, cx)) {
+                _ if c.missing => widgets::icon(IconName::TriangleAlert, t.warning).into_any_element(),
                 Some(image) => img(image).size_full().rounded(radius::SM).object_fit(gpui::ObjectFit::Cover).into_any_element(),
                 None => widgets::icon(glyph_icon(c.glyph), t.muted_foreground).into_any_element(),
             });
+        let meta = if c.missing { format!("File not found · {}", when_meta(c)) } else { when_meta(c) };
         let mut row = div()
             .id(SharedString::from(format!("lib-li-{}", c.id)))
             .group(group.clone())
@@ -938,7 +940,7 @@ impl MainWindow {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().truncate().text_size(text::ROW).font_weight(FontWeight::MEDIUM).child(c.name.clone()))
-                    .child(div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(when_meta(c))),
+                    .child(div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(meta)),
             )
             .child(self.overlay_actions(c, &group, true, cx).relative().top(px(0.)).right(px(0.)));
         // A card whose file is gone has nothing to open, as in the grid.
