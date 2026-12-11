@@ -485,46 +485,6 @@ fn glyph_icon(g: CardGlyph) -> IconName {
     }
 }
 
-/// A round icon button that sits on a thumbnail: dark glass, white glyph.
-fn overlay_button(
-    group: &SharedString,
-    id: SharedString,
-    glyph: IconName,
-    tip: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let el = div()
-        .id(id)
-        .size(px(30.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(radius::PILL)
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .bg(gpui::black().opacity(0.62))
-        .hover(|s| s.bg(gpui::black().opacity(0.8)))
-        // Out of the way until the card is hovered, so the thumbnails read as pictures; a button
-        // reached with Tab shows itself.
-        .opacity(0.)
-        .group_hover(group.clone(), |s| s.opacity(1.))
-        .focus_visible(|s| s.opacity(1.))
-        .aria_label(tip)
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
-        .child(widgets::icon(glyph, gpui::white()).size(crate::theme::icon::SM));
-    // A tab stop with a focus ring, like the rest of the window's controls.
-    widgets::clickable(
-        el,
-        move |e, w, cx| {
-            cx.stop_propagation();
-            on_click(e, w, cx)
-        },
-        cx,
-    )
-    .into_any_element()
-}
-
 /// Whether a task has finished, so its row can be dismissed.
 fn settled(status: laqta_ports::TaskStatus) -> bool {
     matches!(status, laqta_ports::TaskStatus::Completed | laqta_ports::TaskStatus::Failed | laqta_ports::TaskStatus::Stopped)
@@ -809,7 +769,7 @@ impl MainWindow {
         };
         // Removing only drops the history entry; the file stays on disk.
         let id = c.id;
-        let remove = overlay_button(
+        let remove = widgets::overlay_button(
             group,
             SharedString::from(format!("lib-remove-{}", c.id)),
             IconName::Trash,
@@ -822,7 +782,7 @@ impl MainWindow {
         }
         if let Some(path) = c.path.clone() {
             let p = path.clone();
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-copy-{}", c.id)),
                 IconName::Copy,
@@ -832,7 +792,7 @@ impl MainWindow {
             ));
             if c.glyph == CardGlyph::Video {
                 let gif = path.clone();
-                bar = bar.child(overlay_button(
+                bar = bar.child(widgets::overlay_button(
                     group,
                     SharedString::from(format!("lib-gif-{}", c.id)),
                     IconName::Film,
@@ -844,7 +804,7 @@ impl MainWindow {
             if c.is_image {
                 let (edit, text, pin) = (path.clone(), path.clone(), path.clone());
                 bar = bar
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-edit-{}", c.id)),
                         IconName::SquarePen,
@@ -852,7 +812,7 @@ impl MainWindow {
                         move |_, _, cx| crate::editor_window::open_file(Some(edit.clone()), cx),
                         cx,
                     ))
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-text-{}", c.id)),
                         IconName::ScanText,
@@ -860,7 +820,7 @@ impl MainWindow {
                         cx.listener(move |this, _, _, cx| this.text_item(text.clone(), cx)),
                         cx,
                     ))
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-pin-{}", c.id)),
                         IconName::Pin,
@@ -871,7 +831,7 @@ impl MainWindow {
                         cx,
                     ));
             }
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-folder-{}", c.id)),
                 IconName::FolderOpen,
@@ -883,7 +843,7 @@ impl MainWindow {
         // A shortened upload copies its short link, as the clipboard got after the upload.
         if let Some(url) = c.short_url.clone().or_else(|| c.url.clone()) {
             let tip = if c.short_url.is_some() { "Copy short link" } else { "Copy link" };
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-link-{}", c.id)),
                 IconName::Link,
