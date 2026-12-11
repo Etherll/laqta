@@ -126,7 +126,6 @@ impl Importer {
                 Err(e) => warnings.push(format!("history not imported: {e}")),
             }
         }
-        let history = items.map(|items| format!(", {items} history items")).unwrap_or_default();
         for w in &warnings {
             tracing::warn!("ShareX import: {w}");
         }
@@ -135,11 +134,7 @@ impl Importer {
         {
             tracing::warn!(%error, "the list of what was not imported was not shown");
         }
-        Ok(format!(
-            "Imported {workflows} workflows, {uploaders} custom uploaders, {} presets{history}.{}",
-            result.presets.len(),
-            if warnings.is_empty() { String::new() } else { format!(" {} items could not be brought over.", warnings.len()) }
-        ))
+        Ok(import_summary(workflows, uploaders, result.presets.len(), items, warnings.len()))
     }
 }
 
@@ -187,11 +182,33 @@ fn side_files(path: &Path) -> [PathBuf; 2] {
     })
 }
 
+/// "Imported 3 workflows, 1 custom uploader, 2 presets, 40 history items. 1 item could not be brought over."
+fn import_summary(workflows: usize, uploaders: usize, presets: usize, history: Option<u32>, skipped: usize) -> String {
+    use laqta_ui::presenters::copy::count;
+    let history = history.map(|n| format!(", {}", count(n as usize, "history item", "history items"))).unwrap_or_default();
+    let skipped = if skipped == 0 { String::new() } else { format!(" {} could not be brought over.", count(skipped, "item", "items")) };
+    format!(
+        "Imported {}, {}, {}{history}.{skipped}",
+        count(workflows, "workflow", "workflows"),
+        count(uploaders, "custom uploader", "custom uploaders"),
+        count(presets, "preset", "presets")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn an_import_summary_counts_one_of_a_kind_in_the_singular() {
+        assert_eq!(
+            import_summary(1, 1, 1, Some(1), 1),
+            "Imported 1 workflow, 1 custom uploader, 1 preset, 1 history item. 1 item could not be brought over."
+        );
+        assert_eq!(import_summary(3, 0, 2, None, 0), "Imported 3 workflows, 0 custom uploaders, 2 presets.");
+    }
 
     #[test]
     fn a_history_import_never_touches_the_users_own_database() {
