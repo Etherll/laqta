@@ -280,6 +280,8 @@ struct ToolsWindow {
     image: Option<Arc<RenderImage>>,
     /// The picture a tool made, for Copy image.
     made: Option<Bitmap>,
+    /// The files the last run wrote, for Show in folder.
+    written: Vec<PathBuf>,
     busy: bool,
     /// Counts the runs: only the newest one's result is shown.
     runs: u64,
@@ -310,6 +312,7 @@ impl ToolsWindow {
             output_choice: 0,
             image: None,
             made: None,
+            written: Vec::new(),
             busy: false,
             runs: 0,
             note: None,
@@ -361,6 +364,7 @@ impl ToolsWindow {
                     this.output.clear();
                     this.image = None;
                     this.made = None;
+                    this.written.clear();
                     this.failed = false;
                     this.note = None;
                     if !second && this.kind == ToolKind::ImageViewer {
@@ -414,13 +418,14 @@ impl ToolsWindow {
         .detach();
     }
 
-    fn finish(&mut self, r: Result<(String, Option<Bitmap>), String>, cx: &mut Context<Self>) {
+    fn finish(&mut self, r: Result<(String, Option<Bitmap>, Vec<PathBuf>), String>, cx: &mut Context<Self>) {
         self.busy = false;
         self.note = None;
         self.failed = r.is_err();
         match r {
-            Ok((text, image)) => {
+            Ok((text, image, written)) => {
                 self.output = text;
+                self.written = written;
                 self.image = image.as_ref().and_then(render_image);
                 self.made = image.filter(|_| matches!(self.kind, ToolKind::QrCode | ToolKind::ImageComparer));
             }
@@ -428,6 +433,7 @@ impl ToolsWindow {
                 self.output = crate::presenters::notice::failure_line("The tool failed", &e.to_string());
                 self.image = None;
                 self.made = None;
+                self.written.clear();
             }
         }
         cx.notify();
@@ -532,8 +538,8 @@ impl ToolsWindow {
                         this.busy = false;
                         cx.notify();
                     }
-                    Ok(Some(codes)) if codes.is_empty() => this.finish(Ok(("No code found.".into(), None)), cx),
-                    Ok(Some(codes)) => this.finish(Ok((codes.join("\n\n"), None)), cx),
+                    Ok(Some(codes)) if codes.is_empty() => this.finish(Ok(("No code found.".into(), None, Vec::new())), cx),
+                    Ok(Some(codes)) => this.finish(Ok((codes.join("\n\n"), None, Vec::new())), cx),
                     Err(e) => this.finish(Err(e), cx),
                 });
             })
@@ -588,9 +594,11 @@ enum Job {
 }
 
 impl Job {
-    async fn run(self, app: &laqta_app::App) -> Result<(String, Option<Bitmap>), String> {
+    async fn run(self, app: &laqta_app::App) -> Result<(String, Option<Bitmap>, Vec<PathBuf>), String> {
         use t::{ToolJob as J, ToolOutput as O};
-        let text = |s: String| Ok((s, None));
+        let text = |s: String| Ok((s, None, Vec::new()));
+        let wrote = |paths: Vec<PathBuf>| Ok((list(&paths), None, paths));
+        let wrote_one = |path: PathBuf| Ok((format!("Wrote {}", path.display()), None, vec![path]));
         // One tool run through the app. `$out` names the output shape this job produces.
         macro_rules! run {
             ($job:expr, $out:path) => {
@@ -606,11 +614,11 @@ impl Job {
                 let f = t::ColorFormats::from_rgba(c);
                 let px: Vec<u8> = std::iter::repeat_n([c.r, c.g, c.b, 255], 96 * 48).flatten().collect();
                 let swatch = Bitmap::new(96, 48, PixelFormat::Rgba8, px.into()).ok();
-                Ok(([f.hex, f.rgb, f.rgba, f.hsl, f.hsv, f.cmyk, f.decimal, f.linear].join("\n"), swatch))
+                Ok(([f.hex, f.rgb, f.rgba, f.hsl, f.hsv, f.cmyk, f.decimal, f.linear].join("\n"), swatch, Vec::new()))
             }
             Job::View(p) => {
                 let b = app.decode_file(p.clone()).await.map_err(|e| e.to_string())?;
-                Ok((format!("{} — {}×{}", p.display(), b.width(), b.height()), Some(b)))
+                Ok((format!("{} — {}×{}", p.display(), b.width(), b.height()), Some(b), Vec::new()))
             }
             Job::Compare(a, b, tol) => {
                 let d = run!(J::Compare { a, b, tolerance: tol }, O::Diff);
@@ -618,12 +626,13 @@ impl Job {
                 Ok((
                     format!("{} of {} pixels differ ({pct:.2}%); largest channel difference {}.", d.changed, d.total, d.max_delta),
                     Some(d.image),
+                    Vec::new(),
                 ))
             }
             Job::Icon(p, sizes) => {
                 let out = with_suffix(&p, "", Some("ico"));
                 let out = run!(J::Icon { path: p, sizes, out }, O::Path);
-                text(format!("Wrote {}", out.display()))
+                wrote_one(out)
             }
             Job::Combine(paths, horizontal, spacing) => {
                 use laqta_imaging::tools::combine::{Align, Orientation};
@@ -631,51 +640,51 @@ impl Job {
                 let out = dir_of(&paths[0]).join("combined.png");
                 let out = run!(J::Combine { paths, orientation: o, align: Align::Start, spacing, out }, O::Path);
                 let img = app.decode_file(out.clone()).await.ok();
-                Ok((format!("Wrote {}", out.display()), img))
+                Ok((format!("Wrote {}", out.display()), img, vec![out]))
             }
             Job::Split(p, rows, cols) => {
                 let out_dir = dir_of(&p);
-                text(list(&run!(J::Split { path: p, rows, cols, out_dir }, O::Paths)))
+                wrote(run!(J::Split { path: p, rows, cols, out_dir }, O::Paths))
             }
             Job::Resize(paths, w, h, keep) => {
                 let dir = dir_of(paths.first().ok_or("choose images first")?);
-                text(list(&run!(J::Resize { paths, width: w, height: h, keep_aspect: keep, out_dir: dir }, O::Paths)))
+                wrote(run!(J::Resize { paths, width: w, height: h, keep_aspect: keep, out_dir: dir }, O::Paths))
             }
             Job::Convert(paths, format, q) => {
                 let dir = dir_of(paths.first().ok_or("choose images first")?);
-                text(list(&run!(J::Convert { paths, format, quality: q, out_dir: dir }, O::Paths)))
+                wrote(run!(J::Convert { paths, format, quality: q, out_dir: dir }, O::Paths))
             }
             Job::Watermark(paths, mark, placement, opacity) => {
                 let dir = dir_of(paths.first().ok_or("choose images first")?);
-                text(list(&run!(J::Watermark { paths, mark, placement, opacity, out_dir: dir }, O::Paths)))
+                wrote(run!(J::Watermark { paths, mark, placement, opacity, out_dir: dir }, O::Paths))
             }
             Job::Thumbs(paths, w, h) => {
                 let dir = dir_of(paths.first().ok_or("choose images first")?);
-                text(list(&run!(J::Thumbnails { paths, max_width: w, max_height: h, out_dir: dir }, O::Paths)))
+                wrote(run!(J::Thumbnails { paths, max_width: w, max_height: h, out_dir: dir }, O::Paths))
             }
             Job::Video(p, ext, codec, width) => {
                 let out = with_suffix(&p, "-converted", Some(&ext));
                 let spec = laqta_ports::TranscodeSpec { codec: Some(codec), width, ..Default::default() };
                 let out = run!(J::ConvertVideo { input: p, output: out, spec }, O::Path);
-                text(format!("Wrote {}", out.display()))
+                wrote_one(out)
             }
             Job::Trim(p, start, dur) => {
                 let out = with_suffix(&p, "-trimmed", None);
                 let out = run!(J::TrimVideo { input: p, output: out, start_secs: start, duration_secs: dur }, O::Path);
-                text(format!("Wrote {}", out.display()))
+                wrote_one(out)
             }
             Job::VideoThumbs(p, n) => {
                 let out_dir = dir_of(&p);
-                text(list(&run!(J::VideoThumbnails { input: p, out_dir, count: n }, O::Paths)))
+                wrote(run!(J::VideoThumbnails { input: p, out_dir, count: n }, O::Paths))
             }
             Job::Gif(p, fps, w) => {
                 let out = with_suffix(&p, "", Some("gif"));
                 let out = run!(J::Gif { input: p, output: out, fps, width: w }, O::Path);
-                text(format!("Wrote {}", out.display()))
+                wrote_one(out)
             }
             Job::QrMake(s) => {
                 let b = t::qr_image(&s, 8).map_err(|e| e.to_string())?;
-                Ok((s, Some(b)))
+                Ok((s, Some(b), Vec::new()))
             }
             Job::QrDecode => text(String::new()),
             Job::Hash(p, expected) => {
@@ -720,7 +729,7 @@ impl Job {
                         Err(e) => return Err(format!("{e} (in {})\n\nCopies made before it:\n{}", dir.display(), list(&written))),
                     }
                 }
-                text(list(&written))
+                wrote(written)
             }
             Job::Index(dir, choice, depth) => {
                 let format = [t::IndexFormat::Text, t::IndexFormat::Html, t::IndexFormat::Json, t::IndexFormat::Xml][choice];
@@ -730,7 +739,7 @@ impl Job {
             Job::Clipboard => match run!(J::Clipboard, O::Clipboard) {
                 None => text("The clipboard is empty.".into()),
                 Some(ClipboardContent::Text(s)) => text(format!("Text ({} characters):\n\n{s}", s.chars().count())),
-                Some(ClipboardContent::Image(b)) => Ok((format!("Image {}×{}", b.width(), b.height()), Some(b))),
+                Some(ClipboardContent::Image(b)) => Ok((format!("Image {}×{}", b.width(), b.height()), Some(b), Vec::new())),
                 Some(ClipboardContent::Files(f)) => text(format!(
                     "{}:\n{}",
                     crate::presenters::copy::count(f.len(), "file", "files"),
@@ -965,6 +974,20 @@ impl Render for ToolsWindow {
                     }),
                 ));
             }
+            if let Some(path) = self.written.first().cloned() {
+                actions.push(widgets::FooterAction::new(
+                    "reveal",
+                    "Show in folder",
+                    Pill::Default,
+                    cx.listener(move |this, _, _, cx| {
+                        let shell = cx.global::<UiState>().services.shell.clone();
+                        if let Err(e) = shell.reveal(&path) {
+                            this.note = Some(crate::presenters::notice::failure_line("Couldn't show the folder", &e.to_string()).into());
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
             if self.kind == ToolKind::IndexFolder {
                 let out = self.output.clone();
                 let ext = ["txt", "html", "json", "xml"].get(self.output_choice).copied().unwrap_or("txt");
@@ -1095,5 +1118,37 @@ mod tests {
         let output = window.read_with(cx, |this, _| this.output.clone()).unwrap();
         // SHA-256 of "abc".
         assert!(output.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "{output}");
+        assert!(window.read_with(cx, |this, _| this.written.is_empty()).unwrap(), "hashing writes nothing to show");
+    }
+
+    /// A run that wrote a file keeps its path, for Show in folder.
+    #[gpui::test]
+    fn a_written_file_can_be_shown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        install(cx, services(spawner.clone(), dir.path()));
+        // A 1×1 BMP: file header, info header, one pixel padded to four bytes.
+        let bmp = dir.path().join("a.bmp");
+        let mut bytes = b"BM".to_vec();
+        for v in [58u32, 0, 54, 40, 1, 1] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend([1, 0, 24, 0]);
+        for v in [0u32, 4, 2835, 2835, 0, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend([0, 0, 255, 0]);
+        std::fs::write(&bmp, bytes).unwrap();
+
+        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageConverter, vec![bmp.clone()], window, cx));
+        window.update(cx, |this, _, cx| this.run(cx)).unwrap();
+        for _ in 0..4 {
+            cx.run_until_parked();
+            spawner.run_all();
+        }
+
+        let (output, written) = window.read_with(cx, |this, _| (this.output.clone(), this.written.clone())).unwrap();
+        assert_eq!(written.len(), 1, "{output}");
+        assert!(written[0].is_file(), "{output}");
     }
 }
