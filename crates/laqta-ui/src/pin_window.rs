@@ -24,8 +24,14 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     // `PinView` fits the window again when its display has another scale.
     let scale = crate::recording_bar::open_scale(cx);
     let (w, h) = (pixels.0 / scale, pixels.1 / scale);
+    // A capture as large as the screen starts small enough to be seen whole; scrolling zooms it.
+    let margin = crate::chrome::SCREEN_MARGIN;
+    let zoom = crate::placement::main_display(cx).map_or(1.0, |display| {
+        let area = display.visible_bounds().size;
+        fit_zoom((w, h), (f32::from(area.width) - margin, f32::from(area.height) - margin))
+    });
     let options = WindowOptions {
-        window_bounds: Some(crate::chrome::centered(w, window_height(h), cx)),
+        window_bounds: Some(crate::chrome::centered(w * zoom, window_height(h * zoom), cx)),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: true,
@@ -35,14 +41,17 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
         app_id: Some("laqta-pin".into()),
         ..Default::default()
     };
-    match crate::popup::open(options, cx, |_, cx| {
-        cx.new(|cx| PinView { image: render, pixels, scale, zoom: 1.0, focus: cx.focus_handle() })
-    }) {
+    match crate::popup::open(options, cx, |_, cx| cx.new(|cx| PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle() })) {
         Ok(handle) => {
             cx.default_global::<Pins>().0.push(handle.into());
         }
         Err(e) => tracing::warn!("pin window failed: {e:#}"),
     }
+}
+
+/// The zoom that fits `image` into `room`, never above one.
+fn fit_zoom(image: (f32, f32), room: (f32, f32)) -> f32 {
+    (room.0 / image.0).min(room.1 / image.1).clamp(0.1, 1.0)
 }
 
 /// The window is never shorter than the shortest one the platform opens. A shorter image keeps its
@@ -119,5 +128,17 @@ impl Render for PinView {
                     cx.notify();
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_larger_than_the_screen_starts_zoomed_out_to_fit() {
+        assert_eq!(fit_zoom((400., 300.), (1584., 984.)), 1.0);
+        assert_eq!(fit_zoom((3168., 984.), (1584., 984.)), 0.5);
+        assert_eq!(fit_zoom((1584., 1968.), (1584., 984.)), 0.5);
     }
 }

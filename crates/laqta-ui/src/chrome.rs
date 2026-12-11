@@ -254,12 +254,15 @@ pub(crate) fn sheet(window: &Window, cx: &App) -> gpui::Div {
 /// A window of `width` x `height` logical pixels in the middle of the primary display's work area
 /// (the screen without the taskbar). On a small or scaled screen the window shrinks to fit it, so
 /// its title bar and bottom buttons stay on the screen.
+/// The room `centered` leaves between a window and the edges of the screen.
+pub(crate) const SCREEN_MARGIN: f32 = 16.;
+
 pub(crate) fn centered(width: f32, height: f32, cx: &gpui::App) -> gpui::WindowBounds {
     let wanted = gpui::size(gpui::px(width), gpui::px(height));
     let Some(area) = crate::placement::main_display(cx).map(|display| display.visible_bounds()) else {
         return gpui::WindowBounds::centered(wanted, cx);
     };
-    let margin = gpui::px(16.);
+    let margin = gpui::px(SCREEN_MARGIN);
     let fit = gpui::size(wanted.width.min(area.size.width - margin), wanted.height.min(area.size.height - margin));
     let origin = gpui::point(area.origin.x + (area.size.width - fit.width) / 2.0, area.origin.y + (area.size.height - fit.height) / 2.0);
     gpui::WindowBounds::Windowed(gpui::Bounds { origin, size: fit })
