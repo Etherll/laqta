@@ -2609,7 +2609,12 @@ impl SettingsWindow {
                 Some(if changed == 0 {
                     "Every setting is at its default.".to_owned()
                 } else {
-                    format!("Puts {changed} changed settings back to their defaults. Accounts, custom uploaders, effect presets, watch folders, history and the shortcuts and models you added stay.")
+                    let what = if changed == 1 {
+                        "the changed setting back to its default".to_owned()
+                    } else {
+                        format!("{changed} changed settings back to their defaults")
+                    };
+                    format!("Puts {what}. Accounts, custom uploaders, effect presets, watch folders, history and the shortcuts and models you added stay.")
                 }),
                 widgets::pill("reset-all", "Reset all…", Pill::Default, false, cx.listener(|this, _, window, cx| this.confirm_reset(Scope::All, window, cx)), cx)
                     .when(changed == 0, |p| p.opacity(0.5)),
