@@ -61,6 +61,7 @@ pub(super) async fn capture(
         save_error: None,
         copied: Default::default(),
         not_found: Default::default(),
+        declined: Default::default(),
     };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
@@ -99,6 +100,8 @@ pub(super) struct Job {
     pub(super) copied: AtomicBool,
     /// What a text step looked for and did not find. The toast says so.
     pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
+    /// The user said no to a step's question (a model download), so the step showed nothing.
+    pub(super) declined: AtomicBool,
 }
 
 impl Job {
@@ -809,6 +812,7 @@ impl Job {
         self.checkpoint()?;
         match self.cx.ports.ocr.recognize(image.clone(), String::new()).await {
             Ok(result) => self.found("ocr", "Recognised text (copied)", result.text()),
+            Err(PortError::Cancelled) => self.declined.store(true, Ordering::Relaxed),
             Err(error) => self.step_failed("ocr", error),
         }
         Ok(())
@@ -842,6 +846,8 @@ impl Job {
                 (Some(error), _) => ("Screenshot not saved", error.clone(), None),
                 (None, Some(url)) => ("Screenshot uploaded", with_not_found(url.clone()), None),
                 (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found.clone(), None),
+                // Nothing was kept or shown: the toast would only say a capture happened.
+                (None, None) if self.declined.load(Ordering::Relaxed) && not_found.is_empty() => return Ok(()),
                 // Pinned, read or printed: each shows its own result.
                 (None, None) => ("Screenshot taken", not_found, None),
             },

@@ -66,6 +66,7 @@ pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings:
         save_error: None,
         copied: Default::default(),
         not_found: Default::default(),
+        declined: Default::default(),
     };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here.

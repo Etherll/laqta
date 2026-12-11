@@ -1356,6 +1356,24 @@ fn nothing_to_read_is_said() {
     });
 }
 
+/// Text read from a capture that is not kept, when the user turns down the model download: nothing was
+/// kept or read, so no toast says a screenshot was taken.
+#[test]
+fn a_declined_read_shows_no_toast() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), AfterCaptureTasks::DO_OCR));
+        *rig.ocr.error.lock().unwrap() = Some(PortError::Cancelled);
+        let mut events = rig.app.events();
+
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        assert!(rig.notifier.toasts.lock().unwrap().is_empty());
+        assert!(rig.tools.texts.lock().unwrap().is_empty());
+    });
+}
+
 /// A region selected and finished with the toolbar's Copy button: the capture is copied and not saved,
 /// although the default steps save and copy.
 #[test]
