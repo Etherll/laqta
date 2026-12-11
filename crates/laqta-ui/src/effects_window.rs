@@ -1247,8 +1247,7 @@ impl EffectsWindow {
             .child(div().pl(px(10.)).mt(px(-8.)).text_size(text::LABEL).text_color(t.muted_foreground).child(summary))
             .child(section_head)
             .child(stack)
-            .child(div().my(space::S5).h(px(1.)).bg(t.border))
-            .child(lower)
+            .when(self.adding || count > 0, |d| d.child(div().my(space::S5).h(px(1.)).bg(t.border)).child(lower))
     }
 
     fn preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
