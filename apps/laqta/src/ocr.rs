@@ -126,7 +126,9 @@ impl LazyOcr {
         }
         let (det_id, rec_id) = (key.0.clone(), key.1.clone());
         if !lib.exists() || !wanted.is_empty() {
-            let mb = (if lib.exists() { 0 } else { ort_entry.size_bytes } + wanted.iter().map(|e| e.size_bytes).sum::<u64>()) / 1_000_000;
+            // In the MB the settings page shows (1024 × 1024 bytes), rounded.
+            let mb =
+                (if lib.exists() { 0 } else { ort_entry.size_bytes } + wanted.iter().map(|e| e.size_bytes).sum::<u64>() + (1 << 19)) >> 20;
             let ok = self
                 .prompt
                 .confirm(
