@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Render, RenderImage, ScrollEvent, Styled as _, Window, WindowDecorations, WindowKind,
@@ -41,13 +42,29 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
         app_id: Some("laqta-pin".into()),
         ..Default::default()
     };
-    match crate::popup::open(options, cx, |_, cx| cx.new(|cx| PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle() })) {
+    let open = |_: &mut Window, cx: &mut App| {
+        cx.new(|cx| {
+            cx.spawn(async |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(HINT_SECONDS)).await;
+                let _ = this.update(cx, |this: &mut PinView, cx| {
+                    this.hint = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+            PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle(), hint: true }
+        })
+    };
+    match crate::popup::open(options, cx, open) {
         Ok(handle) => {
             cx.default_global::<Pins>().0.push(handle.into());
         }
         Err(e) => tracing::warn!("pin window failed: {e:#}"),
     }
 }
+
+/// How long a new pin says how to use it.
+const HINT_SECONDS: u64 = 3;
 
 /// The zoom that fits `image` into `room`, never above one.
 fn fit_zoom(image: (f32, f32), room: (f32, f32)) -> f32 {
@@ -74,6 +91,8 @@ struct PinView {
     scale: f32,
     zoom: f32,
     focus: FocusHandle,
+    /// The gestures line, shown while the pin is new.
+    hint: bool,
 }
 
 impl PinView {
@@ -106,6 +125,9 @@ impl Render for PinView {
             .border_1()
             .border_color(crate::theme::extra(cx).info)
             .child(img(self.image.clone()).w(px(w)).h(px(h)))
+            .when(self.hint && w >= 240., |d| {
+                d.child(crate::overlay_tools::hint(w, "Drag to move · Scroll to zoom · Double-click to close"))
+            })
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
                 if ev.click_count >= 2 {
                     window.remove_window();
@@ -122,6 +144,7 @@ impl Render for PinView {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
                 let next = (this.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.1, 8.0);
+                this.hint = false;
                 if (next - this.zoom).abs() > f32::EPSILON {
                     this.zoom = next;
                     this.fit(window);
