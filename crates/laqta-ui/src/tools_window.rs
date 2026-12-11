@@ -144,7 +144,7 @@ fn spec(kind: ToolKind) -> Spec {
             &[("Start (s)", "0"), ("Duration (s)", "10")],
             &[],
             Some("Trim"),
-            "Writes <name>-trimmed next to the input.",
+            "Writes a trimmed copy next to the video.",
         ),
         ToolKind::VideoThumbnailer => {
             s(Pick::OneFile, None, &[("How many", "6")], &[], Some("Make thumbnails"), "Evenly spaced frames, written next to the video.")
