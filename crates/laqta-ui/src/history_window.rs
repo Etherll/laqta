@@ -280,9 +280,7 @@ impl HistoryWindow {
             let result = app.copy_image_file(path).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.flash("Copied", cx),
-                Err(e) => {
-                    Flash::notice(this, crate::presenters::notice::Notice::failure_text("Couldn't copy the picture", &e.to_string()), cx)
-                }
+                Err(e) => Flash::notice(this, crate::presenters::notice::Notice::failure("Couldn't copy the picture", &e), cx),
             });
         })
         .detach();
