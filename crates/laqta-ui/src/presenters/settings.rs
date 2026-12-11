@@ -121,6 +121,14 @@ pub fn shortener_choices(custom: &[(String, String)], hosts: &[laqta_domain::hos
     out
 }
 
+/// What a destination row says in place of its description when uploads there can't work yet: Imgur
+/// refuses every upload until an Imgur account has a client id (as `laqta_app`'s upload task checks).
+pub fn destination_note(id: &str, hosts: &[laqta_domain::hosts::HostAccount]) -> Option<&'static str> {
+    let imgur_ready =
+        hosts.iter().find(|h| h.kind == laqta_domain::hosts::HostKind::Imgur).is_some_and(|h| !h.get("client_id").trim().is_empty());
+    (id == "imgur" && !imgur_ready).then_some("Needs an Imgur account. Add one under Accounts.")
+}
+
 /// The user's own uploaders as (id, name), each once whatever it uploads.
 pub fn custom_uploaders(uploaders: &dyn laqta_ports::Uploaders) -> Vec<(String, String)> {
     let destinations = uploaders.destination_list().into_iter().filter(|(id, _)| id.starts_with("custom:"));
@@ -271,6 +279,17 @@ pub fn extensions(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imgur_without_a_client_id_says_it_needs_an_account() {
+        use laqta_domain::hosts::{HostAccount, HostKind};
+        assert!(destination_note("imgur", &[]).is_some());
+        let mut account = HostAccount::new(HostKind::Imgur);
+        assert!(destination_note("imgur", std::slice::from_ref(&account)).is_some());
+        account.values.insert("client_id".into(), "abc".into());
+        assert_eq!(destination_note("imgur", &[account]), None);
+        assert_eq!(destination_note("uguu", &[]), None);
+    }
 
     #[test]
     fn a_custom_action_starts_with_the_program_and_the_saved_file() {

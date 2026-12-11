@@ -2675,6 +2675,13 @@ impl SettingsWindow {
         let services = cx.global::<UiState>().services.clone();
         let u = &self.draft.defaults.upload;
         let destinations = services.uploaders.destination_list();
+        // The accounts as typed so far, as Save collects them.
+        let mut hosts = self.draft.hosts.clone();
+        for (account, inputs) in hosts.iter_mut().zip(&self.hosts) {
+            for (key, _, input) in inputs.iter().filter(|(_, secret, _)| !secret) {
+                account.values.insert(key.to_string(), Self::value(input, cx));
+            }
+        }
         let mut dest = widgets::section("Destinations", cx);
         for (kind, label, description) in [
             (DestKind::Image, "Images", "Captures and image files."),
@@ -2716,6 +2723,7 @@ impl SettingsWindow {
                     )
                 })
                 .collect();
+            let description = present::destination_note(&current, &hosts).unwrap_or(description);
             dest = dest.child(widgets::row_with(
                 label,
                 Some(description),
