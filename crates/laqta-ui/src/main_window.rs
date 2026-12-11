@@ -710,7 +710,7 @@ impl MainWindow {
                         .into_any_element(),
                     _ => widgets::icon(glyph_icon(c.glyph), t.muted_foreground).size(px(28.)).into_any_element(),
                 })
-                .child(self.overlay_actions(c, &group, cx));
+                .child(self.overlay_actions(c, &group, false, cx));
             let mut card = div()
                 .id(SharedString::from(format!("lib-card-{}", c.id)))
                 .group(group.clone())
@@ -770,19 +770,31 @@ impl MainWindow {
     }
 
     /// Hover actions in the corner of a thumbnail.
-    fn overlay_actions(&self, c: &LibraryCard, group: &SharedString, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().flex().gap(space::S1);
-        // The destructive button sits alone in the other corner, away from Copy and Edit.
+    fn overlay_actions(&self, c: &LibraryCard, group: &SharedString, in_row: bool, cx: &mut Context<Self>) -> Div {
+        let mut bar = div().flex().flex_wrap().justify_end().gap(space::S1);
+        // The destructive button sits alone in the other corner, away from Copy and Edit. On a card
+        // that is the bottom one: six buttons don't fit across the narrowest card, so they wrap.
         let corner = |bar: Div, remove: Option<AnyElement>| {
+            if in_row {
+                return div()
+                    .absolute()
+                    .top(space::S2)
+                    .left(space::S2)
+                    .right(space::S2)
+                    .flex()
+                    .justify_between()
+                    .child(div().children(remove))
+                    .child(bar);
+            }
             div()
                 .absolute()
-                .top(space::S2)
-                .left(space::S2)
-                .right(space::S2)
+                .inset_0()
+                .p(space::S2)
                 .flex()
+                .flex_col()
                 .justify_between()
-                .child(div().children(remove))
-                .child(bar)
+                .child(bar.w_full())
+                .child(div().flex().children(remove))
         };
         // Removing only drops the history entry; the file stays on disk.
         let id = c.id;
@@ -906,7 +918,7 @@ impl MainWindow {
                     .child(div().truncate().text_size(text::ROW).font_weight(FontWeight::MEDIUM).child(c.name.clone()))
                     .child(div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(when_meta(c))),
             )
-            .child(self.overlay_actions(c, &group, cx).relative().top(px(0.)).right(px(0.)));
+            .child(self.overlay_actions(c, &group, true, cx).relative().top(px(0.)).right(px(0.)));
         // A card whose file is gone has nothing to open, as in the grid.
         if !c.missing
             && let Some(open) = open_card(c, cx)
