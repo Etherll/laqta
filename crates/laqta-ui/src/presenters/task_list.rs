@@ -58,6 +58,11 @@ pub fn status_label(status: TaskStatus) -> &'static str {
     }
 }
 
+/// A failure in plain words, as its toast gives the reason, without the error's kind in front.
+fn failure_text(error: &AppError) -> String {
+    super::notice::Notice::failure("", error).reason.unwrap_or_else(|| error.to_string())
+}
+
 /// How a status reads at a glance: the view picks a colour per tone and always shows the label too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusTone {
@@ -157,8 +162,8 @@ impl TaskList {
             TaskEvent::Copied { .. } => row.detail = "Copied to clipboard".into(),
             TaskEvent::CopyFailed { reason, .. } => row.detail = format!("Copy failed: {reason}"),
             TaskEvent::Failed { error, .. } => {
-                row.error = Some(error.to_string());
-                row.detail = error.to_string();
+                row.error = Some(failure_text(error));
+                row.detail = failure_text(error);
             }
             TaskEvent::UploadStarted { destination, file_name, .. } => {
                 // A file picked for upload is not saved first, so no event named it yet.
@@ -213,8 +218,8 @@ impl TaskList {
                     row.detail = status_label(TaskStatus::Stopped).to_string();
                 } else {
                     row.status = TaskStatus::Failed;
-                    row.error = Some(error.to_string());
-                    row.detail = error.to_string();
+                    row.error = Some(failure_text(error));
+                    row.detail = failure_text(error);
                     row.path = partial.clone().or(row.path.take());
                 }
             }
@@ -290,7 +295,17 @@ mod tests {
         let id = TaskId(3);
         list.apply(&TaskEvent::Failed { id, error: laqta_ports::AppError::Io("disk full".into()) });
         list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Failed });
-        assert_eq!(list.rows()[0].detail, "i/o: disk full");
+        assert_eq!(list.rows()[0].detail, "Disk full");
+    }
+
+    #[test]
+    fn a_failure_reads_without_its_kind() {
+        let mut list = TaskList::default();
+        let id = TaskId(5);
+        list.apply(&TaskEvent::Failed { id, error: AppError::Auth("Add an Imgur account in Settings → Uploads".into()) });
+        assert_eq!(list.rows()[0].error.as_deref(), Some("Add an Imgur account in Settings → Uploads"));
+        list.apply(&TaskEvent::Failed { id, error: AppError::TimedOut });
+        assert_eq!(list.rows()[0].detail, "The service took too long to answer.");
     }
 
     #[test]
@@ -300,7 +315,7 @@ mod tests {
         assert_eq!(list.rows()[0].title, "Capture");
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(4), error: AppError::Io("no mic".into()), partial: None });
         assert_eq!(list.rows()[0].title, "Recording");
-        assert_eq!(list.rows()[0].detail, "i/o: no mic");
+        assert_eq!(list.rows()[0].detail, "No mic");
     }
 
     #[test]
@@ -393,7 +408,7 @@ mod tests {
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(2), error, partial: Some("/v/p.mkv".into()) });
         let row = &list.rows()[0];
         assert_eq!(row.status, TaskStatus::Failed);
-        assert!(row.detail.contains("no active window"), "{}", row.detail);
+        assert_eq!(row.detail, "No active window");
         assert_eq!(row.path.as_deref(), Some(std::path::Path::new("/v/p.mkv")));
         assert!(!list.is_running());
     }
