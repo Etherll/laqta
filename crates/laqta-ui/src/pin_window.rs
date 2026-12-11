@@ -31,8 +31,14 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
         let area = display.visible_bounds().size;
         fit_zoom((w, h), (f32::from(area.width) - margin, f32::from(area.height) - margin))
     });
+    let mut bounds = crate::chrome::centered(w * zoom, window_height(h * zoom), cx);
+    // Each pin already open moves a new one down and right, so none opens hidden under another.
+    if let gpui::WindowBounds::Windowed(b) = &mut bounds {
+        let step = crate::theme::space::S6 * open_pins(cx) as f32;
+        b.origin = gpui::point(b.origin.x + step, b.origin.y + step);
+    }
     let options = WindowOptions {
-        window_bounds: Some(crate::chrome::centered(w * zoom, window_height(h * zoom), cx)),
+        window_bounds: Some(bounds),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: true,
@@ -75,6 +81,14 @@ fn fit_zoom(image: (f32, f32), room: (f32, f32)) -> f32 {
 /// own size inside it, centred.
 fn window_height(image_height: f32) -> f32 {
     image_height.max(crate::popup::min_height())
+}
+
+/// How many pins are open. Forgets the ones closed since.
+fn open_pins(cx: &mut App) -> usize {
+    let windows = cx.windows();
+    let pins = &mut cx.default_global::<Pins>().0;
+    pins.retain(|h| windows.iter().any(|w| w.window_id() == h.window_id()));
+    pins.len()
 }
 
 pub(crate) fn close_all(cx: &mut App) {
