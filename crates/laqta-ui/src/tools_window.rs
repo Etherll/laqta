@@ -602,7 +602,7 @@ impl Job {
         // One tool run through the app. `$out` names the output shape this job produces.
         macro_rules! run {
             ($job:expr, $out:path) => {
-                match app.run_tool($job).await.map_err(|e| e.to_string())? {
+                match app.run_tool($job).await.map_err(|e| crate::presenters::notice::reason(&e))? {
                     $out(v) => v,
                     other => return Err(format!("unexpected tool output: {other:?}")),
                 }
@@ -617,7 +617,7 @@ impl Job {
                 Ok(([f.hex, f.rgb, f.rgba, f.hsl, f.hsv, f.cmyk, f.decimal, f.linear].join("\n"), swatch, Vec::new()))
             }
             Job::View(p) => {
-                let b = app.decode_file(p.clone()).await.map_err(|e| e.to_string())?;
+                let b = app.decode_file(p.clone()).await.map_err(|e| crate::presenters::notice::reason(&e))?;
                 Ok((format!("{} — {}×{}", p.display(), b.width(), b.height()), Some(b), Vec::new()))
             }
             Job::Compare(a, b, tol) => {
@@ -1119,6 +1119,28 @@ mod tests {
         // SHA-256 of "abc".
         assert!(output.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "{output}");
         assert!(window.read_with(cx, |this, _| this.written.is_empty()).unwrap(), "hashing writes nothing to show");
+    }
+
+    /// A tool that fails says why in words, without the kind of error.
+    #[gpui::test]
+    fn a_failed_tool_says_why_without_the_error_kind(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = QueuedSpawner::default();
+        install(cx, services(spawner.clone(), dir.path()));
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, b"not a picture").unwrap();
+
+        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageViewer, vec![file.clone()], window, cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            spawner.run_all();
+        }
+
+        let (output, failed) = window.read_with(cx, |this, _| (this.output.clone(), this.failed)).unwrap();
+        assert!(failed, "{output}");
+        assert!(output.starts_with("The tool failed. "), "{output}");
+        let why = output.trim_start_matches("The tool failed. ").to_lowercase();
+        assert!(!["unreadable:", "i/o:", "unsupported:"].iter().any(|k| why.starts_with(k)), "{output}");
     }
 
     /// A run that wrote a file keeps its path, for Show in folder.

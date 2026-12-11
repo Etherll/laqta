@@ -131,6 +131,11 @@ impl AiTool {
     }
 }
 
+/// Why `error` happened, in words, without its kind ("i/o: disk full" reads "Disk full").
+pub fn reason(error: &AppError) -> String {
+    Notice::failure("", error).reason.unwrap_or_else(|| error.to_string())
+}
+
 /// One line for a status bar: "`title`. `message` as a sentence." The message is cut at a word
 /// past `REASON_MAX`, so a long OS error never floods the line.
 pub fn failure_line(title: &str, message: &str) -> String {
