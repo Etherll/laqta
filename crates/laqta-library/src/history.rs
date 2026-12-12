@@ -692,12 +692,12 @@ fn jpeg_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
 /// files, or when the header does not read. Only the boxes or elements on the way are read.
 fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mut file = io::BufReader::new(fs::File::open(path).ok()?);
-    match extension.as_str() {
-        "mp4" | "m4v" | "mov" => mp4_dimensions(&mut file),
-        "mkv" | "webm" => matroska_dimensions(&mut file),
-        _ => None,
-    }
+    let read: fn(&mut io::BufReader<fs::File>) -> Option<(u32, u32)> = match extension.as_str() {
+        "mp4" | "m4v" | "mov" => mp4_dimensions,
+        "mkv" | "webm" => matroska_dimensions,
+        _ => return None,
+    };
+    read(&mut io::BufReader::new(fs::File::open(path).ok()?))
 }
 
 /// The size in the track header (tkhd) of the first track that has one, so not a sound track. The
