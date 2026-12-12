@@ -69,6 +69,17 @@ struct Spec {
     help: &'static str,
 }
 
+/// A field's first value where the settings hold one: the GIF maker starts from the GIF recording's
+/// frame rate and width, so a GIF made from a video matches a recorded one.
+fn setting_default(kind: ToolKind, field: usize, cx: &App) -> Option<String> {
+    let recording = cx.try_global::<UiState>()?.services.app.settings().defaults.recording;
+    match (kind, field) {
+        (ToolKind::GifMaker, 0) => Some(recording.gif_fps.to_string()),
+        (ToolKind::GifMaker, 1) => Some(recording.gif_max_width.to_string()),
+        _ => None,
+    }
+}
+
 fn spec(kind: ToolKind) -> Spec {
     let s = |pick, second, fields, choices, run, help| Spec { pick, second, fields, choices, run, help };
     match kind {
@@ -152,10 +163,10 @@ fn spec(kind: ToolKind) -> Spec {
         ToolKind::GifMaker => s(
             Pick::OneFile,
             None,
-            &[("Frame rate", "15"), ("Width", "640")],
+            &[("Frame rate", "15"), ("Maximum width", "1280")],
             &[],
             Some("Make GIF"),
-            "Turns a video into an animated GIF (two-pass palette).",
+            "Turns a video into an animated GIF. A wider video is scaled down; 0 keeps the full size.",
         ),
         ToolKind::QrCode => s(
             Pick::Nothing,
@@ -296,8 +307,15 @@ struct ToolsWindow {
 
 impl ToolsWindow {
     fn new(kind: ToolKind, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let fields =
-            spec(kind).fields.iter().map(|(_, default)| cx.new(|cx| InputState::new(window, cx).default_value(*default))).collect();
+        let fields = spec(kind)
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, (_, default))| {
+                let value = setting_default(kind, i, cx).unwrap_or_else(|| (*default).to_owned());
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
+            })
+            .collect();
         let given = !files.is_empty();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -493,7 +511,7 @@ impl ToolsWindow {
                     Job::Trim(need(first, "a video")?, self.num(0, "Start", cx)?, self.num(1, "Duration", cx)?)
                 }
                 ToolKind::VideoThumbnailer => Job::VideoThumbs(need(first, "a video")?, self.num(0, "How many", cx)?),
-                ToolKind::GifMaker => Job::Gif(need(first, "a video")?, self.num(0, "Frame rate", cx)?, self.num(1, "Width", cx)?),
+                ToolKind::GifMaker => Job::Gif(need(first, "a video")?, self.num(0, "Frame rate", cx)?, self.num(1, "Maximum width", cx)?),
                 ToolKind::QrCode if choice == 1 => Job::QrDecode,
                 ToolKind::QrCode => Job::QrMake(f[0].clone()),
                 ToolKind::HashCheck => Job::Hash(need(first, "a file")?, f[0].clone()),
