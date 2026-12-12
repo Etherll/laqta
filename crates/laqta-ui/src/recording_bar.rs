@@ -603,7 +603,7 @@ impl Render for Bar {
             .items_center()
             .gap(px(6.))
             .pl(px(14.))
-            .pr(px(4.))
+            .pr(px(8.))
             .rounded(radius::PILL)
             .bg(x.card)
             .border_1()
@@ -615,19 +615,21 @@ impl Render for Bar {
             .child(div().min_w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
             // Once stopped, the file is still being written: nothing left to press.
             .when(saving, |d| {
-                d.child(div().text_size(text::CAPTION).text_color(t.muted_foreground).child("Writing the file, this can take a moment"))
+                d.child(div().min_w_0().truncate().text_size(text::CAPTION).text_color(t.muted_foreground).child("This can take a moment"))
             })
+            // At the right end, so Stop and Abort stay put when Pause turns into Resume.
             .when(!saving, |d| {
-                d.child(widgets::pill(
-                    "pause",
-                    if paused { "Resume" } else { "Pause" },
-                    Pill::Default,
-                    true,
-                    move |_, _, _| if paused { a1.recording_resume() } else { a1.recording_pause() },
-                    cx,
-                ))
-                .child(widgets::pill("stop", "Stop", Pill::Dark, true, move |_, _, _| a2.recording_stop(), cx))
-                .child(widgets::pill("abort", "Abort", Pill::Ghost, true, move |_, _, _| a3.recording_abort(), cx))
+                d.child(div().flex_1())
+                    .child(widgets::pill(
+                        "pause",
+                        if paused { "Resume" } else { "Pause" },
+                        Pill::Default,
+                        true,
+                        move |_, _, _| if paused { a1.recording_resume() } else { a1.recording_pause() },
+                        cx,
+                    ))
+                    .child(widgets::pill("stop", "Stop", Pill::Dark, true, move |_, _, _| a2.recording_stop(), cx))
+                    .child(widgets::pill("abort", "Abort", Pill::Ghost, true, move |_, _, _| a3.recording_abort(), cx))
             })
     }
 }
