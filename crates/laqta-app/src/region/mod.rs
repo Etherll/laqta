@@ -42,8 +42,8 @@ pub struct Selection {
     pub text_shown: bool,
 }
 
-/// Picks an area for a tool that acts on it straight away (recording, scrolling capture, OCR,
-/// QR): the selection confirms on release, with no capture toolbar. It is one area, so the user's
+/// Picks an area for a tool that acts on it straight away (scrolling capture, OCR, QR; a recording
+/// uses `pick_to_record`): the selection confirms on release, with no capture toolbar. It is one area, so the user's
 /// multi-region setting is ignored: a multi-region session waits for Enter instead of confirming.
 pub(crate) async fn pick(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
     session(ports, frames, &picking(options), Kind::Capture).await
