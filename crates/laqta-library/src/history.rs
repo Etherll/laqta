@@ -713,7 +713,7 @@ fn mp4_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
         // Version 1 has 64-bit times. Then come layer, group, volume and the matrix, 52 bytes.
         let times = if header::<4>(file)?[0] == 1 { 32 } else { 20 };
         file.seek(SeekFrom::Current(times + 52)).ok()?;
-        let size = header::<8>(file)?;
+        let Some(size) = header::<8>(file) else { continue };
         let side = |at: usize| u32::from_be_bytes([size[at], size[at + 1], size[at + 2], size[at + 3]]) >> 16;
         if side(0) > 0 && side(4) > 0 {
             return Some((side(0), side(4)));
@@ -776,7 +776,7 @@ fn matroska_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
                     height = Some(value)
                 }
                 if let (Some(width), Some(height)) = (width, height) {
-                    return Some((width, height));
+                    return (width > 0 && height > 0).then_some((width, height));
                 }
             }
             // An element of unknown size can't be skipped.
