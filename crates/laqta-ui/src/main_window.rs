@@ -776,7 +776,7 @@ impl MainWindow {
             group,
             SharedString::from(format!("lib-remove-{}", c.id)),
             IconName::Trash,
-            "Remove from history",
+            "Remove from history (keeps the file)",
             cx.listener(move |this, _, _, cx| this.remove(id, cx)),
             cx,
         );
