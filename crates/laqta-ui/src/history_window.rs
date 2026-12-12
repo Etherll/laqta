@@ -639,8 +639,23 @@ impl Render for HistoryWindow {
                             .child(div().truncate().text_size(text::LABEL).text_color(t.muted_foreground).child(meta.join(" · ")))
                             .when(!r.tags.is_empty(), |d| {
                                 let mut chips = div().flex().gap(space::S1).pt(px(2.));
+                                // A tag filters by itself, as typing it in the search does.
                                 for tag in &r.tags {
-                                    chips = chips.child(widgets::badge(format!("#{tag}"), widgets::Tone::Neutral, cx));
+                                    let query = format!("#{tag}");
+                                    let chip = widgets::badge(query.clone(), widgets::Tone::Neutral, cx)
+                                        .id(SharedString::from(format!("tag-{id}-{tag}")))
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
+                                        .hover(|s| s.bg(cx.theme().secondary_hover));
+                                    chips = chips.child(widgets::clickable(
+                                        chip,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.search.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
+                                            this.page = 0;
+                                            this.reload(cx);
+                                        }),
+                                        cx,
+                                    ));
                                 }
                                 d.child(chips)
                             }),
