@@ -259,7 +259,7 @@ fn capture_ok() {
         assert_eq!((copied[0].width(), copied[0].height()), (8, 4));
         let toasts = rig.notifier.toasts.lock().unwrap();
         assert_eq!(toasts.len(), 1);
-        assert_eq!(toasts[0].title, "Screenshot saved");
+        assert_eq!(toasts[0].title, "Screenshot saved and copied");
         assert_eq!(toasts[0].path.as_deref(), Some(saved_png(tmp.path()).as_path()));
     });
 }

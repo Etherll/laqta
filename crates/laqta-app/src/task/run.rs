@@ -841,6 +841,10 @@ impl Job {
             Some(saved) if preview.is_none() && is_recording(&saved.path) => {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
             }
+            // Copied too: the toast says so, as it does for a capture that was only copied.
+            Some(saved) if self.copied.load(Ordering::Relaxed) => {
+                ("Screenshot saved and copied", with_not_found(where_saved(&saved.path)), Some(saved.path.clone()))
+            }
             Some(saved) => ("Screenshot saved", with_not_found(where_saved(&saved.path)), Some(saved.path.clone())),
             None => match (&self.save_error, &url) {
                 (Some(error), _) => ("Screenshot not saved", error.clone(), None),
