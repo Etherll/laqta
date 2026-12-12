@@ -3385,7 +3385,7 @@ impl SettingsWindow {
                 widgets::section("Fixed areas", cx)
                     .child(self.input_row("custom-region-reset", 
                         "Custom area",
-                        Some("x, y, width, height in pixels, used by “Capture custom region”."),
+                        Some("x, y, width, height in pixels, used by “Capture custom region” and by recording the custom region."),
                         Slot::Field,
                         &self.custom_region, |d| &d.custom_region,
                         cx,

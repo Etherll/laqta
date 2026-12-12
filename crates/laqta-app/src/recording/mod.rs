@@ -409,7 +409,7 @@ impl App {
                 target.ok_or_else(|| AppError::Unsupported("no active window".to_owned()))?.rect
             }
             Area::CustomRegion => {
-                ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set a custom region in settings".to_owned()))?
+                ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".to_owned()))?
             }
             Area::LastRecording => {
                 let last = *self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner);
