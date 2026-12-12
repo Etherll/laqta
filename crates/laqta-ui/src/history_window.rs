@@ -607,12 +607,18 @@ impl Render for HistoryWindow {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(div().text_size(text::LABEL).font_weight(FontWeight::MEDIUM).child(r.when.clone()))
+                            // A link with no file is named by its link, as in the library; the time goes below.
+                            .child(div().truncate().text_size(text::LABEL).font_weight(FontWeight::MEDIUM).child(if r.path.is_some() {
+                                r.when.clone()
+                            } else {
+                                r.title.clone()
+                            }))
                             .child(
                                 div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(
                                     r.missing
                                         .then(|| "File not found".to_owned())
                                         .into_iter()
+                                        .chain(r.path.is_none().then(|| r.when.clone()))
                                         .chain([r.dimensions.clone(), r.size.clone()])
                                         .filter(|s| !s.is_empty())
                                         .collect::<Vec<_>>()
@@ -622,6 +628,8 @@ impl Render for HistoryWindow {
                     );
                 if let Some(path) = r.path.clone().filter(|_| !r.missing) {
                     tile = widgets::clickable(tile, cx.listener(move |_, _, _, cx| open_capture(path.clone(), false, cx)), cx);
+                } else if let Some(url) = r.url.clone().filter(|_| r.path.is_none()) {
+                    tile = widgets::clickable(tile, cx.listener(move |this, _, _, cx| open_link(this, &url, cx)), cx);
                 }
                 // The full file name lives in a tooltip; the time is the readable title.
                 grid = grid.child(tile.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)));
