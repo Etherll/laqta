@@ -13,9 +13,12 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Root};
 
+use laqta_domain::Bitmap;
+
 use crate::assets::IconName;
 use crate::flash::{Flash, HasFlash};
 use crate::presenters::history::{self, HistoryRow, PAGE_SIZE};
+use crate::presenters::library::CardGlyph;
 use crate::runtime::{UiState, activate};
 use crate::theme::{self, radius, space, text};
 use crate::thumbnails;
@@ -280,6 +283,36 @@ pub(crate) fn open_capture<V: HasFlash>(path: PathBuf, reveal: bool, cx: &mut Co
     .detach();
 }
 
+/// Reads and decodes an image file off the UI thread, then hands it to `then`, for the library and
+/// History alike; a file that won't open says why in the window.
+pub(crate) fn with_image<V: HasFlash>(path: PathBuf, cx: &mut Context<V>, then: impl FnOnce(&mut V, Bitmap, &mut Context<V>) + 'static) {
+    let services = &cx.global::<UiState>().services;
+    let (app, spawner) = (services.app.clone(), services.spawner.clone());
+    let task = cx.background_spawn(async move {
+        let decoded = app.decode_file(path.clone()).await;
+        let there = crate::runtime::blocking(&spawner, move || Ok(path.try_exists().unwrap_or(true))).await.unwrap_or(true);
+        (decoded, there)
+    });
+    cx.spawn(async move |this, cx| {
+        let (image, there) = task.await;
+        let _ = this.update(cx, |this, cx| match image {
+            Ok(image) => then(this, image, cx),
+            Err(error) => Flash::fail(this, crate::presenters::notice::open_image_failure(&error, there), cx),
+        });
+    })
+    .detach();
+}
+
+/// Opens a capture in the image editor, for the library and History alike.
+pub(crate) fn edit_capture<V: HasFlash>(path: PathBuf, cx: &mut Context<V>) {
+    with_image(path.clone(), cx, move |_, image, cx| crate::editor_window::open(Some(image), None, Some(path), cx));
+}
+
+/// Pins a capture to the screen, for the library and History alike.
+pub(crate) fn pin_capture<V: HasFlash>(path: PathBuf, cx: &mut Context<V>) {
+    with_image(path, cx, |_, image, cx| crate::pin_window::pin(image, cx));
+}
+
 /// Opens an upload's link in the browser, for the library and History alike; a failure says why.
 pub(crate) fn open_link<V: HasFlash>(view: &mut V, url: &str, cx: &mut Context<V>) {
     if let Err(e) = cx.global::<UiState>().services.shell.open_url(url) {
@@ -534,23 +567,42 @@ impl Render for HistoryWindow {
                 let mut bar = div().flex().justify_end().gap(space::S1);
                 if let Some(path) = r.path.clone().filter(|_| !r.missing) {
                     let copy = path.clone();
-                    bar = bar
-                        .child(widgets::overlay_button(
-                            &group,
-                            SharedString::from(format!("g-copy-{id}")),
-                            IconName::Copy,
-                            copy_label(&path),
-                            cx.listener(move |this, _, _, cx| copy_capture(this, copy.clone(), cx)),
-                            cx,
-                        ))
-                        .child(widgets::overlay_button(
-                            &group,
-                            SharedString::from(format!("g-folder-{id}")),
-                            IconName::FolderOpen,
-                            "Show in folder",
-                            cx.listener(move |_, _, _, cx| open_capture(path.clone(), true, cx)),
-                            cx,
-                        ));
+                    bar = bar.child(widgets::overlay_button(
+                        &group,
+                        SharedString::from(format!("g-copy-{id}")),
+                        IconName::Copy,
+                        copy_label(&path),
+                        cx.listener(move |this, _, _, cx| copy_capture(this, copy.clone(), cx)),
+                        cx,
+                    ));
+                    if r.glyph == CardGlyph::Image {
+                        let (edit, pin) = (path.clone(), path.clone());
+                        bar = bar
+                            .child(widgets::overlay_button(
+                                &group,
+                                SharedString::from(format!("g-edit-{id}")),
+                                IconName::SquarePen,
+                                "Open in editor",
+                                cx.listener(move |_, _, _, cx| edit_capture(edit.clone(), cx)),
+                                cx,
+                            ))
+                            .child(widgets::overlay_button(
+                                &group,
+                                SharedString::from(format!("g-pin-{id}")),
+                                IconName::Pin,
+                                "Pin to screen",
+                                cx.listener(move |_, _, _, cx| pin_capture(pin.clone(), cx)),
+                                cx,
+                            ));
+                    }
+                    bar = bar.child(widgets::overlay_button(
+                        &group,
+                        SharedString::from(format!("g-folder-{id}")),
+                        IconName::FolderOpen,
+                        "Show in folder",
+                        cx.listener(move |_, _, _, cx| open_capture(path.clone(), true, cx)),
+                        cx,
+                    ));
                 }
                 // As on the library's cards: an upload copies its link, the short one when there is one.
                 if let Some(url) = r.short_url.clone().or_else(|| r.url.clone()) {
@@ -701,6 +753,26 @@ impl Render for HistoryWindow {
                     );
                 // A file that is gone keeps only what still works: its link, tags and removal.
                 if let Some(path) = r.path.clone().filter(|_| !r.missing) {
+                    if r.glyph == CardGlyph::Image {
+                        let (edit, pin) = (path.clone(), path.clone());
+                        hover_actions = hover_actions
+                            .child(icon_button(
+                                format!("edit-{id}"),
+                                IconName::SquarePen,
+                                "Open in editor",
+                                false,
+                                cx.listener(move |_, _, _, cx| edit_capture(edit.clone(), cx)),
+                                cx,
+                            ))
+                            .child(icon_button(
+                                format!("pin-{id}"),
+                                IconName::Pin,
+                                "Pin to screen",
+                                false,
+                                cx.listener(move |_, _, _, cx| pin_capture(pin.clone(), cx)),
+                                cx,
+                            ));
+                    }
                     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path);
                     hover_actions = hover_actions
                         .child(icon_button(

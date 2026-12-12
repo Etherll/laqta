@@ -9,8 +9,8 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, Root};
+use laqta_domain::Action;
 use laqta_domain::hotkey::KeyChord;
-use laqta_domain::{Action, Bitmap};
 
 use crate::assets::IconName;
 use crate::chrome;
@@ -180,34 +180,10 @@ impl MainWindow {
         Flash::show(self, text, cx);
     }
 
-    /// Reads and decodes an image file off the UI thread, then hands it to `then`.
-    fn with_image(
-        &mut self,
-        path: std::path::PathBuf,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Bitmap, &mut Context<Self>) + 'static,
-    ) {
-        let services = &cx.global::<UiState>().services;
-        let (app, spawner) = (services.app.clone(), services.spawner.clone());
-        let task = cx.background_spawn(async move {
-            let decoded = app.decode_file(path.clone()).await;
-            let there = crate::runtime::blocking(&spawner, move || Ok(path.try_exists().unwrap_or(true))).await.unwrap_or(true);
-            (decoded, there)
-        });
-        cx.spawn(async move |this, cx| {
-            let (image, there) = task.await;
-            let _ = this.update(cx, |this, cx| match image {
-                Ok(image) => then(this, image, cx),
-                Err(error) => Flash::fail(this, crate::presenters::notice::open_image_failure(&error, there), cx),
-            });
-        })
-        .detach();
-    }
-
     /// Recognises the text in a library image and shows it beside the image (copied).
     fn text_item(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         self.flash("Reading the text…", cx);
-        self.with_image(path, cx, |_, image, cx| {
+        crate::history_window::with_image(path, cx, |_, image, cx| {
             let app = cx.global::<UiState>().services.app.clone();
             let work = cx.background_spawn(app.recognize_text(image.clone()));
             cx.spawn(async move |this, cx| {
@@ -786,13 +762,7 @@ impl MainWindow {
                         SharedString::from(format!("lib-edit-{}", c.id)),
                         IconName::SquarePen,
                         "Open in editor",
-                        // Read as Pin and Copy text read it, so a file that won't open says so here.
-                        cx.listener(move |this, _, _, cx| {
-                            let path = edit.clone();
-                            this.with_image(edit.clone(), cx, move |_, image, cx| {
-                                crate::editor_window::open(Some(image), None, Some(path), cx)
-                            })
-                        }),
+                        cx.listener(move |_, _, _, cx| crate::history_window::edit_capture(edit.clone(), cx)),
                         cx,
                     ))
                     .child(widgets::overlay_button(
@@ -808,9 +778,7 @@ impl MainWindow {
                         SharedString::from(format!("lib-pin-{}", c.id)),
                         IconName::Pin,
                         "Pin to screen",
-                        cx.listener(move |this, _, _, cx| {
-                            this.with_image(pin.clone(), cx, |_, image, cx| crate::pin_window::pin(image, cx))
-                        }),
+                        cx.listener(move |_, _, _, cx| crate::history_window::pin_capture(pin.clone(), cx)),
                         cx,
                     ));
             }
