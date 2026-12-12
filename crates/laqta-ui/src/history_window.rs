@@ -844,8 +844,17 @@ impl Render for HistoryWindow {
                 cx.propagate();
             }
         });
+        // An Escape with the tags field unfocused (a click elsewhere, a failed save) still cancels
+        // the edit first, rather than closing the window with the typed tags.
+        let escape_key = cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            if ev.keystroke.key == "escape" && this.editing_tags.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+            }
+        });
         widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
             .on_action(escape)
+            .on_key_down(escape_key)
             .child(crate::chrome::TitleBar::new().flat())
             .child(header)
             .child(div().id("history-scroll").flex_1().overflow_y_scrollbar().child(div().px(space::S8).pb(space::S6).child(body)))
