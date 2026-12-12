@@ -40,6 +40,9 @@ pub fn summary(settings: &Settings, home: Option<&Path>) -> String {
         (AfterCaptureTasks::SHOW_QUICK_TASK_MENU, "show the quick task menu"),
     ];
     steps.extend(named.iter().filter(|(f, _)| flags.contains(*f)).map(|(_, s)| s.to_string()));
+    if flags.contains(AfterCaptureTasks::SHOW_BEFORE_UPLOAD_WINDOW) {
+        steps.push("ask before uploading".to_string());
+    }
     if flags.contains(AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST) {
         steps.push(if d.after_upload.contains(AfterUploadTasks::COPY_URL_TO_CLIPBOARD) {
             "upload and copy the link".to_string()
@@ -85,6 +88,15 @@ mod tests {
         s.defaults.after_capture =
             AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::ADD_IMAGE_EFFECTS | AfterCaptureTasks::DELETE_FILE;
         assert_eq!(summary(&s, None), "Save to /p/Laqta · apply effects · delete the file");
+    }
+
+    #[test]
+    fn each_step_the_settings_offer_shows_on_its_own() {
+        for option in super::super::settings::after_capture_options() {
+            let mut s = Settings::default_for("/p".into());
+            s.defaults.after_capture = option.flag;
+            assert_ne!(summary(&s, None), "Nothing runs after a capture", "{} is left out", option.label);
+        }
     }
 
     #[test]
