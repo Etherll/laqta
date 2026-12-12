@@ -259,7 +259,7 @@ pub(crate) fn open_capture<V: HasFlash>(path: PathBuf, reveal: bool, cx: &mut Co
         let there = there.await.unwrap_or(true);
         let _ = this.update(cx, |this, cx| {
             let opened = match (there, reveal) {
-                (false, _) => Err("File not found".to_owned()),
+                (false, _) => Err("It may have been moved or deleted.".to_owned()),
                 (true, true) => shell.reveal(&path).map_err(|e| e.to_string()),
                 (true, false) => shell.open_path(&path).map_err(|e| e.to_string()),
             };
@@ -874,7 +874,7 @@ mod tests {
         view.update(cx, |_, cx| open_capture(dir.path().join("gone.png"), false, cx));
         cx.run_until_parked();
         let shown = view.read_with(cx, |this, _| this.flash.current().cloned()).unwrap();
-        assert_eq!((shown.title.as_str(), shown.reason.as_deref()), ("Couldn't open gone.png", Some("File not found")));
+        assert_eq!((shown.title.as_str(), shown.reason.as_deref()), ("Couldn't open gone.png", Some("It may have been moved or deleted.")));
         assert!(shown.error);
     }
 
