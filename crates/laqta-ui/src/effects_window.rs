@@ -992,7 +992,11 @@ impl EffectsWindow {
             .child(
                 Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted_foreground)).cleanable(true),
             );
-        body = if shown == 0 { body.child(widgets::muted("No effects match your search.", cx).py(space::S4)) } else { body.child(grid) };
+        body = if shown == 0 {
+            body.child(widgets::empty_state(IconName::Search, "Nothing matches", "Try another name, like “blur” or “border”.", cx))
+        } else {
+            body.child(grid)
+        };
         body
     }
 
