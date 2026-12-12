@@ -829,12 +829,8 @@ impl SettingsWindow {
         let hits = search(index, &self.query);
         let heading = summary(hits.len(), &self.query);
         if hits.is_empty() {
-            let body = widgets::empty_state(
-                IconName::Search,
-                "Nothing here by that name",
-                "Try another word, like “sound”, “format” or “upload”.",
-                cx,
-            );
+            let body =
+                widgets::empty_state(IconName::Search, "Nothing matches", "Try another word, like “sound”, “format” or “upload”.", cx);
             return (heading, div().child(body));
         }
         let t = cx.theme();
