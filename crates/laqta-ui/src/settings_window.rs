@@ -1988,7 +1988,7 @@ impl SettingsWindow {
                 widgets::section("While recording", cx)
                     .child(self.sw(
                         "rec-cursor",
-                        "Show the cursor in videos",
+                        "Show the cursor in recordings",
                         Some("Screenshots have their own setting under Capture."),
                         |s| s.defaults.recording.show_cursor,
                         rec(|r, c| r.show_cursor = c),
@@ -3244,7 +3244,7 @@ impl SettingsWindow {
                     .child(self.sw(
                         "cursor",
                         "Show the cursor in screenshots",
-                        Some("Also covers scrolling capture. Videos have their own setting under Recording."),
+                        Some("Also covers scrolling capture. Recordings have their own setting under Recording."),
                         |s| s.defaults.capture.show_cursor,
                         |this, v| this.draft.defaults.capture.show_cursor = v,
                         cx,
