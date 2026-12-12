@@ -36,6 +36,7 @@ pub(crate) fn open(images_only: bool, cx: &mut App) {
         ..Default::default()
     };
     match cx.open_window(options, |window, cx| {
+        crate::runtime::dismiss_on_escape(window, cx);
         let view = cx.new(|cx| HistoryWindow::new(images_only, window, cx));
         let focus = view.read(cx).focus.clone();
         let root = cx.new(|cx| Root::new(view, window, cx));
@@ -452,14 +453,6 @@ impl Render for HistoryWindow {
             body = body.child(
                 widgets::card(cx)
                     .id("tags-editor")
-                    // Escape in the tags field cancels the edit.
-                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.editing_tags = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }))
                     .flex()
                     .items_center()
                     .gap(space::S3)
@@ -810,7 +803,22 @@ impl Render for HistoryWindow {
                 .child(next)
         });
 
+        // A text field hands on an Escape it has no use for. Here it cancels the tag edit, or empties
+        // a search with text as in Settings; only an Escape with neither closes the window.
+        let escape = cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+            if this.editing_tags.take().is_some() {
+                cx.notify();
+            } else if !this.search.read(cx).value().is_empty() && gpui::Focusable::focus_handle(this.search.read(cx), cx).is_focused(window)
+            {
+                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                this.page = 0;
+                this.reload(cx);
+            } else {
+                cx.propagate();
+            }
+        });
         widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window), &self.focus)
+            .on_action(escape)
             .child(crate::chrome::TitleBar::new().flat())
             .child(header)
             .child(div().id("history-scroll").flex_1().overflow_y_scrollbar().child(div().px(space::S8).pb(space::S6).child(body)))
