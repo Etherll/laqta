@@ -336,7 +336,7 @@ pub fn transcode_gif_args(spec: &TranscodeSpec, input: &Path, palette: &Path, ou
 }
 
 fn gif_prefilter(spec: &TranscodeSpec) -> String {
-    let scale_part = spec.width.map(|w| format!("{},", scale(w))).unwrap_or_default();
+    let scale_part = spec.width.map(|w| format!("{},", gif_fit(w))).unwrap_or_default();
     format!("{scale_part}fps={}", spec.fps.unwrap_or(15))
 }
 
@@ -1239,12 +1239,17 @@ fn animation_transcode(a: &mut Argv, codec: VideoCodec, spec: &TranscodeSpec) {
 /// One palette for the whole clip in a single graph. The `split` buffers every frame, so the
 /// `Media` adapter runs GIFs as two runs instead (`transcode_palette_args`, `palette_args`).
 fn gif_filter(width: Option<u32>, fps: u32) -> String {
-    let scale_part = width.map(|w| format!("{},", scale(w))).unwrap_or_default();
+    let scale_part = width.map(|w| format!("{},", gif_fit(w))).unwrap_or_default();
     format!("{scale_part}fps={fps},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5")
 }
 
 fn scale(width: u32) -> String {
     format!("scale={width}:-2")
+}
+
+/// A GIF's width as a GIF recording's: at most `width`, never enlarged, with Lanczos for sharp text.
+fn gif_fit(width: u32) -> String {
+    format!("scale='min(iw,{width})':-2:flags=lanczos")
 }
 
 fn seconds(value: f64) -> String {
@@ -2142,7 +2147,7 @@ mod tests {
             &args,
             &[
                 "-filter_complex",
-                "scale=480:-2,fps=10,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5",
+                "scale='min(iw,480)':-2:flags=lanczos,fps=10,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5",
                 "-an",
                 "/out.gif"
             ]
@@ -2161,12 +2166,35 @@ mod tests {
         };
         let palette = transcode_palette_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"));
         assert!(
-            seq(&palette, &["-ss", "1.500", "-t", "3.000", "-i", "/in.mp4", "-vf", "scale=480:-2,fps=10,palettegen=stats_mode=diff"]),
+            seq(
+                &palette,
+                &[
+                    "-ss",
+                    "1.500",
+                    "-t",
+                    "3.000",
+                    "-i",
+                    "/in.mp4",
+                    "-vf",
+                    "scale='min(iw,480)':-2:flags=lanczos,fps=10,palettegen=stats_mode=diff"
+                ]
+            ),
             "{palette:?}"
         );
         let gif = transcode_gif_args(&spec, Path::new("/in.mp4"), Path::new("/p.png"), Path::new("/out.gif"));
         assert!(seq(&gif, &["-ss", "1.500", "-i", "/in.mp4", "-i", "/p.png"]), "{gif:?}");
-        assert!(seq(&gif, &["[0:v]scale=480:-2,fps=10[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5", "-an", "-t", "3.000"]), "{gif:?}");
+        assert!(
+            seq(
+                &gif,
+                &[
+                    "[0:v]scale='min(iw,480)':-2:flags=lanczos,fps=10[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5",
+                    "-an",
+                    "-t",
+                    "3.000"
+                ]
+            ),
+            "{gif:?}"
+        );
         assert_eq!(gif.last().map(String::as_str), Some("/out.gif"));
     }
 
