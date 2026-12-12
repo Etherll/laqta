@@ -495,6 +495,18 @@ impl MainWindow {
                                 cx,
                             ))
                         })
+                        // The recording bar may be hidden or on another screen; this row can stop it too.
+                        .when(r.recording.is_some(), |d| {
+                            let app = cx.global::<UiState>().services.app.clone();
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-stop-recording-{i}")),
+                                IconName::CircleStop,
+                                "Stop recording",
+                                false,
+                                move |_, _, _| app.recording_stop(),
+                                cx,
+                            ))
+                        })
                         .when(settled(r.status), |d| {
                             // A failed or stopped task stays until it is dismissed, so its reason can be read.
                             let (tasks, id) = (self.tasks.clone(), r.id);
