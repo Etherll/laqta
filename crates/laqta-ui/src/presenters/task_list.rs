@@ -21,6 +21,8 @@ pub struct TaskRow {
     pub error: Option<String>,
     /// Its upload is being sent.
     pub uploading: bool,
+    /// A recording that can still be stopped, with its length so far in seconds.
+    pub recording: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,6 +137,7 @@ impl TaskList {
                         url: None,
                         error: None,
                         uploading: false,
+                        recording: None,
                     },
                 );
                 self.rows.truncate(MAX_ROWS);
@@ -199,26 +202,36 @@ impl TaskList {
                 row.title = "Recording".into();
                 row.status = TaskStatus::Preparing;
                 row.detail = format!("Starting in {seconds_left}");
+                row.recording = Some(0);
             }
+            // The title says it records, so the detail is the clock, as on the recording bar.
             TaskEvent::RecordingStarted { .. } | TaskEvent::RecordingResumed { .. } => {
+                let elapsed = row.recording.unwrap_or(0);
                 row.title = "Recording".into();
                 row.status = TaskStatus::Working;
-                row.detail = "Recording".into();
+                row.detail = clock(elapsed);
+                row.recording = Some(elapsed);
             }
             TaskEvent::RecordingTick { elapsed_secs, .. } => {
                 row.status = TaskStatus::Working;
-                row.detail = format!("Recording {}", clock(*elapsed_secs));
+                row.detail = clock(*elapsed_secs);
+                row.recording = Some(*elapsed_secs);
             }
-            TaskEvent::RecordingPaused { .. } => row.detail = "Paused".into(),
-            // The row keeps its "Recording" state until the file is done; the recording bar shows the wait.
-            TaskEvent::RecordingFinishing { .. } => {}
+            TaskEvent::RecordingPaused { .. } => row.detail = format!("Paused · {}", clock(row.recording.unwrap_or(0))),
+            // Still working until the file is done, but nothing is recorded or left to stop.
+            TaskEvent::RecordingFinishing { .. } => {
+                row.detail = "Saving…".into();
+                row.recording = None;
+            }
             TaskEvent::RecordingStopped { path, .. } => {
+                row.recording = None;
                 row.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 row.path = Some(path.clone());
                 row.status = TaskStatus::Completed;
                 row.detail = "Recorded".into();
             }
             TaskEvent::RecordingFailed { error, partial, .. } => {
+                row.recording = None;
                 if row.title == NEW_ROW_TITLE {
                     row.title = "Recording".into();
                 }
@@ -408,6 +421,7 @@ mod tests {
             area: laqta_domain::geometry::PhysRect { x: 0, y: 0, width: 10, height: 10 },
         });
         assert_eq!(list.rows()[0].status, TaskStatus::Preparing);
+        assert_eq!(list.rows()[0].recording, Some(0), "a countdown can be stopped");
         list.apply(&TaskEvent::RecordingStarted {
             id,
             area: laqta_domain::geometry::PhysRect::default(),
@@ -415,13 +429,20 @@ mod tests {
             hide_bar_in_video: false,
         });
         list.apply(&TaskEvent::RecordingTick { id, elapsed_secs: 65 });
-        assert_eq!((list.rows()[0].status, list.rows()[0].detail.as_str()), (TaskStatus::Working, "Recording 1:05"));
+        assert_eq!(
+            (list.rows()[0].status, list.rows()[0].title.as_str(), list.rows()[0].detail.as_str()),
+            (TaskStatus::Working, "Recording", "1:05")
+        );
         assert!(list.is_running());
+        list.apply(&TaskEvent::RecordingPaused { id });
+        assert_eq!(list.rows()[0].detail, "Paused · 1:05", "a pause keeps the clock, as the bar does");
+        list.apply(&TaskEvent::RecordingResumed { id });
+        assert_eq!((list.rows()[0].detail.as_str(), list.rows()[0].recording), ("1:05", Some(65)));
         list.apply(&TaskEvent::RecordingFinishing { id });
         assert_eq!(
-            (list.rows()[0].status, list.rows()[0].detail.as_str()),
-            (TaskStatus::Working, "Recording 1:05"),
-            "finishing leaves the row as it is"
+            (list.rows()[0].status, list.rows()[0].detail.as_str(), list.rows()[0].recording),
+            (TaskStatus::Working, "Saving…", None),
+            "the file is still being made, as the bar says, and there is nothing left to stop"
         );
         list.apply(&TaskEvent::RecordingStopped { id, path: "/v/a.gif".into() });
         assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Completed, "a.gif"));
@@ -436,7 +457,7 @@ mod tests {
         let error = AppError::Unsupported("no active window".into());
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(2), error, partial: Some("/v/p.mkv".into()) });
         let row = &list.rows()[0];
-        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!((row.status, row.recording), (TaskStatus::Failed, None));
         assert_eq!(row.detail, "No active window");
         assert_eq!(row.path.as_deref(), Some(std::path::Path::new("/v/p.mkv")));
         assert!(!list.is_running());
