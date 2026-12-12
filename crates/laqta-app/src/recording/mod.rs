@@ -254,7 +254,7 @@ impl App {
             return Ok(None);
         };
         for seconds_left in (1..=ts.recording.countdown_secs).rev() {
-            self.emit(TaskEvent::RecordingCountdown { id, seconds_left, area: rect });
+            self.emit(TaskEvent::RecordingCountdown { id, seconds_left, area: rect, codec });
             self.ports.clock.sleep(SECOND).await;
             if stop_requested(&mut commands) {
                 return Ok(None);
@@ -267,6 +267,7 @@ impl App {
             area: rect,
             show_border: ts.recording.show_border,
             hide_bar_in_video: ts.recording.hide_bar_in_video,
+            codec,
         });
         // The output is prepared before the stream opens, so no error path below drops an open stream.
         let dir = self.settings.get().screenshots_dir_for(&ts);
@@ -340,6 +341,7 @@ impl App {
                     area: part,
                     show_border: ts.recording.show_border,
                     hide_bar_in_video: ts.recording.hide_bar_in_video,
+                    codec,
                 });
                 part
             }

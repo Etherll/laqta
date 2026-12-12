@@ -11,6 +11,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use crate::theme::{radius, text};
 use crate::widgets::{self, Pill};
 use laqta_domain::geometry::PhysRect;
+use laqta_domain::record::VideoCodec;
 use laqta_ports::TaskEvent;
 
 use crate::runtime::UiState;
@@ -54,6 +55,8 @@ struct Bar {
     excluded: bool,
     /// Where the bar was meant to open (not on Wayland), until its first render checked it.
     wanted_y: Option<gpui::Pixels>,
+    /// What it records to: an animation names its format where a video says REC.
+    codec: VideoCodec,
 }
 
 struct Countdown {
@@ -189,7 +192,9 @@ pub(crate) fn resync(cx: &mut App) {
 pub(crate) fn on_event(event: &TaskEvent, cx: &mut App) {
     match event {
         TaskEvent::RecordingCountdown { seconds_left, area, .. } => countdown(*seconds_left, *area, cx),
-        TaskEvent::RecordingStarted { area, show_border, hide_bar_in_video, .. } => start(*area, *show_border, *hide_bar_in_video, cx),
+        TaskEvent::RecordingStarted { area, show_border, hide_bar_in_video, codec, .. } => {
+            start(*area, *show_border, *hide_bar_in_video, *codec, cx)
+        }
         TaskEvent::RecordingFinishing { .. } => update(cx, |b| b.saving = true),
         TaskEvent::RecordingTick { elapsed_secs, .. } => update(cx, |b| b.elapsed = *elapsed_secs),
         TaskEvent::RecordingPaused { .. } => update(cx, |b| b.paused = true),
@@ -268,7 +273,7 @@ pub(crate) fn open_scale(cx: &mut App) -> f32 {
 }
 
 /// `border` and `hide_in_video` are the started task's own settings (a workflow can override the defaults).
-fn start(area: PhysRect, border: bool, hide_in_video: bool, cx: &mut App) {
+fn start(area: PhysRect, border: bool, hide_in_video: bool, codec: VideoCodec, cx: &mut App) {
     // A second start for the same recording (its area was clipped to one monitor) replaces the bar
     // and border, so every window this recording opened is closed first. Its clock and pause carry over.
     let (elapsed, paused) = current_bar(cx).map_or((0, false), |b| (b.elapsed, b.paused));
@@ -287,6 +292,7 @@ fn start(area: PhysRect, border: bool, hide_in_video: bool, cx: &mut App) {
         hide_in_video,
         excluded: (cx.global::<UiState>().services.excludes_from_capture)(),
         wanted_y: None,
+        codec,
     };
     open_bar(bar, cx);
 }
@@ -593,7 +599,7 @@ impl Render for Bar {
         } else if paused {
             (x.warning, "Paused")
         } else {
-            (t.danger, "REC")
+            (t.danger, crate::presenters::task_list::animation_name(self.codec).unwrap_or("REC"))
         };
         let saving = self.saving;
         div()

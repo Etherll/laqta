@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use laqta_domain::record::VideoCodec;
 use laqta_ports::{AppError, TaskEvent, TaskId, TaskStatus};
 
 /// Rows kept in the main window's task list.
@@ -70,6 +71,21 @@ fn is_status_word(detail: &str) -> bool {
 pub fn clock(secs: u32) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The format of an animated recording, as its bar and row name it: none for a video.
+pub fn animation_name(codec: VideoCodec) -> Option<&'static str> {
+    match codec {
+        VideoCodec::Gif => Some("GIF"),
+        VideoCodec::WebP => Some("WebP"),
+        VideoCodec::Apng => Some("APNG"),
+        _ => None,
+    }
+}
+
+/// A recording row's title: what it records, so a GIF and a video started by neighbouring shortcuts are told apart.
+fn recording_title(codec: VideoCodec) -> String {
+    format!("{} recording", animation_name(codec).unwrap_or("Video"))
 }
 
 /// How a status reads at a glance: the view picks a colour per tone and always shows the label too.
@@ -202,8 +218,8 @@ impl TaskList {
                 row.url = Some(url.clone());
             }
             TaskEvent::Shortened { url, .. } => row.url = Some(url.clone()),
-            TaskEvent::RecordingCountdown { seconds_left, .. } => {
-                row.title = "Recording".into();
+            TaskEvent::RecordingCountdown { seconds_left, codec, .. } => {
+                row.title = recording_title(*codec);
                 row.status = TaskStatus::Preparing;
                 row.detail = format!("Starting in {seconds_left}");
                 row.recording = Some(0);
@@ -211,7 +227,9 @@ impl TaskList {
             // The title says it records, so the detail is the clock, as on the recording bar.
             TaskEvent::RecordingStarted { .. } | TaskEvent::RecordingResumed { .. } => {
                 let elapsed = row.recording.unwrap_or(0);
-                row.title = "Recording".into();
+                if let TaskEvent::RecordingStarted { codec, .. } = event {
+                    row.title = recording_title(*codec);
+                }
                 row.status = TaskStatus::Working;
                 row.detail = clock(elapsed);
                 row.recording = Some(elapsed);
@@ -423,6 +441,7 @@ mod tests {
             id,
             seconds_left: 2,
             area: laqta_domain::geometry::PhysRect { x: 0, y: 0, width: 10, height: 10 },
+            codec: VideoCodec::Gif,
         });
         assert_eq!(list.rows()[0].status, TaskStatus::Preparing);
         assert_eq!(list.rows()[0].recording, Some(0), "a countdown can be stopped");
@@ -431,11 +450,13 @@ mod tests {
             area: laqta_domain::geometry::PhysRect::default(),
             show_border: true,
             hide_bar_in_video: false,
+            codec: VideoCodec::Gif,
         });
         list.apply(&TaskEvent::RecordingTick { id, elapsed_secs: 65 });
         assert_eq!(
             (list.rows()[0].status, list.rows()[0].title.as_str(), list.rows()[0].detail.as_str()),
-            (TaskStatus::Working, "Recording", "1:05")
+            (TaskStatus::Working, "GIF recording", "1:05"),
+            "named by what it records"
         );
         assert!(list.is_running());
         list.apply(&TaskEvent::RecordingPaused { id });
@@ -458,9 +479,14 @@ mod tests {
         let mut list = TaskList::default();
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(9), error: AppError::Cancelled, partial: None });
         assert!(list.rows().is_empty(), "cancelled while its area was drawn: nothing to list");
-        list.apply(&TaskEvent::RecordingCountdown { id: TaskId(1), seconds_left: 3, area: laqta_domain::geometry::PhysRect::default() });
+        list.apply(&TaskEvent::RecordingCountdown {
+            id: TaskId(1),
+            seconds_left: 3,
+            area: laqta_domain::geometry::PhysRect::default(),
+            codec: VideoCodec::X264,
+        });
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(1), error: AppError::Cancelled, partial: None });
-        assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Stopped, "Recording"));
+        assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Stopped, "Video recording"));
         let error = AppError::Unsupported("no active window".into());
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(2), error, partial: Some("/v/p.mkv".into()) });
         let row = &list.rows()[0];

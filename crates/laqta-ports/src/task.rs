@@ -206,6 +206,8 @@ pub enum TaskEvent {
         seconds_left: u32,
         /// The area about to be recorded, so the countdown shows on its monitor.
         area: laqta_domain::geometry::PhysRect,
+        /// What it records to: a video codec, or the GIF, WebP or APNG one of an animation.
+        codec: laqta_domain::record::VideoCodec,
     },
     /// The recording is under way: the countdown is over and its window can go. It comes before the stream opens,
     /// so a start that fails after it ends in `RecordingFailed`. When the stream records only the part of the area
@@ -217,6 +219,8 @@ pub enum TaskEvent {
         show_border: bool,
         /// Whether to show no bar where it would be in the video; the started task's own setting too.
         hide_bar_in_video: bool,
+        /// What it records to, as in `RecordingCountdown`.
+        codec: laqta_domain::record::VideoCodec,
     },
     RecordingPaused {
         id: TaskId,
