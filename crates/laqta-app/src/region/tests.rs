@@ -22,7 +22,7 @@ use laqta_ports::fakes::{
 };
 use laqta_ports::{AppError, BoxFuture, HostInfo, HoverSource, Ocr, OcrLine, OcrResult, PortError, RegionView, TextLayer};
 
-use super::{Selection, crop_frames, pick, pick_color, pixel_at, pixel_in_frames, read_text, select, view};
+use super::{Selection, crop_frames, pick, pick_color, pick_to_record, pixel_at, pixel_in_frames, read_text, select, view};
 use crate::dispatcher::Ports;
 
 /// The left monitor's pixel as the frame holds it (BGRA), and as the composed image holds it (RGBA).
@@ -1288,6 +1288,29 @@ fn closing_the_text_while_it_reads_and_reading_again_waits_for_that_read() {
         second.send(Ok(OcrResult { lines: vec![text_line("new")] })).unwrap();
         assert!(step(session.as_mut()).is_none());
         assert_eq!(shown_text(&rig.overlay), Some(("new".to_owned(), true)));
+    });
+}
+
+#[test]
+fn an_area_to_record_is_named_in_every_view_and_others_are_not() {
+    in_pool(|| {
+        let overlay = Arc::new(FakeOverlay::default());
+        let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
+        let opts = options();
+        let mut session = pin!(pick_to_record(&ports, two_frames(), &opts));
+        assert!(step(session.as_mut()).is_none());
+        assert!(overlay.shown.lock().unwrap().as_ref().unwrap().1.records);
+        overlay.send(RegionInput::PointerMove { x: 3, y: 2 });
+        assert!(step(session.as_mut()).is_none());
+        assert!(overlay.last_view().unwrap().records, "a later view still says it records");
+        drag(&overlay, (5, 1), (6, 2));
+        assert!(step(session.as_mut()).expect("the drag confirms").is_ok());
+
+        let overlay = Arc::new(FakeOverlay::default());
+        let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
+        let mut session = pin!(pick(&ports, two_frames(), &opts));
+        assert!(step(session.as_mut()).is_none());
+        assert!(!overlay.shown.lock().unwrap().as_ref().unwrap().1.records);
     });
 }
 

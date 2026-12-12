@@ -736,6 +736,8 @@ impl Render for OverlayView {
                 win_w,
                 if view.text_only {
                     "Drag over the text you want  ·  Click a window to read all of it  ·  Esc cancels"
+                } else if view.records {
+                    "Drag over the area to record, or click a window or a part of one  ·  Scroll to grow  ·  Esc cancels"
                 } else {
                     "Drag to select, or click a window or a part of one  ·  Scroll to grow  ·  Esc cancels"
                 },

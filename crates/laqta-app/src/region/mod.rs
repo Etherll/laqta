@@ -46,8 +46,16 @@ pub struct Selection {
 /// QR): the selection confirms on release, with no capture toolbar. It is one area, so the user's
 /// multi-region setting is ignored: a multi-region session waits for Enter instead of confirming.
 pub(crate) async fn pick(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
-    let options = RegionCaptureOptions { show_tools_after_select: false, show_mode_bar: false, multi_region: false, ..options.clone() };
-    select(ports, frames, &options).await
+    session(ports, frames, &picking(options), Kind::Capture).await
+}
+
+/// As `pick`, for an area to record: the overlay's hint says what the area is for.
+pub(crate) async fn pick_to_record(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
+    session(ports, frames, &picking(options), Kind::Record).await
+}
+
+fn picking(options: &RegionCaptureOptions) -> RegionCaptureOptions {
+    RegionCaptureOptions { show_tools_after_select: false, show_mode_bar: false, multi_region: false, ..options.clone() }
 }
 
 /// Shows the overlay over `frames` and runs the selection until the user confirms (`Ok`) or cancels
@@ -78,6 +86,8 @@ enum Kind {
     Point,
     /// Read the text of whatever is selected.
     Text,
+    /// Select an area to record.
+    Record,
 }
 
 /// The next thing a session acts on.
@@ -162,6 +172,7 @@ async fn session(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptio
     let mut open = Some(SessionGuard::enter(ports)?);
     let pick_point = kind == Kind::Point;
     let text_only = kind == Kind::Text;
+    let records = kind == Kind::Record;
     let bounds = bounds_of(&frames)?;
     // The overlay takes the frames, so keep each monitor's rect and primary flag for an ActiveMonitor outcome.
     let monitors: Vec<(PhysRect, bool)> = frames.iter().map(|f| (frame_rect(f), f.monitor.primary)).collect();
@@ -190,7 +201,7 @@ async fn session(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptio
         // The session may have ended already. A late input has nowhere to go.
         let _ = tx.unbounded_send(input);
     });
-    let first = RegionView { text_only, ..view(&state, bounds, options, pixel_in_frames(&frames, state.cursor())) };
+    let first = RegionView { text_only, records, ..view(&state, bounds, options, pixel_in_frames(&frames, state.cursor())) };
     ports.overlay.show(frames, first, on_input)?;
 
     // The session hands the composed desktop over for the region analysis once it has it.
@@ -234,7 +245,7 @@ async fn session(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptio
             let pixel = pixel_at(&composed, bounds, state.cursor());
             // The text sits on the settled selection's pixels, so it hides while a gesture moves them.
             let text = if state.in_gesture() { None } else { text.clone() };
-            ports.overlay.update(RegionView { selection_image, text, text_only, ..view(state, bounds, options, pixel) });
+            ports.overlay.update(RegionView { selection_image, text, text_only, records, ..view(state, bounds, options, pixel) });
         };
         loop {
             let input = match next(&mut inputs, reading.as_mut()).await {
@@ -453,6 +464,7 @@ pub(crate) fn view(state: &RegionState, bounds: PhysRect, options: &RegionCaptur
         pick_point: state.picks_point(),
         text: None,
         text_only: false,
+        records: false,
     }
 }
 
