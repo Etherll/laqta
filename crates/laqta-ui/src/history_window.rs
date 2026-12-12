@@ -605,7 +605,7 @@ impl Render for HistoryWindow {
                 let id = r.id;
                 let gone = r.missing.then(|| "File not found".to_owned());
                 let meta: Vec<String> =
-                    gone.into_iter().chain([r.when.clone(), r.size.clone(), r.dimensions.clone()]).filter(|s| !s.is_empty()).collect();
+                    gone.into_iter().chain([r.when.clone(), r.dimensions.clone(), r.size.clone()]).filter(|s| !s.is_empty()).collect();
                 let group = SharedString::from(format!("row-{id}"));
                 // Copy, Copy link and Open stay visible; the icon actions appear while the row is hovered.
                 let mut hover_actions = div()
