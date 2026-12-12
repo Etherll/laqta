@@ -135,19 +135,24 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
         name: row.title,
         when: relative_when(item.time, now),
         meta,
-        glyph: match item.kind {
-            HistoryKind::Image => CardGlyph::Image,
-            HistoryKind::Text => CardGlyph::Text,
-            HistoryKind::File if is_video(&item.file_name) => CardGlyph::Video,
-            HistoryKind::File => CardGlyph::File,
-            HistoryKind::Url => CardGlyph::Link,
-        },
+        glyph: row.glyph,
         path: row.path,
         url: row.url,
         short_url: row.short_url,
         thumbnail: row.thumbnail,
         is_image: item.kind == HistoryKind::Image,
         missing: false,
+    }
+}
+
+/// What stands for `item` when it has no thumbnail.
+pub fn glyph(item: &HistoryItem) -> CardGlyph {
+    match item.kind {
+        HistoryKind::Image => CardGlyph::Image,
+        HistoryKind::Text => CardGlyph::Text,
+        HistoryKind::File if is_video(&item.file_name) => CardGlyph::Video,
+        HistoryKind::File => CardGlyph::File,
+        HistoryKind::Url => CardGlyph::Link,
     }
 }
 

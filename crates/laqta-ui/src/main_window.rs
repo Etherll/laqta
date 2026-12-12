@@ -478,7 +478,7 @@ fn library_surface(cx: &App) -> gpui::Hsla {
 }
 
 /// The icon for an item with no thumbnail.
-fn glyph_icon(g: CardGlyph) -> IconName {
+pub(crate) fn glyph_icon(g: CardGlyph) -> IconName {
     match g {
         CardGlyph::Image => IconName::Image,
         CardGlyph::Text => IconName::Type,

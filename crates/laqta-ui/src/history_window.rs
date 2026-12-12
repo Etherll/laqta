@@ -504,7 +504,7 @@ impl Render for HistoryWindow {
             match image {
                 _ if row.missing => frame.child(widgets::icon(IconName::TriangleAlert, t.warning)),
                 Some(image) => frame.child(img(image).size_full().rounded(r).object_fit(gpui::ObjectFit::Cover)),
-                None => frame.child(div().text_size(text::CAPTION).text_color(t.muted_foreground).child(row.kind)),
+                None => frame.child(widgets::icon(crate::main_window::glyph_icon(row.glyph), t.muted_foreground)),
             }
         };
 

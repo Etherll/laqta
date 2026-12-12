@@ -13,7 +13,8 @@ pub struct HistoryRow {
     pub when: String,
     pub size: String,
     pub dimensions: String,
-    pub kind: &'static str,
+    /// What the tile shows when there is no thumbnail.
+    pub glyph: super::library::CardGlyph,
     pub path: Option<PathBuf>,
     pub url: Option<String>,
     /// The shortened link, when the upload was shortened.
@@ -35,15 +36,6 @@ pub fn format_size(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
-pub fn kind_label(kind: &HistoryKind) -> &'static str {
-    match kind {
-        HistoryKind::Image => "Image",
-        HistoryKind::Text => "Text",
-        HistoryKind::File => "File",
-        HistoryKind::Url => "URL",
-    }
-}
-
 pub fn row(item: &HistoryItem) -> HistoryRow {
     let t = item.time;
     HistoryRow {
@@ -55,7 +47,7 @@ pub fn row(item: &HistoryItem) -> HistoryRow {
             (Some(w), Some(h)) => format!("{w}×{h}"),
             _ => String::new(),
         },
-        kind: if item.kind == HistoryKind::File && super::library::is_video(&item.file_name) { "Video" } else { kind_label(&item.kind) },
+        glyph: super::library::glyph(item),
         path: item.path.clone(),
         url: item.url.clone(),
         short_url: item.short_url.clone(),
@@ -134,6 +126,7 @@ pub fn page_query(text: &str, images_only: bool, page: u32) -> HistoryQuery {
 
 #[cfg(test)]
 mod tests {
+    use super::super::library::CardGlyph;
     use super::*;
 
     #[test]
@@ -180,8 +173,8 @@ mod tests {
             thumbnail_path: None,
             tags: vec![],
         };
-        assert_eq!(row(&item).kind, "Video");
-        assert_eq!(row(&HistoryItem { file_name: "notes.zip".into(), ..item }).kind, "File");
+        assert_eq!(row(&item).glyph, CardGlyph::Video);
+        assert_eq!(row(&HistoryItem { file_name: "notes.zip".into(), ..item }).glyph, CardGlyph::File);
     }
 
     #[test]
