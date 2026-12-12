@@ -133,6 +133,41 @@ fn every_saved_format_gets_its_dimensions() {
     }
 }
 
+/// A recording names its picture size in its container: MP4 and MOV in a track header, which
+/// may come after the media data and after a sound track's; MKV and WebM in their Tracks.
+#[test]
+fn a_saved_recording_gets_its_dimensions() {
+    let mp4_box = |kind: &[u8], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat();
+    let tkhd = |w: u32, h: u32| mp4_box(b"tkhd", &[&[0; 4 + 20 + 52][..], &(w << 16).to_be_bytes(), &(h << 16).to_be_bytes()].concat());
+    let tracks = [mp4_box(b"trak", &tkhd(0, 0)), mp4_box(b"trak", &tkhd(300, 200))].concat();
+    let mp4 = [mp4_box(b"ftyp", b"isom\0\0\x02\0"), mp4_box(b"mdat", &[0; 32]), mp4_box(b"moov", &tracks)].concat();
+    let video = [&[0xe0, 0x87, 0xb0, 0x82, 0x01, 0x2c, 0xba, 0x81, 0xc8][..]].concat();
+    let mkv = [
+        &[0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01][..],
+        // A segment of unknown size, its info, a sound track, then the video track.
+        &[0x18, 0x53, 0x80, 0x67, 0xff, 0x15, 0x49, 0xa9, 0x66, 0x83, 1, 2, 3],
+        &[0x16, 0x54, 0xae, 0x6b, 0x90, 0xae, 0x83, 0x83, 0x81, 0x02, 0xae, 0x89],
+        &video,
+    ]
+    .concat();
+    let files = [("a.mp4", mp4.clone()), ("a.MOV", mp4.clone()), ("a.mkv", mkv.clone()), ("a.webm", mkv), ("a.mp3", mp4)];
+    let dir = tempfile::tempdir().unwrap();
+    let history = Arc::new(History::open_in_memory().unwrap());
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(date(2026, 11, 7).at(9, 0, 0, 0)));
+    let (sender, receiver) = async_broadcast::broadcast::<TaskEvent>(16);
+    for (n, (name, bytes)) in (1..).zip(&files) {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        block_on(sender.broadcast(TaskEvent::Saved { id: TaskId(n), path })).unwrap();
+    }
+    drop(sender);
+    block_on(record_task_events(Arc::clone(&history), receiver, clock, || 0));
+    for item in history.query(&HistoryQuery::default()).unwrap() {
+        let expected = if item.file_name == "a.mp3" { (None, None) } else { (Some(300), Some(200)) };
+        assert_eq!((item.width, item.height), expected, "{}", item.file_name);
+    }
+}
+
 #[test]
 fn max_items_keeps_only_the_newest_entries() {
     let dir = tempfile::tempdir().unwrap();
