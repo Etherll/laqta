@@ -169,6 +169,12 @@ impl MainWindow {
         .detach();
     }
 
+    /// Puts `text` in the library search and lists again; `set_value` sends no Change event.
+    fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+        self.reload(cx);
+    }
+
     /// Shows `text` in the library header for a moment.
     fn flash(&mut self, text: &'static str, cx: &mut Context<Self>) {
         Flash::show(self, text, cx);
@@ -606,11 +612,10 @@ impl MainWindow {
             let body = if self.tab == LibraryTab::Recent { hint.clone() } else { body.to_string() };
             return widgets::card(cx).child(widgets::empty_state(IconName::Images, title, body, cx)).into_any_element();
         }
-        let search = self.search.clone();
         if let Some(shown) = widgets::list_state(
             &state,
             "No captures yet",
-            cx.listener(move |_, _, window, cx| search.update(cx, |s, cx| s.set_value("", window, cx))),
+            cx.listener(|this, _, window, cx| this.set_search("", window, cx)),
             cx.listener(|this, _, _, cx| this.reload(cx)),
             cx,
         ) {
@@ -994,8 +999,7 @@ impl Render for MainWindow {
         // Escape in the library search with text empties it, as in History and Settings.
         let clear_search = cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
             if !this.search.read(cx).value().is_empty() && gpui::Focusable::focus_handle(this.search.read(cx), cx).is_focused(window) {
-                this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                this.reload(cx);
+                this.set_search("", window, cx);
             } else {
                 cx.propagate();
             }

@@ -199,6 +199,13 @@ impl HistoryWindow {
         cx.notify();
     }
 
+    /// Puts `text` in the search and lists from the first page; `set_value` sends no Change event.
+    fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+        self.page = 0;
+        self.reload(cx);
+    }
+
     fn save_tags(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.editing_tags.take() else { return };
         let typed = self.tags.read(cx).value().to_string();
@@ -428,11 +435,10 @@ impl Render for HistoryWindow {
             body = body.child(widgets::card(cx).child(off));
         }
         if !matches!(state, crate::presenters::library::ListState::Empty { .. } | crate::presenters::library::ListState::Rows) {
-            let search = self.search.clone();
             let shown = widgets::list_state(
                 &state,
                 "No captures yet",
-                cx.listener(move |_, _, window, cx| search.update(cx, |s, cx| s.set_value("", window, cx))),
+                cx.listener(|this, _, window, cx| this.set_search("", window, cx)),
                 cx.listener(|this, _, _, cx| {
                     this.error = None;
                     this.reload(cx);
@@ -657,11 +663,7 @@ impl Render for HistoryWindow {
                                         .hover(|s| s.bg(cx.theme().secondary_hover));
                                     chips = chips.child(widgets::clickable(
                                         chip,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.search.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
-                                            this.page = 0;
-                                            this.reload(cx);
-                                        }),
+                                        cx.listener(move |this, _, window, cx| this.set_search(&query, window, cx)),
                                         cx,
                                     ));
                                 }
@@ -831,9 +833,7 @@ impl Render for HistoryWindow {
                 cx.notify();
             } else if !this.search.read(cx).value().is_empty() && gpui::Focusable::focus_handle(this.search.read(cx), cx).is_focused(window)
             {
-                this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                this.page = 0;
-                this.reload(cx);
+                this.set_search("", window, cx);
             } else {
                 cx.propagate();
             }
