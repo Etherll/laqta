@@ -552,6 +552,21 @@ impl Render for HistoryWindow {
                             cx,
                         ));
                 }
+                // As on the library's cards: an upload copies its link, the short one when there is one.
+                if let Some(url) = r.short_url.clone().or_else(|| r.url.clone()) {
+                    let tip = if r.short_url.is_some() { "Copy short link" } else { "Copy link" };
+                    bar = bar.child(widgets::overlay_button(
+                        &group,
+                        SharedString::from(format!("g-link-{id}")),
+                        IconName::Link,
+                        tip,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            this.flash("Copied the link", cx);
+                        }),
+                        cx,
+                    ));
+                }
                 let remove = widgets::overlay_button(
                     &group,
                     SharedString::from(format!("g-del-{id}")),
