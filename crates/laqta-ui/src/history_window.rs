@@ -653,10 +653,16 @@ impl Render for HistoryWindow {
                             .child(div().truncate().text_size(text::LABEL).text_color(t.muted_foreground).child(meta.join(" · ")))
                             .when(!r.tags.is_empty(), |d| {
                                 let mut chips = div().flex().gap(space::S1).pt(px(2.));
-                                // A tag filters by itself, as typing it in the search does.
+                                // A tag filters by itself, as typing it in the search does; a tag with a
+                                // space can't be searched for, so its chip stays a label.
                                 for tag in &r.tags {
                                     let query = format!("#{tag}");
-                                    let chip = widgets::badge(query.clone(), widgets::Tone::Neutral, cx)
+                                    let chip = widgets::badge(query.clone(), widgets::Tone::Neutral, cx);
+                                    if tag.contains(char::is_whitespace) {
+                                        chips = chips.child(chip);
+                                        continue;
+                                    }
+                                    let chip = chip
                                         .id(SharedString::from(format!("tag-{id}-{tag}")))
                                         .border_1()
                                         .border_color(gpui::transparent_black())
