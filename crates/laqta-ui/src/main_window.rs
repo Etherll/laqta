@@ -781,7 +781,13 @@ impl MainWindow {
                         SharedString::from(format!("lib-edit-{}", c.id)),
                         IconName::SquarePen,
                         "Open in editor",
-                        move |_, _, cx| crate::editor_window::open_file(Some(edit.clone()), cx),
+                        // Read as Pin and Copy text read it, so a file that won't open says so here.
+                        cx.listener(move |this, _, _, cx| {
+                            let path = edit.clone();
+                            this.with_image(edit.clone(), cx, move |_, image, cx| {
+                                crate::editor_window::open(Some(image), None, Some(path), cx)
+                            })
+                        }),
                         cx,
                     ))
                     .child(widgets::overlay_button(
