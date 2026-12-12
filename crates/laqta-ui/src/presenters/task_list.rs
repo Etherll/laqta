@@ -154,6 +154,10 @@ impl TaskList {
         if self.dismissed.contains(&event.id()) {
             return;
         }
+        // A recording cancelled before it began (Esc on its area) leaves no row, as a cancelled capture leaves none.
+        if matches!(event, TaskEvent::RecordingFailed { error: AppError::Cancelled, .. }) && !self.rows.iter().any(|r| r.id == event.id()) {
+            return;
+        }
         let row = self.row(event.id());
         match event {
             TaskEvent::StatusChanged { status, .. } => {
@@ -452,6 +456,9 @@ mod tests {
     #[test]
     fn a_cancelled_recording_is_stopped_and_a_failed_one_shows_its_error() {
         let mut list = TaskList::default();
+        list.apply(&TaskEvent::RecordingFailed { id: TaskId(9), error: AppError::Cancelled, partial: None });
+        assert!(list.rows().is_empty(), "cancelled while its area was drawn: nothing to list");
+        list.apply(&TaskEvent::RecordingCountdown { id: TaskId(1), seconds_left: 3, area: laqta_domain::geometry::PhysRect::default() });
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(1), error: AppError::Cancelled, partial: None });
         assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Stopped, "Recording"));
         let error = AppError::Unsupported("no active window".into());
