@@ -738,7 +738,9 @@ impl Job {
             }
             Job::Clipboard => match run!(J::Clipboard, O::Clipboard) {
                 None => text("The clipboard is empty.".into()),
-                Some(ClipboardContent::Text(s)) => text(format!("Text ({} characters):\n\n{s}", s.chars().count())),
+                Some(ClipboardContent::Text(s)) => {
+                    text(format!("Text ({}):\n\n{s}", crate::presenters::copy::count(s.chars().count(), "character", "characters")))
+                }
                 Some(ClipboardContent::Image(b)) => Ok((format!("Image {}×{}", b.width(), b.height()), Some(b), Vec::new())),
                 Some(ClipboardContent::Files(f)) => text(format!(
                     "{}:\n{}",
