@@ -1197,7 +1197,8 @@ impl SettingsWindow {
         list
     }
     fn general(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let data_dir = cx.global::<UiState>().services.data_dir.display().to_string();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let data_dir = crate::presenters::copy::home_path(&cx.global::<UiState>().services.data_dir, home.as_deref());
         let themes = [(Theme::System, "System"), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
         let theme_reset = self.value_reset("theme-reset", &themes, |s| s.theme, |this, t, cx| this.set_theme(t, cx), cx);
         let theme = themes

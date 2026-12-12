@@ -6,6 +6,15 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {noun}")
 }
 
+/// A path as the views show it: under `home` it starts with `~` ("~/Pictures/Laqta").
+pub fn home_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// The modifier key in shortcut text: ⌘ on macOS, Ctrl elsewhere.
 pub fn modifier(mac: bool) -> &'static str {
     if mac { "⌘" } else { "Ctrl" }
@@ -14,6 +23,16 @@ pub fn modifier(mac: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_under_home_starts_with_a_tilde() {
+        use std::path::Path;
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(home_path(Path::new("/home/u/.local/share/Laqta"), home), "~/.local/share/Laqta");
+        assert_eq!(home_path(Path::new("/home/u"), home), "~");
+        assert_eq!(home_path(Path::new("/data/Laqta"), home), "/data/Laqta");
+        assert_eq!(home_path(Path::new("/home/u/x"), None), "/home/u/x");
+    }
 
     #[test]
     fn a_count_takes_the_singular_only_for_one() {

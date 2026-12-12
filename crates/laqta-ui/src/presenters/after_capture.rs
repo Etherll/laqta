@@ -10,11 +10,7 @@ pub fn summary(settings: &Settings, home: Option<&Path>) -> String {
     let d = &settings.defaults;
     let flags = d.after_capture;
     let dir = d.screenshots_dir.as_deref().unwrap_or(&settings.screenshots_dir);
-    let dir = match home.and_then(|h| dir.strip_prefix(h).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => dir.display().to_string(),
-    };
+    let dir = super::copy::home_path(dir, home);
     let mut steps = Vec::new();
     if flags.contains(AfterCaptureTasks::SAVE_IMAGE_TO_FILE) {
         steps.push(format!("save to {dir}"));
