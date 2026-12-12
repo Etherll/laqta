@@ -981,7 +981,17 @@ impl Render for MainWindow {
         let app = cx.global::<UiState>().services.app.clone();
         let drop_tint = t.drop_target;
         let view = cx.entity().downgrade();
+        // Escape in the library search with text empties it, as in History and Settings.
+        let clear_search = cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+            if !this.search.read(cx).value().is_empty() && gpui::Focusable::focus_handle(this.search.read(cx), cx).is_focused(window) {
+                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                this.reload(cx);
+            } else {
+                cx.propagate();
+            }
+        });
         widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar), &self.focus)
+            .on_action(clear_search)
             .text_size(text::BODY)
             .id("main-drop")
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drop_tint))
