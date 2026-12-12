@@ -187,7 +187,7 @@ impl Job {
         self.checkpoint()?;
         if settings.large_file_warning_bytes > 0 && size > settings.large_file_warning_bytes {
             // The question gives the slot up, as the other prompts do, so captures go on while it is open.
-            let text = format!("This file is {}. Upload it?", size_text(size));
+            let text = format!("This file is {}. Upload it?", laqta_domain::history::format_size(size));
             let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.confirm(&request.file_name, &text)).await;
             let confirmed = answer.map_err(|error| Ended::Failed(AppError::from(error)))?;
             // A stop asked for while the question was open wins over its Yes.
@@ -351,16 +351,6 @@ impl Job {
     }
 }
 
-/// A file size as people read it: `12.4 MB`, or whole kilobytes under a megabyte.
-fn size_text(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    match bytes {
-        0..KB => format!("{bytes} bytes"),
-        KB..1_048_576 => format!("{} KB", bytes / KB),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
-    }
-}
-
 /// Retry `retry` (1-based) waits 1 s before the first retry and 3 s before every later one.
 fn retry_wait(retry: u32) -> Duration {
     if retry <= 1 { Duration::from_secs(1) } else { Duration::from_secs(3) }
@@ -445,14 +435,6 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_size_is_read_in_the_unit_that_fits() {
-        assert_eq!(size_text(900), "900 bytes");
-        assert_eq!(size_text(1024), "1 KB");
-        assert_eq!(size_text(1_048_575), "1023 KB");
-        assert_eq!(size_text(13_000_000), "12.4 MB");
-    }
 
     #[test]
     fn progress_reports_the_first_value_then_each_percent() {

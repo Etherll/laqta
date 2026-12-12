@@ -25,16 +25,7 @@ pub struct HistoryRow {
     pub missing: bool,
 }
 
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut v = bytes as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
-}
+pub use laqta_domain::history::format_size;
 
 pub fn row(item: &HistoryItem) -> HistoryRow {
     let t = item.time;
@@ -128,13 +119,6 @@ pub fn page_query(text: &str, images_only: bool, page: u32) -> HistoryQuery {
 mod tests {
     use super::super::library::CardGlyph;
     use super::*;
-
-    #[test]
-    fn sizes() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
-    }
 
     #[test]
     fn tags_and_stats() {
