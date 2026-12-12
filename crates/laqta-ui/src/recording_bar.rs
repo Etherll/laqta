@@ -422,8 +422,10 @@ fn bar_bounds(area: PhysRect, scale: f32, bar: gpui::Size<gpui::Pixels>, cx: &Ap
     } else {
         (a.origin.y + a.size.height).min(bottom) - bar.height - px(8.0)
     };
-    let right = (screen.origin.x + screen.size.width - bar.width).max(screen.origin.x);
-    Bounds { origin: point(a.origin.x.clamp(screen.origin.x, right), y), size: bar }
+    // As far from the screen's sides as from the area.
+    let left = screen.origin.x + px(8.0);
+    let right = (screen.origin.x + screen.size.width - bar.width - px(8.0)).max(left);
+    Bounds { origin: point(a.origin.x.clamp(left, right), y), size: bar }
 }
 
 /// Windows can't make a window shorter than a title bar. There the top and bottom strips are this

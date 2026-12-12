@@ -243,9 +243,11 @@ pub fn home_screen(area: Rect, screens: &[Rect]) -> Option<usize> {
 /// Where the recording bar goes so that it is not in the recorded picture, for a system that cannot
 /// leave a window out of a capture: below the area, above it, right or left of it on `home`, else
 /// bottom middle of another screen the area does not touch. With it comes that screen's index in
-/// `others` (none: on `home`). Nothing when the area leaves no room. One logical space throughout.
+/// `others` (none: on `home`). Nothing when the area leaves no room. On `home` the bar keeps `gap`
+/// from the screen's edges as from the area. One logical space throughout.
 pub fn bar_outside(area: Rect, bar: (f32, f32), gap: f32, margin: f32, home: Rect, others: &[Rect]) -> Option<(Option<usize>, Rect)> {
     let (w, h) = bar;
+    let home = Rect { x: home.x + gap, y: home.y + gap, w: home.w - 2.0 * gap, h: home.h - 2.0 * gap };
     let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
     let fits = |r: &Rect| r.x >= home.x && r.y >= home.y && r.right() <= home.right() && r.bottom() <= home.bottom() && !overlaps(*r, area);
     let x = area.x.min(home.right() - w).max(home.x);
@@ -516,10 +518,12 @@ mod tests {
         // No room below.
         assert_eq!(outside(rect(100.0, 200.0, 800.0, 880.0), &[]), Some((None, rect(100.0, 148.0, 360.0, 44.0))));
         // Full height: right of it, then left of it.
-        assert_eq!(outside(rect(0.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(808.0, 1036.0, 360.0, 44.0))));
-        assert_eq!(outside(rect(1120.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(752.0, 1036.0, 360.0, 44.0))));
-        // Kept on screen at the right edge.
-        assert_eq!(outside(rect(1800.0, 200.0, 120.0, 100.0), &[]), Some((None, rect(1560.0, 308.0, 360.0, 44.0))));
+        assert_eq!(outside(rect(0.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(808.0, 1028.0, 360.0, 44.0))));
+        assert_eq!(outside(rect(1120.0, 0.0, 800.0, 1080.0), &[]), Some((None, rect(752.0, 1028.0, 360.0, 44.0))));
+        // Kept on screen at the right edge, the gap away from it.
+        assert_eq!(outside(rect(1800.0, 200.0, 120.0, 100.0), &[]), Some((None, rect(1552.0, 308.0, 360.0, 44.0))));
+        // And at the left one.
+        assert_eq!(outside(rect(0.0, 200.0, 120.0, 100.0), &[]), Some((None, rect(8.0, 308.0, 360.0, 44.0))));
     }
 
     #[test]
