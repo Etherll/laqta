@@ -101,8 +101,8 @@ pub fn parse_tags(text: &str) -> Vec<String> {
     out
 }
 
-/// The query for one page of the history view. `page` starts at 0. A `#tag` word filters by tag.
-pub fn page_query(text: &str, images_only: bool, page: u32) -> HistoryQuery {
+/// A search box's text as `(text, tag)`: a `#tag` word filters by tag, the other words by name.
+pub fn search_terms(text: &str) -> (Option<String>, Option<String>) {
     let mut tag = None;
     let words: Vec<&str> = text
         .split_whitespace()
@@ -115,8 +115,14 @@ pub fn page_query(text: &str, images_only: bool, page: u32) -> HistoryQuery {
         })
         .collect();
     let text = words.join(" ");
+    ((!text.is_empty()).then_some(text), tag)
+}
+
+/// The query for one page of the history view. `page` starts at 0.
+pub fn page_query(text: &str, images_only: bool, page: u32) -> HistoryQuery {
+    let (text, tag) = search_terms(text);
     HistoryQuery {
-        text: if text.is_empty() { None } else { Some(text) },
+        text,
         tag,
         kind: images_only.then_some(HistoryKind::Image),
         offset: page * PAGE_SIZE,

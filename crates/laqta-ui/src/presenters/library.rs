@@ -39,9 +39,10 @@ impl LibraryTab {
 
 /// The history query behind a tab.
 pub fn query(tab: LibraryTab, search: &str, limit: u32) -> HistoryQuery {
-    let text = search.trim();
+    let (text, tag) = super::history::search_terms(search);
     HistoryQuery {
-        text: (!text.is_empty()).then(|| text.to_string()),
+        text,
+        tag,
         kind: match tab {
             LibraryTab::Images => Some(HistoryKind::Image),
             LibraryTab::Files => Some(HistoryKind::File),
@@ -244,6 +245,9 @@ mod tests {
     fn tabs_filter_by_kind_and_link() {
         assert_eq!(query(LibraryTab::Images, "", 24).kind, Some(HistoryKind::Image));
         assert_eq!(query(LibraryTab::Recent, "  cat ", 24).text.as_deref(), Some("cat"));
+        // A #tag filters by tag, as in the history window.
+        let tagged = query(LibraryTab::Recent, "#bug cat", 24);
+        assert_eq!((tagged.text.as_deref(), tagged.tag.as_deref()), (Some("cat"), Some("bug")));
         let uploads = query(LibraryTab::Uploads, "", 24);
         assert!(uploads.uploaded);
         assert_eq!(uploads.limit, 24);
