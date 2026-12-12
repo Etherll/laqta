@@ -273,6 +273,14 @@ pub(crate) fn open_capture<V: HasFlash>(path: PathBuf, reveal: bool, cx: &mut Co
     .detach();
 }
 
+/// Opens an upload's link in the browser, for the library and History alike; a failure says why.
+pub(crate) fn open_link<V: HasFlash>(view: &mut V, url: &str, cx: &mut Context<V>) {
+    if let Err(e) = cx.global::<UiState>().services.shell.open_url(url) {
+        let notice = crate::presenters::notice::Notice::failure_text("Couldn't open the link", &e.to_string());
+        Flash::notice(view, notice, cx);
+    }
+}
+
 /// What copying `path` puts on the clipboard, as its button says it.
 pub(crate) fn copy_label(path: &Path) -> &'static str {
     if is_picture(path) { "Copy image" } else { "Copy path" }
@@ -332,7 +340,6 @@ fn icon_button(
 
 impl Render for HistoryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = cx.global::<UiState>().services.shell.clone();
         let t = cx.theme().clone();
         let x = theme::extra(cx);
         let wash = x.wash;
@@ -716,7 +723,7 @@ impl Render for HistoryWindow {
                     ));
                 } else if let Some(url) = r.url.clone() {
                     // An upload with no local file (text, URL): the link is the item.
-                    let (u1, s) = (url.clone(), shell.clone());
+                    let u1 = url.clone();
                     actions = actions
                         .child(widgets::pill(
                             SharedString::from(format!("link-{id}")),
@@ -734,12 +741,7 @@ impl Render for HistoryWindow {
                             "Open",
                             Pill::Default,
                             true,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Err(e) = s.open_url(&url) {
-                                    let notice = crate::presenters::notice::Notice::failure_text("Couldn't open the link", &e.to_string());
-                                    Flash::notice(this, notice, cx);
-                                }
-                            }),
+                            cx.listener(move |this, _, _, cx| open_link(this, &url, cx)),
                             cx,
                         ));
                 }

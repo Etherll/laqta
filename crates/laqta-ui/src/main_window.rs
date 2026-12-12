@@ -896,10 +896,7 @@ fn open_card(c: &LibraryCard, cx: &mut Context<MainWindow>) -> Option<widgets::O
         return Some(Box::new(cx.listener(move |_, _, _, cx| crate::history_window::open_capture(path.clone(), false, cx))));
     }
     let url = c.url.clone()?;
-    let shell = cx.global::<UiState>().services.shell.clone();
-    Some(Box::new(move |_, _, _| {
-        let _ = shell.open_url(&url);
-    }))
+    Some(Box::new(cx.listener(move |this, _, _, cx| crate::history_window::open_link(this, &url, cx))))
 }
 
 impl Render for MainWindow {
