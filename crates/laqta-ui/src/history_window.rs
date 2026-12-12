@@ -192,7 +192,10 @@ impl HistoryWindow {
     fn edit_tags(&mut self, id: i64, current: &[String], window: &mut Window, cx: &mut Context<Self>) {
         self.editing_tags = Some(id);
         let text = current.join(", ");
-        self.tags.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.tags.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
