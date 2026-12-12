@@ -208,9 +208,7 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
     if let Some(h) = cx.global::<UiState>().recording.countdown {
         let ok = h
             .update(cx, |root, _, cx| {
-                if let Ok(root) = root.downcast::<Root>()
-                    && let Ok(view) = root.read(cx).view().clone().downcast::<Countdown>()
-                {
+                if let Ok(view) = root.downcast::<Countdown>() {
                     view.update(cx, |c, cx| {
                         c.seconds = seconds;
                         cx.notify();
@@ -233,9 +231,9 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
     let place = if is_wayland() { Place::Center } else { Place::At(at) };
     if let Ok(handle) = crate::popup::open(popup_on(place, side, display, cx), cx, |window, cx| {
         exclude_from_capture(window, cx);
-        let view = cx.new(|_| Countdown { seconds });
-        // The view is rounded: keep the root's square theme background out of the corners.
-        cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
+        // The view itself, as a toast is: a Root would draw a window frame (a square border and
+        // shadow) around the round countdown on a Wayland compositor.
+        cx.new(|_| Countdown { seconds })
     }) {
         cx.global_mut::<UiState>().recording.countdown = Some(handle.into());
     }
