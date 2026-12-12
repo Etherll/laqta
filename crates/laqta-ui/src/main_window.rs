@@ -198,6 +198,8 @@ impl MainWindow {
                         let title = "Text capture".into();
                         crate::text_window::open(crate::text_window::TextResult { title, image: Some(image), text, copied }, cx);
                     }
+                    // The download of the text models was declined: nothing went wrong.
+                    Err(laqta_ports::AppError::Cancelled) => Flash::dismiss(this, cx),
                     Err(e) => {
                         tracing::warn!("ocr: {e}");
                         Flash::fail(this, "Couldn't read text from the image", cx);
