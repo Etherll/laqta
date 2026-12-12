@@ -1918,7 +1918,7 @@ impl SettingsWindow {
                     .child(self.input_row(
                         "rec-target-size-reset",
                         "Fit to a target size",
-                        Some("Megabytes; 0 is off. A video over this size is encoded again after you stop, at a lower quality and, if needed, a smaller picture, without sharp colored text or a keyframe interval. Saving takes longer, uses the processor and can't be cancelled. The smaller file replaces the recording; if it can't be made to fit, the recording is kept as it is."),
+                        Some("Megabytes. 0 is off. A video over this size is encoded again after you stop, at a lower quality and, if needed, a smaller picture, without sharp colored text or a keyframe interval. Saving takes longer, uses the processor and can't be cancelled. The smaller file replaces the recording; if it can't be made to fit, the recording is kept as it is."),
                         Slot::Number,
                         &self.rec.target_size,
                         |d| &d.rec_target_size,
@@ -2131,7 +2131,7 @@ impl SettingsWindow {
                     .child(self.input_row(
                         "rec-keyframe-reset",
                         "Keyframe interval",
-                        Some("Seconds; 0 lets the encoder choose. Short intervals make seeking and trimming exact and files bigger."),
+                        Some("Seconds. 0 lets the encoder choose. Short intervals make seeking and trimming exact and files bigger."),
                         Slot::Number,
                         &self.rec.keyframe,
                         |d| &d.rec_keyframe,
