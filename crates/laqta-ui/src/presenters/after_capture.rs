@@ -17,11 +17,27 @@ pub fn summary(settings: &Settings, home: Option<&Path>) -> String {
     } else if flags.contains(AfterCaptureTasks::SAVE_IMAGE_TO_FILE_WITH_DIALOG) {
         steps.push("ask where to save".to_string());
     }
+    // Every step the After capture settings offer, so the line never leaves one out.
     let named = [
+        (AfterCaptureTasks::SAVE_THUMBNAIL_IMAGE_TO_FILE, "save a thumbnail"),
         (AfterCaptureTasks::COPY_IMAGE_TO_CLIPBOARD, "copy to clipboard"),
+        (AfterCaptureTasks::COPY_FILE_TO_CLIPBOARD, "copy the file"),
+        (AfterCaptureTasks::COPY_FILE_PATH_TO_CLIPBOARD, "copy the file path"),
+        (AfterCaptureTasks::COPY_FOLDER_PATH_TO_CLIPBOARD, "copy the folder path"),
         (AfterCaptureTasks::ANNOTATE_IMAGE, "open in the editor"),
+        (AfterCaptureTasks::OPEN_IN_PHOTO_EDITOR, "open in the photo editor"),
+        (AfterCaptureTasks::BEAUTIFY_IMAGE, "add a background"),
+        (AfterCaptureTasks::ADD_IMAGE_EFFECTS, "apply effects"),
+        (AfterCaptureTasks::REMOVE_BACKGROUND, "remove the background"),
         (AfterCaptureTasks::PIN_TO_SCREEN, "pin to screen"),
         (AfterCaptureTasks::DO_OCR, "read text"),
+        (AfterCaptureTasks::SCAN_QR_CODE, "scan QR codes"),
+        (AfterCaptureTasks::ANALYZE_IMAGE, "describe with AI"),
+        (AfterCaptureTasks::SHOW_IN_EXPLORER, "show in folder"),
+        (AfterCaptureTasks::SEND_IMAGE_TO_PRINTER, "print"),
+        (AfterCaptureTasks::PERFORM_ACTIONS, "run custom actions"),
+        (AfterCaptureTasks::SHOW_AFTER_CAPTURE_WINDOW, "show the after-capture window"),
+        (AfterCaptureTasks::SHOW_QUICK_TASK_MENU, "show the quick task menu"),
     ];
     steps.extend(named.iter().filter(|(f, _)| flags.contains(*f)).map(|(_, s)| s.to_string()));
     if flags.contains(AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST) {
@@ -30,6 +46,9 @@ pub fn summary(settings: &Settings, home: Option<&Path>) -> String {
         } else {
             "upload".to_string()
         });
+    }
+    if flags.contains(AfterCaptureTasks::DELETE_FILE) {
+        steps.push("delete the file".to_string());
     }
     if steps.is_empty() {
         return "Nothing runs after a capture".to_string();
@@ -57,6 +76,15 @@ mod tests {
         let mut s = Settings::default_for("/data/shots".into());
         s.defaults.after_capture = AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST;
         assert_eq!(summary(&s, Some(Path::new("/home/u"))), "Save to /data/shots/Laqta · upload and copy the link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_step_the_settings_offer_is_named() {
+        let mut s = Settings::default_for("/p".into());
+        s.defaults.after_capture =
+            AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::ADD_IMAGE_EFFECTS | AfterCaptureTasks::DELETE_FILE;
+        assert_eq!(summary(&s, None), "Save to /p/Laqta · apply effects · delete the file");
     }
 
     #[test]

@@ -926,7 +926,17 @@ impl Render for MainWindow {
             .text_size(text::LABEL)
             .text_color(t.muted_foreground)
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.foreground).child("After capture"))
-            .child(div().min_w_0().truncate().child(after_capture::summary(&settings, home.as_deref())))
+            .child({
+                // A long list is cut to the line; the whole of it is a hover away.
+                let summary = SharedString::from(after_capture::summary(&settings, home.as_deref()));
+                let full = summary.clone();
+                div()
+                    .id("after-summary")
+                    .min_w_0()
+                    .truncate()
+                    .child(summary)
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+            })
             .child(widgets::pill(
                 "after-change",
                 "Change",
