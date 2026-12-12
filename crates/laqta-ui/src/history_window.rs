@@ -575,6 +575,17 @@ impl Render for HistoryWindow {
                         cx.listener(move |this, _, _, cx| copy_capture(this, copy.clone(), cx)),
                         cx,
                     ));
+                    if r.glyph == CardGlyph::Video {
+                        let gif = path.clone();
+                        bar = bar.child(widgets::overlay_button(
+                            &group,
+                            SharedString::from(format!("g-gif-{id}")),
+                            IconName::Film,
+                            "Make a GIF",
+                            move |_, _, cx| crate::tools_window::open(laqta_ports::ToolKind::GifMaker, vec![gif.clone()], cx),
+                            cx,
+                        ));
+                    }
                     if r.glyph == CardGlyph::Image {
                         let (edit, pin) = (path.clone(), path.clone());
                         bar = bar
@@ -753,6 +764,17 @@ impl Render for HistoryWindow {
                     );
                 // A file that is gone keeps only what still works: its link, tags and removal.
                 if let Some(path) = r.path.clone().filter(|_| !r.missing) {
+                    if r.glyph == CardGlyph::Video {
+                        let gif = path.clone();
+                        hover_actions = hover_actions.child(icon_button(
+                            format!("gif-{id}"),
+                            IconName::Film,
+                            "Make a GIF",
+                            false,
+                            move |_, _, cx| crate::tools_window::open(laqta_ports::ToolKind::GifMaker, vec![gif.clone()], cx),
+                            cx,
+                        ));
+                    }
                     if r.glyph == CardGlyph::Image {
                         let (edit, pin) = (path.clone(), path.clone());
                         hover_actions = hover_actions
