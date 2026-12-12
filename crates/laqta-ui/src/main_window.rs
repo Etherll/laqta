@@ -225,27 +225,6 @@ impl MainWindow {
             .detach();
         });
     }
-
-    /// Copies an image to the clipboard (read off the UI thread); other files copy their path.
-    fn copy_item(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        if !crate::history_window::is_picture(&path) {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
-            self.flash("Copied the file path", cx);
-            return;
-        }
-        let app = cx.global::<UiState>().services.app.clone();
-        cx.spawn(async move |this, cx| {
-            let result = app.copy_image_file(path).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.flash("Copied", cx),
-                Err(e) => {
-                    tracing::warn!("copy: {e}");
-                    Flash::fail(this, "Couldn't copy the image. Check the file still exists.", cx);
-                }
-            });
-        })
-        .detach();
-    }
 }
 
 /// Actions that select something on screen: the main window vanishes first so it stays out of
@@ -789,8 +768,8 @@ impl MainWindow {
                 group,
                 SharedString::from(format!("lib-copy-{}", c.id)),
                 IconName::Copy,
-                if c.is_image { "Copy image" } else { "Copy path" },
-                cx.listener(move |this, _, _, cx| this.copy_item(p.clone(), cx)),
+                crate::history_window::copy_label(&path),
+                cx.listener(move |this, _, _, cx| crate::history_window::copy_capture(this, p.clone(), cx)),
                 cx,
             ));
             if c.glyph == CardGlyph::Video {

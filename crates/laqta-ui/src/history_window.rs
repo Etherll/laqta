@@ -266,25 +266,30 @@ impl HistoryWindow {
         })
         .detach();
     }
+}
 
-    /// Copies the image itself to the clipboard; other files copy their path. The file is read off
-    /// the UI thread.
-    fn copy_item(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !is_picture(&path) {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
-            self.flash("Copied the file path", cx);
-            return;
-        }
-        let app = cx.global::<UiState>().services.app.clone();
-        cx.spawn(async move |this, cx| {
-            let result = app.copy_image_file(path).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.flash("Copied", cx),
-                Err(e) => Flash::notice(this, crate::presenters::notice::Notice::failure("Couldn't copy the picture", &e), cx),
-            });
-        })
-        .detach();
+/// What copying `path` puts on the clipboard, as its button says it.
+pub(crate) fn copy_label(path: &Path) -> &'static str {
+    if is_picture(path) { "Copy image" } else { "Copy path" }
+}
+
+/// Copies a capture for the library and History alike: the picture of an image, read off the UI
+/// thread, or the path of anything else.
+pub(crate) fn copy_capture<V: HasFlash>(view: &mut V, path: PathBuf, cx: &mut Context<V>) {
+    if !is_picture(&path) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+        Flash::show(view, "Copied the file path", cx);
+        return;
     }
+    let app = cx.global::<UiState>().services.app.clone();
+    cx.spawn(async move |this, cx| {
+        let result = app.copy_image_file(path).await;
+        let _ = this.update(cx, |this, cx| match result {
+            Ok(()) => Flash::show(this, "Copied the image", cx),
+            Err(e) => Flash::notice(this, crate::presenters::notice::Notice::failure("Couldn't copy the image", &e), cx),
+        });
+    })
+    .detach();
 }
 
 /// True for a file whose picture can be put on the clipboard.
@@ -524,8 +529,8 @@ impl Render for HistoryWindow {
                             &group,
                             SharedString::from(format!("g-copy-{id}")),
                             IconName::Copy,
-                            "Copy",
-                            cx.listener(move |this, _, _, cx| this.copy_item(copy.clone(), cx)),
+                            copy_label(&path),
+                            cx.listener(move |this, _, _, cx| copy_capture(this, copy.clone(), cx)),
                             cx,
                         ))
                         .child(widgets::overlay_button(
@@ -659,7 +664,7 @@ impl Render for HistoryWindow {
                         .child(icon_button(
                             format!("path-{id}"),
                             IconName::Clipboard,
-                            "Copy file path",
+                            "Copy path",
                             false,
                             cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(p3.display().to_string()));
@@ -667,12 +672,13 @@ impl Render for HistoryWindow {
                             }),
                             cx,
                         ));
+                    // A short label keeps the rows' actions in one column; the grid's tooltip names it.
                     actions = actions.child(widgets::pill(
                         SharedString::from(format!("copy-{id}")),
                         "Copy",
                         Pill::Default,
                         true,
-                        cx.listener(move |this, _, _, cx| this.copy_item(p4.clone(), cx)),
+                        cx.listener(move |this, _, _, cx| copy_capture(this, p4.clone(), cx)),
                         cx,
                     ));
                     if let Some(url) = r.url.clone() {
