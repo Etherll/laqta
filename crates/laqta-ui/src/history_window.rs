@@ -245,31 +245,32 @@ impl HistoryWindow {
     fn flash(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         Flash::show(self, text, cx);
     }
+}
 
-    /// Opens the file, or shows it in its folder. A file that is gone says so.
-    fn open_item(&mut self, path: PathBuf, reveal: bool, cx: &mut Context<Self>) {
-        let services = &cx.global::<UiState>().services;
-        let (shell, spawner) = (services.shell.clone(), services.spawner.clone());
-        let file = path.clone();
-        // A file that can't be looked at (no permission) is there as far as this goes: opening it says why.
-        let there = crate::runtime::blocking(&spawner, move || Ok(file.try_exists().unwrap_or(true)));
-        cx.spawn(async move |this, cx| {
-            let there = there.await.unwrap_or(true);
-            let _ = this.update(cx, |this, cx| {
-                let opened = match (there, reveal) {
-                    (false, _) => Err("File not found".to_owned()),
-                    (true, true) => shell.reveal(&path).map_err(|e| e.to_string()),
-                    (true, false) => shell.open_path(&path).map_err(|e| e.to_string()),
-                };
-                if let Err(reason) = opened {
-                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                    let title = format!("Couldn't open {name}");
-                    Flash::notice(this, crate::presenters::notice::Notice::failure_text(&title, &reason), cx);
-                }
-            });
-        })
-        .detach();
-    }
+/// Opens a capture's file, or shows it in its folder, for the library and History alike. A file
+/// that is gone, or that no app opens, says why in the window.
+pub(crate) fn open_capture<V: HasFlash>(path: PathBuf, reveal: bool, cx: &mut Context<V>) {
+    let services = &cx.global::<UiState>().services;
+    let (shell, spawner) = (services.shell.clone(), services.spawner.clone());
+    let file = path.clone();
+    // A file that can't be looked at (no permission) is there as far as this goes: opening it says why.
+    let there = crate::runtime::blocking(&spawner, move || Ok(file.try_exists().unwrap_or(true)));
+    cx.spawn(async move |this, cx| {
+        let there = there.await.unwrap_or(true);
+        let _ = this.update(cx, |this, cx| {
+            let opened = match (there, reveal) {
+                (false, _) => Err("File not found".to_owned()),
+                (true, true) => shell.reveal(&path).map_err(|e| e.to_string()),
+                (true, false) => shell.open_path(&path).map_err(|e| e.to_string()),
+            };
+            if let Err(reason) = opened {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                let title = format!("Couldn't open {name}");
+                Flash::notice(this, crate::presenters::notice::Notice::failure_text(&title, &reason), cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// What copying `path` puts on the clipboard, as its button says it.
@@ -534,7 +535,7 @@ impl Render for HistoryWindow {
                             SharedString::from(format!("g-folder-{id}")),
                             IconName::FolderOpen,
                             "Show in folder",
-                            cx.listener(move |this, _, _, cx| this.open_item(path.clone(), true, cx)),
+                            cx.listener(move |_, _, _, cx| open_capture(path.clone(), true, cx)),
                             cx,
                         ));
                 }
@@ -592,7 +593,7 @@ impl Render for HistoryWindow {
                             ),
                     );
                 if let Some(path) = r.path.clone().filter(|_| !r.missing) {
-                    tile = widgets::clickable(tile, cx.listener(move |this, _, _, cx| this.open_item(path.clone(), false, cx)), cx);
+                    tile = widgets::clickable(tile, cx.listener(move |_, _, _, cx| open_capture(path.clone(), false, cx)), cx);
                 }
                 // The full file name lives in a tooltip; the time is the readable title.
                 grid = grid.child(tile.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)));
@@ -669,7 +670,7 @@ impl Render for HistoryWindow {
                             IconName::FolderOpen,
                             "Show in folder",
                             false,
-                            cx.listener(move |this, _, _, cx| this.open_item(p2.clone(), true, cx)),
+                            cx.listener(move |_, _, _, cx| open_capture(p2.clone(), true, cx)),
                             cx,
                         ))
                         .child(icon_button(
@@ -710,7 +711,7 @@ impl Render for HistoryWindow {
                         "Open",
                         Pill::Default,
                         true,
-                        cx.listener(move |this, _, _, cx| this.open_item(p1.clone(), false, cx)),
+                        cx.listener(move |_, _, _, cx| open_capture(p1.clone(), false, cx)),
                         cx,
                     ));
                 } else if let Some(url) = r.url.clone() {
@@ -868,7 +869,7 @@ mod tests {
             .unwrap()
         });
         let view = view.unwrap();
-        view.update(cx, |this, cx| this.open_item(dir.path().join("gone.png"), false, cx));
+        view.update(cx, |_, cx| open_capture(dir.path().join("gone.png"), false, cx));
         cx.run_until_parked();
         let shown = view.read_with(cx, |this, _| this.flash.current().cloned()).unwrap();
         assert_eq!((shown.title.as_str(), shown.reason.as_deref()), ("Couldn't open gone.png", Some("File not found")));

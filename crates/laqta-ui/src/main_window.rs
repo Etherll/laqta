@@ -257,16 +257,6 @@ fn on_dispatch(action: Action, cx: &App) -> impl Fn(&gpui::ClickEvent, &mut Wind
     }
 }
 
-fn open_path(path: std::path::PathBuf, reveal: bool, cx: &App) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
-    let shell = cx.global::<UiState>().services.shell.clone();
-    move |_, _, _| {
-        let r = if reveal { shell.reveal(&path) } else { shell.open_path(&path) };
-        if let Err(e) = r {
-            tracing::warn!("open {}: {e}", path.display());
-        }
-    }
-}
-
 fn sidebar(cx: &App) -> gpui::Stateful<Div> {
     let t = cx.theme();
     let hover = t.secondary_hover;
@@ -818,7 +808,7 @@ impl MainWindow {
                 SharedString::from(format!("lib-folder-{}", c.id)),
                 IconName::FolderOpen,
                 "Show in folder",
-                open_path(path, true, cx),
+                cx.listener(move |_, _, _, cx| crate::history_window::open_capture(path.clone(), true, cx)),
                 cx,
             ));
         }
@@ -901,9 +891,9 @@ fn when_meta(c: &LibraryCard) -> String {
 }
 
 /// Clicking a card opens the file, or the link for link-only items.
-fn open_card(c: &LibraryCard, cx: &App) -> Option<widgets::OnClick> {
+fn open_card(c: &LibraryCard, cx: &mut Context<MainWindow>) -> Option<widgets::OnClick> {
     if let Some(path) = c.path.clone() {
-        return Some(Box::new(open_path(path, false, cx)));
+        return Some(Box::new(cx.listener(move |_, _, _, cx| crate::history_window::open_capture(path.clone(), false, cx))));
     }
     let url = c.url.clone()?;
     let shell = cx.global::<UiState>().services.shell.clone();
