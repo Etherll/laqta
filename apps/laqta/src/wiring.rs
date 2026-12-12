@@ -503,10 +503,17 @@ async fn run_request(
                 // The save registers or releases the shortcuts, as it does for the tray.
                 persist_hotkey_toggle(app.settings(), &importer.save);
             }
+            if let Err(e) = &result {
+                tell_failure(importer.notifier.as_ref(), app, action, e);
+            }
             dispatched(result)
         }
         Route::DispatchFile(action, path, workflow) => {
-            dispatched(app.dispatch_with(action, laqta_app::ActionInput::Files(vec![path]), workflow).await)
+            let result = app.dispatch_with(action, laqta_app::ActionInput::Files(vec![path]), workflow).await;
+            if let Err(e) = &result {
+                tell_failure(importer.notifier.as_ref(), app, action, e);
+            }
+            dispatched(result)
         }
         // Uploads enter through `dispatch` too (ADR 015), as the action with its input.
         Route::Upload(source, workflow) => {
@@ -683,6 +690,20 @@ fn processes() -> Box<dyn laqta_ports::Processes> {
     return Box::new(laqta_platform_macos::process::MacProcesses);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Box::new(stubs::NoProcesses)
+}
+
+/// Says why `action` failed: a shortcut, the tray or another program (a desktop shortcut running
+/// `laqta -CustomRegion`) has nowhere else to say it. A recording tells its own failures, and a
+/// cancel or a selection already open is no failure.
+fn tell_failure(notifier: &dyn laqta_ports::Notifier, app: &App, action: Action, error: &laqta_ports::AppError) {
+    if matches!(error, laqta_ports::AppError::Cancelled | laqta_ports::AppError::Busy) || action.category() == ActionCategory::ScreenRecord
+    {
+        return;
+    }
+    let toast = action_failed(action, error, app.settings().defaults.general.toast.clone());
+    if let Err(error) = notifier.toast(toast) {
+        tracing::warn!(%error, "the failure notice was not shown");
+    }
 }
 
 /// The toast of an action that could not start.
@@ -1238,13 +1259,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     Err(laqta_ports::AppError::Busy) => tracing::info!(?action, "a selection is already open; request dropped"),
                     Err(e) => {
                         tracing::warn!(?action, "action failed: {e}");
-                        // The shortcut or the tray has nowhere else to say it. A recording tells its own failures.
-                        if action.category() != ActionCategory::ScreenRecord {
-                            let toast = action_failed(action, &e, app.settings().defaults.general.toast.clone());
-                            if let Err(error) = notifier.toast(toast) {
-                                tracing::warn!(%error, "the failure notice was not shown");
-                            }
-                        }
+                        tell_failure(notifier.as_ref(), &app, action, &e);
                     }
                 }
             }));
