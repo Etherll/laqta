@@ -4,6 +4,7 @@
 //! (text, file, URL to download, URL to shorten) share these steps.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -304,7 +305,10 @@ impl Job {
             let template = naming::clipboard_template(&self.settings.upload.clipboard_format, short.is_some());
             let text = naming::upload_info(template, &info);
             match self.cx.ports.clipboard.set_text(&text) {
-                Ok(()) => self.emit(TaskEvent::UrlCopied { id, text }),
+                Ok(()) => {
+                    self.copied.store(false, Ordering::Relaxed);
+                    self.emit(TaskEvent::UrlCopied { id, text });
+                }
                 Err(error) => self.step_failed("copy_url", error),
             }
         }

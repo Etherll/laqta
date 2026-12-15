@@ -633,7 +633,10 @@ fn upload_ok() {
         assert_eq!(requests[0].data, UploadData::Bytes(std::fs::read(saved_png(tmp.path())).unwrap()));
         assert_eq!(*rig.clipboard.texts.lock().unwrap(), vec!["https://img.example/1".to_owned()]);
         // The toast carries the URL, so the UI can offer it.
-        assert_eq!(rig.notifier.toasts.lock().unwrap()[0].url.as_deref(), Some("https://img.example/1"));
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        assert_eq!(toasts[0].url.as_deref(), Some("https://img.example/1"));
+        // The URL replaced the copied image, so the toast doesn't say the image is on the clipboard.
+        assert_eq!(toasts[0].title, "Screenshot saved");
     });
 }
 

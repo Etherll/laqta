@@ -96,7 +96,7 @@ pub(super) struct Job {
     pub(super) upload_sound: std::sync::atomic::AtomicBool,
     /// Why the save failed, when it did. The toast reports it, since there is no saved file to name.
     pub(super) save_error: Option<String>,
-    /// The image went on the clipboard, so the toast may say so.
+    /// The image is on the clipboard, so the toast may say so. A later step that copies something else clears it.
     pub(super) copied: AtomicBool,
     /// What a text step looked for and did not find. The toast says so.
     pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
@@ -669,7 +669,10 @@ impl Job {
         self.checkpoint()?;
         let path = saved.path.clone();
         match self.clipboard(move |clipboard| clipboard.set_files(std::slice::from_ref(&path))).await {
-            Ok(()) => self.emit(TaskEvent::FileCopied { id: self.id }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::FileCopied { id: self.id });
+            }
             Err(error) => self.step_failed("copy_file", error),
         }
         Ok(())
@@ -683,7 +686,10 @@ impl Job {
         self.checkpoint()?;
         let text = saved.path.display().to_string();
         match self.clipboard(move |clipboard| clipboard.set_text(&text)).await {
-            Ok(()) => self.emit(TaskEvent::PathCopied { id: self.id, path: saved.path.clone() }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::PathCopied { id: self.id, path: saved.path.clone() });
+            }
             Err(error) => self.step_failed("copy_path", error),
         }
         Ok(())
@@ -698,7 +704,10 @@ impl Job {
         self.checkpoint()?;
         let text = dir.display().to_string();
         match self.clipboard(move |clipboard| clipboard.set_text(&text)).await {
-            Ok(()) => self.emit(TaskEvent::PathCopied { id: self.id, path: dir.to_path_buf() }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::PathCopied { id: self.id, path: dir.to_path_buf() });
+            }
             Err(error) => self.step_failed("copy_folder_path", error),
         }
         Ok(())
@@ -762,7 +771,9 @@ impl Job {
             };
             self.not_found.lock().unwrap_or_else(PoisonError::into_inner).push(missing);
         } else {
-            let _ = self.cx.ports.clipboard.set_text(&text);
+            if self.cx.ports.clipboard.set_text(&text).is_ok() {
+                self.copied.store(false, Ordering::Relaxed);
+            }
             if let Err(error) = self.cx.ports.tools.show_text(title, &text) {
                 self.step_failed(step, error);
             }
