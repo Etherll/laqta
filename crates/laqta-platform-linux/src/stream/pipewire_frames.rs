@@ -570,10 +570,13 @@ fn run(
             format: None,
             ready: Some(ready.clone()),
         })
-        .state_changed(|_, frames, _old, new| match new {
-            StreamState::Error(message) => frames.end(Err(message)),
-            StreamState::Unconnected => frames.end(Ok(())),
-            _ => {}
+        .state_changed(|_, frames, old, new| {
+            tracing::debug!(?old, ?new, "screen stream state");
+            match new {
+                StreamState::Error(message) => frames.end(Err(message)),
+                StreamState::Unconnected => frames.end(Ok(())),
+                _ => {}
+            }
         })
         .param_changed(|_, frames, id, param| frames.negotiate(id, param))
         .process(|stream, frames| {
@@ -610,7 +613,14 @@ fn run(
         return fail(&ready, "PipeWire format pod is malformed".into());
     };
     let mut params = [format];
-    if let Err(e) = stream.connect(Direction::Input, Some(node_id), StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params) {
+    // Without DONT_RECONNECT a stream whose portal went away waits in Paused, and the recording
+    // goes on repeating its last frame; with it the stream fails and the recording stops.
+    if let Err(e) = stream.connect(
+        Direction::Input,
+        Some(node_id),
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::DONT_RECONNECT,
+        &mut params,
+    ) {
         return fail(&ready, format!("PipeWire connect: {e}"));
     }
     mainloop.run();
