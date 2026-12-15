@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use laqta_domain::record::VideoCodec;
 use laqta_ports::{AppError, TaskEvent, TaskId, TaskStatus};
 
 /// Rows kept in the main window's task list.
@@ -21,6 +22,8 @@ pub struct TaskRow {
     pub error: Option<String>,
     /// Its upload is being sent.
     pub uploading: bool,
+    /// A recording that can still be stopped, with its length so far in seconds.
+    pub recording: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,6 +59,33 @@ pub fn status_label(status: TaskStatus) -> &'static str {
         TaskStatus::Failed => "Failed",
         TaskStatus::Completed => "Completed",
     }
+}
+
+/// Whether `detail` only names an earlier status, so the next status replaces it.
+fn is_status_word(detail: &str) -> bool {
+    use TaskStatus::*;
+    [InQueue, Preparing, Working, Stopping, Stopped, Failed, Completed].into_iter().any(|s| status_label(s) == detail)
+}
+
+/// A recording's length as a clock: "4:05", and past an hour "1:15:12".
+pub fn clock(secs: u32) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The format of an animated recording, as its bar and row name it: none for a video.
+pub fn animation_name(codec: VideoCodec) -> Option<&'static str> {
+    match codec {
+        VideoCodec::Gif => Some("GIF"),
+        VideoCodec::WebP => Some("WebP"),
+        VideoCodec::Apng => Some("APNG"),
+        _ => None,
+    }
+}
+
+/// A recording row's title: what it records, so a GIF and a video started by neighbouring shortcuts are told apart.
+fn recording_title(codec: VideoCodec) -> String {
+    format!("{} recording", animation_name(codec).unwrap_or("Video"))
 }
 
 /// How a status reads at a glance: the view picks a colour per tone and always shows the label too.
@@ -123,6 +153,7 @@ impl TaskList {
                         url: None,
                         error: None,
                         uploading: false,
+                        recording: None,
                     },
                 );
                 self.rows.truncate(MAX_ROWS);
@@ -139,13 +170,19 @@ impl TaskList {
         if self.dismissed.contains(&event.id()) {
             return;
         }
+        // A recording cancelled before it began (Esc on its area) leaves no row, as a cancelled capture leaves none.
+        if matches!(event, TaskEvent::RecordingFailed { error: AppError::Cancelled, .. }) && !self.rows.iter().any(|r| r.id == event.id()) {
+            return;
+        }
         let row = self.row(event.id());
         match event {
             TaskEvent::StatusChanged { status, .. } => {
                 row.status = *status;
                 let settled = matches!(status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Stopped);
                 row.uploading &= !settled;
-                if (row.detail.is_empty() || settled) && (row.error.is_none() || *status != TaskStatus::Failed) {
+                if (row.detail.is_empty() || settled || is_status_word(&row.detail))
+                    && (row.error.is_none() || *status != TaskStatus::Failed)
+                {
                     row.detail = status_label(*status).to_string();
                 }
             }
@@ -157,8 +194,8 @@ impl TaskList {
             TaskEvent::Copied { .. } => row.detail = "Copied to clipboard".into(),
             TaskEvent::CopyFailed { reason, .. } => row.detail = format!("Copy failed: {reason}"),
             TaskEvent::Failed { error, .. } => {
-                row.error = Some(error.to_string());
-                row.detail = error.to_string();
+                row.error = Some(super::notice::reason(error));
+                row.detail = super::notice::reason(error);
             }
             TaskEvent::UploadStarted { destination, file_name, .. } => {
                 // A file picked for upload is not saved first, so no event named it yet.
@@ -181,30 +218,42 @@ impl TaskList {
                 row.url = Some(url.clone());
             }
             TaskEvent::Shortened { url, .. } => row.url = Some(url.clone()),
-            TaskEvent::RecordingCountdown { seconds_left, .. } => {
-                row.title = "Recording".into();
+            TaskEvent::RecordingCountdown { seconds_left, codec, .. } => {
+                row.title = recording_title(*codec);
                 row.status = TaskStatus::Preparing;
                 row.detail = format!("Starting in {seconds_left}");
+                row.recording = Some(0);
             }
+            // The title says it records, so the detail is the clock, as on the recording bar.
             TaskEvent::RecordingStarted { .. } | TaskEvent::RecordingResumed { .. } => {
-                row.title = "Recording".into();
+                let elapsed = row.recording.unwrap_or(0);
+                if let TaskEvent::RecordingStarted { codec, .. } = event {
+                    row.title = recording_title(*codec);
+                }
                 row.status = TaskStatus::Working;
-                row.detail = "Recording".into();
+                row.detail = clock(elapsed);
+                row.recording = Some(elapsed);
             }
             TaskEvent::RecordingTick { elapsed_secs, .. } => {
                 row.status = TaskStatus::Working;
-                row.detail = format!("Recording {}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+                row.detail = clock(*elapsed_secs);
+                row.recording = Some(*elapsed_secs);
             }
-            TaskEvent::RecordingPaused { .. } => row.detail = "Paused".into(),
-            // The row keeps its "Recording" state until the file is done; the recording bar shows the wait.
-            TaskEvent::RecordingFinishing { .. } => {}
+            TaskEvent::RecordingPaused { .. } => row.detail = format!("Paused · {}", clock(row.recording.unwrap_or(0))),
+            // Still working until the file is done, but nothing is recorded or left to stop.
+            TaskEvent::RecordingFinishing { .. } => {
+                row.detail = "Saving…".into();
+                row.recording = None;
+            }
             TaskEvent::RecordingStopped { path, .. } => {
+                row.recording = None;
                 row.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 row.path = Some(path.clone());
                 row.status = TaskStatus::Completed;
                 row.detail = "Recorded".into();
             }
             TaskEvent::RecordingFailed { error, partial, .. } => {
+                row.recording = None;
                 if row.title == NEW_ROW_TITLE {
                     row.title = "Recording".into();
                 }
@@ -213,8 +262,8 @@ impl TaskList {
                     row.detail = status_label(TaskStatus::Stopped).to_string();
                 } else {
                     row.status = TaskStatus::Failed;
-                    row.error = Some(error.to_string());
-                    row.detail = error.to_string();
+                    row.error = Some(super::notice::reason(error));
+                    row.detail = super::notice::reason(error);
                     row.path = partial.clone().or(row.path.take());
                 }
             }
@@ -290,7 +339,37 @@ mod tests {
         let id = TaskId(3);
         list.apply(&TaskEvent::Failed { id, error: laqta_ports::AppError::Io("disk full".into()) });
         list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Failed });
-        assert_eq!(list.rows()[0].detail, "i/o: disk full");
+        assert_eq!(list.rows()[0].detail, "Disk full");
+    }
+
+    #[test]
+    fn a_newer_status_replaces_an_older_one_but_not_progress() {
+        let mut list = TaskList::default();
+        let id = TaskId(6);
+        for status in [TaskStatus::InQueue, TaskStatus::Preparing, TaskStatus::Working] {
+            list.apply(&TaskEvent::StatusChanged { id, status });
+        }
+        assert_eq!(list.rows()[0].detail, "Working");
+        list.apply(&TaskEvent::Copied { id });
+        list.apply(&TaskEvent::StatusChanged { id, status: TaskStatus::Working });
+        assert_eq!(list.rows()[0].detail, "Copied to clipboard");
+    }
+
+    #[test]
+    fn a_long_recording_counts_hours() {
+        assert_eq!(clock(5), "0:05");
+        assert_eq!(clock(59 * 60 + 59), "59:59");
+        assert_eq!(clock(75 * 60 + 12), "1:15:12");
+    }
+
+    #[test]
+    fn a_failure_reads_without_its_kind() {
+        let mut list = TaskList::default();
+        let id = TaskId(5);
+        list.apply(&TaskEvent::Failed { id, error: AppError::Auth("Add an Imgur account in Settings → Uploads".into()) });
+        assert_eq!(list.rows()[0].error.as_deref(), Some("Add an Imgur account in Settings → Uploads"));
+        list.apply(&TaskEvent::Failed { id, error: AppError::TimedOut });
+        assert_eq!(list.rows()[0].detail, "The service took too long to answer.");
     }
 
     #[test]
@@ -300,7 +379,7 @@ mod tests {
         assert_eq!(list.rows()[0].title, "Capture");
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(4), error: AppError::Io("no mic".into()), partial: None });
         assert_eq!(list.rows()[0].title, "Recording");
-        assert_eq!(list.rows()[0].detail, "i/o: no mic");
+        assert_eq!(list.rows()[0].detail, "No mic");
     }
 
     #[test]
@@ -362,22 +441,33 @@ mod tests {
             id,
             seconds_left: 2,
             area: laqta_domain::geometry::PhysRect { x: 0, y: 0, width: 10, height: 10 },
+            codec: VideoCodec::Gif,
         });
         assert_eq!(list.rows()[0].status, TaskStatus::Preparing);
+        assert_eq!(list.rows()[0].recording, Some(0), "a countdown can be stopped");
         list.apply(&TaskEvent::RecordingStarted {
             id,
             area: laqta_domain::geometry::PhysRect::default(),
             show_border: true,
             hide_bar_in_video: false,
+            codec: VideoCodec::Gif,
         });
         list.apply(&TaskEvent::RecordingTick { id, elapsed_secs: 65 });
-        assert_eq!((list.rows()[0].status, list.rows()[0].detail.as_str()), (TaskStatus::Working, "Recording 1:05"));
+        assert_eq!(
+            (list.rows()[0].status, list.rows()[0].title.as_str(), list.rows()[0].detail.as_str()),
+            (TaskStatus::Working, "GIF recording", "1:05"),
+            "named by what it records"
+        );
         assert!(list.is_running());
+        list.apply(&TaskEvent::RecordingPaused { id });
+        assert_eq!(list.rows()[0].detail, "Paused · 1:05", "a pause keeps the clock, as the bar does");
+        list.apply(&TaskEvent::RecordingResumed { id });
+        assert_eq!((list.rows()[0].detail.as_str(), list.rows()[0].recording), ("1:05", Some(65)));
         list.apply(&TaskEvent::RecordingFinishing { id });
         assert_eq!(
-            (list.rows()[0].status, list.rows()[0].detail.as_str()),
-            (TaskStatus::Working, "Recording 1:05"),
-            "finishing leaves the row as it is"
+            (list.rows()[0].status, list.rows()[0].detail.as_str(), list.rows()[0].recording),
+            (TaskStatus::Working, "Saving…", None),
+            "the file is still being made, as the bar says, and there is nothing left to stop"
         );
         list.apply(&TaskEvent::RecordingStopped { id, path: "/v/a.gif".into() });
         assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Completed, "a.gif"));
@@ -387,13 +477,21 @@ mod tests {
     #[test]
     fn a_cancelled_recording_is_stopped_and_a_failed_one_shows_its_error() {
         let mut list = TaskList::default();
+        list.apply(&TaskEvent::RecordingFailed { id: TaskId(9), error: AppError::Cancelled, partial: None });
+        assert!(list.rows().is_empty(), "cancelled while its area was drawn: nothing to list");
+        list.apply(&TaskEvent::RecordingCountdown {
+            id: TaskId(1),
+            seconds_left: 3,
+            area: laqta_domain::geometry::PhysRect::default(),
+            codec: VideoCodec::X264,
+        });
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(1), error: AppError::Cancelled, partial: None });
-        assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Stopped, "Recording"));
+        assert_eq!((list.rows()[0].status, list.rows()[0].title.as_str()), (TaskStatus::Stopped, "Video recording"));
         let error = AppError::Unsupported("no active window".into());
         list.apply(&TaskEvent::RecordingFailed { id: TaskId(2), error, partial: Some("/v/p.mkv".into()) });
         let row = &list.rows()[0];
-        assert_eq!(row.status, TaskStatus::Failed);
-        assert!(row.detail.contains("no active window"), "{}", row.detail);
+        assert_eq!((row.status, row.recording), (TaskStatus::Failed, None));
+        assert_eq!(row.detail, "No active window");
         assert_eq!(row.path.as_deref(), Some(std::path::Path::new("/v/p.mkv")));
         assert!(!list.is_running());
     }

@@ -349,6 +349,47 @@ pub(crate) fn clickable_if(
     }
 }
 
+/// A round icon button that sits on a thumbnail: dark glass, white glyph.
+pub(crate) fn overlay_button(
+    group: &SharedString,
+    id: SharedString,
+    glyph: IconName,
+    tip: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let el = div()
+        .id(id)
+        .size(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::PILL)
+        .border_1()
+        // A light rim keeps the button visible on a dark picture.
+        .border_color(gpui::white().opacity(0.25))
+        .bg(gpui::black().opacity(0.62))
+        .hover(|s| s.bg(gpui::black().opacity(0.8)))
+        // Out of the way until the card is hovered, so the thumbnails read as pictures; a button
+        // reached with Tab shows itself.
+        .opacity(0.)
+        .group_hover(group.clone(), |s| s.opacity(1.))
+        .focus_visible(|s| s.opacity(1.))
+        .aria_label(tip)
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+        .child(icon(glyph, gpui::white()).size(crate::theme::icon::SM));
+    // A tab stop with a focus ring, like the rest of the window's controls.
+    clickable(
+        el,
+        move |e, w, cx| {
+            cx.stop_propagation();
+            on_click(e, w, cx)
+        },
+        cx,
+    )
+    .into_any_element()
+}
+
 /// Makes an element a keyboard tab stop with a focus ring, a pointer cursor and a click handler.
 pub(crate) fn clickable(el: Stateful<Div>, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> Stateful<Div> {
     // Every caller gives the element a 1px border, so the ring never shifts layout.

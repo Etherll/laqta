@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Render, RenderImage, ScrollEvent, Styled as _, Window, WindowDecorations, WindowKind,
@@ -24,8 +25,20 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     // `PinView` fits the window again when its display has another scale.
     let scale = crate::recording_bar::open_scale(cx);
     let (w, h) = (pixels.0 / scale, pixels.1 / scale);
+    // A capture as large as the screen starts small enough to be seen whole; scrolling zooms it.
+    let margin = crate::chrome::SCREEN_MARGIN;
+    let zoom = crate::placement::main_display(cx).map_or(1.0, |display| {
+        let area = display.visible_bounds().size;
+        fit_zoom((w, h), (f32::from(area.width) - margin, f32::from(area.height) - margin))
+    });
+    let mut bounds = crate::chrome::centered(w * zoom, window_height(h * zoom), cx);
+    // Each pin already open moves a new one down and right, so none opens hidden under another.
+    if let gpui::WindowBounds::Windowed(b) = &mut bounds {
+        let step = crate::theme::space::S6 * open_pins(cx) as f32;
+        b.origin = gpui::point(b.origin.x + step, b.origin.y + step);
+    }
     let options = WindowOptions {
-        window_bounds: Some(crate::chrome::centered(w, window_height(h), cx)),
+        window_bounds: Some(bounds),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: true,
@@ -35,9 +48,20 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
         app_id: Some("laqta-pin".into()),
         ..Default::default()
     };
-    match crate::popup::open(options, cx, |_, cx| {
-        cx.new(|cx| PinView { image: render, pixels, scale, zoom: 1.0, focus: cx.focus_handle() })
-    }) {
+    let open = |_: &mut Window, cx: &mut App| {
+        cx.new(|cx| {
+            cx.spawn(async |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(HINT_SECONDS)).await;
+                let _ = this.update(cx, |this: &mut PinView, cx| {
+                    this.hint = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+            PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle(), hint: true }
+        })
+    };
+    match crate::popup::open(options, cx, open) {
         Ok(handle) => {
             cx.default_global::<Pins>().0.push(handle.into());
         }
@@ -45,10 +69,26 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     }
 }
 
+/// How long a new pin says how to use it.
+const HINT_SECONDS: u64 = 3;
+
+/// The zoom that fits `image` into `room`, never above one.
+fn fit_zoom(image: (f32, f32), room: (f32, f32)) -> f32 {
+    (room.0 / image.0).min(room.1 / image.1).clamp(0.1, 1.0)
+}
+
 /// The window is never shorter than the shortest one the platform opens. A shorter image keeps its
 /// own size inside it, centred.
 fn window_height(image_height: f32) -> f32 {
     image_height.max(crate::popup::min_height())
+}
+
+/// How many pins are open. Forgets the ones closed since.
+fn open_pins(cx: &mut App) -> usize {
+    let windows = cx.windows();
+    let pins = &mut cx.default_global::<Pins>().0;
+    pins.retain(|h| windows.iter().any(|w| w.window_id() == h.window_id()));
+    pins.len()
 }
 
 pub(crate) fn close_all(cx: &mut App) {
@@ -65,6 +105,8 @@ struct PinView {
     scale: f32,
     zoom: f32,
     focus: FocusHandle,
+    /// The gestures line, shown while the pin is new.
+    hint: bool,
 }
 
 impl PinView {
@@ -97,6 +139,9 @@ impl Render for PinView {
             .border_1()
             .border_color(crate::theme::extra(cx).info)
             .child(img(self.image.clone()).w(px(w)).h(px(h)))
+            .when(self.hint && w >= 240., |d| {
+                d.child(crate::overlay_tools::hint(w, "Drag to move · Scroll to zoom · Double-click to close"))
+            })
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
                 if ev.click_count >= 2 {
                     window.remove_window();
@@ -113,11 +158,24 @@ impl Render for PinView {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
                 let next = (this.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.1, 8.0);
+                this.hint = false;
                 if (next - this.zoom).abs() > f32::EPSILON {
                     this.zoom = next;
                     this.fit(window);
                     cx.notify();
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_larger_than_the_screen_starts_zoomed_out_to_fit() {
+        assert_eq!(fit_zoom((400., 300.), (1584., 984.)), 1.0);
+        assert_eq!(fit_zoom((3168., 984.), (1584., 984.)), 0.5);
+        assert_eq!(fit_zoom((1584., 1968.), (1584., 984.)), 0.5);
     }
 }

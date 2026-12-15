@@ -11,6 +11,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use crate::theme::{radius, text};
 use crate::widgets::{self, Pill};
 use laqta_domain::geometry::PhysRect;
+use laqta_domain::record::VideoCodec;
 use laqta_ports::TaskEvent;
 
 use crate::runtime::UiState;
@@ -54,6 +55,8 @@ struct Bar {
     excluded: bool,
     /// Where the bar was meant to open (not on Wayland), until its first render checked it.
     wanted_y: Option<gpui::Pixels>,
+    /// What it records to: an animation names its format where a video says REC.
+    codec: VideoCodec,
 }
 
 struct Countdown {
@@ -189,7 +192,9 @@ pub(crate) fn resync(cx: &mut App) {
 pub(crate) fn on_event(event: &TaskEvent, cx: &mut App) {
     match event {
         TaskEvent::RecordingCountdown { seconds_left, area, .. } => countdown(*seconds_left, *area, cx),
-        TaskEvent::RecordingStarted { area, show_border, hide_bar_in_video, .. } => start(*area, *show_border, *hide_bar_in_video, cx),
+        TaskEvent::RecordingStarted { area, show_border, hide_bar_in_video, codec, .. } => {
+            start(*area, *show_border, *hide_bar_in_video, *codec, cx)
+        }
         TaskEvent::RecordingFinishing { .. } => update(cx, |b| b.saving = true),
         TaskEvent::RecordingTick { elapsed_secs, .. } => update(cx, |b| b.elapsed = *elapsed_secs),
         TaskEvent::RecordingPaused { .. } => update(cx, |b| b.paused = true),
@@ -203,9 +208,7 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
     if let Some(h) = cx.global::<UiState>().recording.countdown {
         let ok = h
             .update(cx, |root, _, cx| {
-                if let Ok(root) = root.downcast::<Root>()
-                    && let Ok(view) = root.read(cx).view().clone().downcast::<Countdown>()
-                {
+                if let Ok(view) = root.downcast::<Countdown>() {
                     view.update(cx, |c, cx| {
                         c.seconds = seconds;
                         cx.notify();
@@ -228,9 +231,9 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
     let place = if is_wayland() { Place::Center } else { Place::At(at) };
     if let Ok(handle) = crate::popup::open(popup_on(place, side, display, cx), cx, |window, cx| {
         exclude_from_capture(window, cx);
-        let view = cx.new(|_| Countdown { seconds });
-        // The view is rounded: keep the root's square theme background out of the corners.
-        cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
+        // The view itself, as a toast is: a Root would draw a window frame (a square border and
+        // shadow) around the round countdown on a Wayland compositor.
+        cx.new(|_| Countdown { seconds })
     }) {
         cx.global_mut::<UiState>().recording.countdown = Some(handle.into());
     }
@@ -268,7 +271,7 @@ pub(crate) fn open_scale(cx: &mut App) -> f32 {
 }
 
 /// `border` and `hide_in_video` are the started task's own settings (a workflow can override the defaults).
-fn start(area: PhysRect, border: bool, hide_in_video: bool, cx: &mut App) {
+fn start(area: PhysRect, border: bool, hide_in_video: bool, codec: VideoCodec, cx: &mut App) {
     // A second start for the same recording (its area was clipped to one monitor) replaces the bar
     // and border, so every window this recording opened is closed first. Its clock and pause carry over.
     let (elapsed, paused) = current_bar(cx).map_or((0, false), |b| (b.elapsed, b.paused));
@@ -287,6 +290,7 @@ fn start(area: PhysRect, border: bool, hide_in_video: bool, cx: &mut App) {
         hide_in_video,
         excluded: (cx.global::<UiState>().services.excludes_from_capture)(),
         wanted_y: None,
+        codec,
     };
     open_bar(bar, cx);
 }
@@ -416,8 +420,10 @@ fn bar_bounds(area: PhysRect, scale: f32, bar: gpui::Size<gpui::Pixels>, cx: &Ap
     } else {
         (a.origin.y + a.size.height).min(bottom) - bar.height - px(8.0)
     };
-    let right = (screen.origin.x + screen.size.width - bar.width).max(screen.origin.x);
-    Bounds { origin: point(a.origin.x.clamp(screen.origin.x, right), y), size: bar }
+    // As far from the screen's sides as from the area.
+    let left = screen.origin.x + px(8.0);
+    let right = (screen.origin.x + screen.size.width - bar.width - px(8.0)).max(left);
+    Bounds { origin: point(a.origin.x.clamp(left, right), y), size: bar }
 }
 
 /// Windows can't make a window shorter than a title bar. There the top and bottom strips are this
@@ -584,7 +590,7 @@ impl Render for Bar {
         let app = cx.global::<UiState>().services.app.clone();
         let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
         let paused = self.paused;
-        let time = format!("{:02}:{:02}", self.elapsed / 60, self.elapsed % 60);
+        let time = crate::presenters::task_list::clock(self.elapsed);
         let t = cx.theme();
         let x = crate::theme::extra(cx);
         // Paused reads as amber plus the word, so colour is never the only cue.
@@ -593,7 +599,7 @@ impl Render for Bar {
         } else if paused {
             (x.warning, "Paused")
         } else {
-            (t.danger, "REC")
+            (t.danger, crate::presenters::task_list::animation_name(self.codec).unwrap_or("REC"))
         };
         let saving = self.saving;
         div()
@@ -603,7 +609,7 @@ impl Render for Bar {
             .items_center()
             .gap(px(6.))
             .pl(px(14.))
-            .pr(px(4.))
+            .pr(px(8.))
             .rounded(radius::PILL)
             .bg(x.card)
             .border_1()
@@ -612,22 +618,24 @@ impl Render for Bar {
             .text_color(t.foreground)
             .child(div().size(px(8.)).rounded(radius::PILL).bg(dot))
             .child(div().text_size(text::CAPTION).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(state))
-            .child(div().w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
+            .child(div().min_w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
             // Once stopped, the file is still being written: nothing left to press.
             .when(saving, |d| {
-                d.child(div().text_size(text::CAPTION).text_color(t.muted_foreground).child("Writing the file, this can take a moment"))
+                d.child(div().min_w_0().truncate().text_size(text::CAPTION).text_color(t.muted_foreground).child("This can take a moment"))
             })
+            // At the right end, so Stop and Abort stay put when Pause turns into Resume.
             .when(!saving, |d| {
-                d.child(widgets::pill(
-                    "pause",
-                    if paused { "Resume" } else { "Pause" },
-                    Pill::Default,
-                    true,
-                    move |_, _, _| if paused { a1.recording_resume() } else { a1.recording_pause() },
-                    cx,
-                ))
-                .child(widgets::pill("stop", "Stop", Pill::Dark, true, move |_, _, _| a2.recording_stop(), cx))
-                .child(widgets::pill("abort", "Abort", Pill::Ghost, true, move |_, _, _| a3.recording_abort(), cx))
+                d.child(div().flex_1())
+                    .child(widgets::pill(
+                        "pause",
+                        if paused { "Resume" } else { "Pause" },
+                        Pill::Default,
+                        true,
+                        move |_, _, _| if paused { a1.recording_resume() } else { a1.recording_pause() },
+                        cx,
+                    ))
+                    .child(widgets::pill("stop", "Stop", Pill::Dark, true, move |_, _, _| a2.recording_stop(), cx))
+                    .child(widgets::pill("abort", "Abort", Pill::Ghost, true, move |_, _, _| a3.recording_abort(), cx))
             })
     }
 }

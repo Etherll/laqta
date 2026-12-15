@@ -53,6 +53,30 @@ pub(crate) fn open(cx: &mut App) {
     }
 }
 
+/// A settings page another window links to.
+#[derive(Clone, Copy)]
+pub(crate) enum Link {
+    AfterCapture,
+    Shortcuts,
+}
+
+/// Opens Settings on the page `link` names.
+pub(crate) fn open_on(link: Link, cx: &mut App) {
+    open(cx);
+    let page = match link {
+        Link::AfterCapture => Page::AfterCapture,
+        Link::Shortcuts => Page::Workflows,
+    };
+    let Some(handle) = cx.global::<UiState>().settings else { return };
+    let _ = handle.update(cx, |root, window, cx| {
+        if let Ok(root) = root.downcast::<Root>()
+            && let Ok(view) = root.read(cx).view().clone().downcast::<SettingsWindow>()
+        {
+            view.update(cx, |this, cx| this.show_page(page, window, cx));
+        }
+    });
+}
+
 /// What a path setting's Browse button picks.
 #[derive(Clone, Copy)]
 enum PathPick {
@@ -707,6 +731,19 @@ impl SettingsWindow {
         input
     }
 
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.highlight = None;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        // Leaving the page ends a recording, so the global shortcuts work again.
+        self.recording = None;
+        self.sync_key_hook(window, cx);
+        cx.notify();
+    }
+
     /// Opens a search result: its page, with its row highlighted, and the search emptied.
     fn open_hit(&mut self, page: usize, section: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
         self.page = PAGES[page].0;
@@ -792,12 +829,8 @@ impl SettingsWindow {
         let hits = search(index, &self.query);
         let heading = summary(hits.len(), &self.query);
         if hits.is_empty() {
-            let body = widgets::empty_state(
-                IconName::Search,
-                "Nothing here by that name",
-                "Try another word, like “sound”, “format” or “upload”.",
-                cx,
-            );
+            let body =
+                widgets::empty_state(IconName::Search, "Nothing matches", "Try another word, like “sound”, “format” or “upload”.", cx);
             return (heading, div().child(body));
         }
         let t = cx.theme();
@@ -1160,7 +1193,8 @@ impl SettingsWindow {
         list
     }
     fn general(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let data_dir = cx.global::<UiState>().services.data_dir.display().to_string();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let data_dir = crate::presenters::copy::home_path(&cx.global::<UiState>().services.data_dir, home.as_deref());
         let themes = [(Theme::System, "System"), (Theme::Light, "Light"), (Theme::Dark, "Dark")];
         let theme_reset = self.value_reset("theme-reset", &themes, |s| s.theme, |this, t, cx| this.set_theme(t, cx), cx);
         let theme = themes
@@ -1884,7 +1918,7 @@ impl SettingsWindow {
                     .child(self.input_row(
                         "rec-target-size-reset",
                         "Fit to a target size",
-                        Some("Megabytes; 0 is off. A video over this size is encoded again after you stop, at a lower quality and, if needed, a smaller picture, without sharp colored text or a keyframe interval. Saving takes longer, uses the processor and can't be cancelled. The smaller file replaces the recording; if it can't be made to fit, the recording is kept as it is."),
+                        Some("Megabytes. 0 is off. A video over this size is encoded again after you stop, at a lower quality and, if needed, a smaller picture, without sharp colored text or a keyframe interval. Saving takes longer, uses the processor and can't be cancelled. The smaller file replaces the recording; if it can't be made to fit, the recording is kept as it is."),
                         Slot::Number,
                         &self.rec.target_size,
                         |d| &d.rec_target_size,
@@ -1954,7 +1988,7 @@ impl SettingsWindow {
                 widgets::section("While recording", cx)
                     .child(self.sw(
                         "rec-cursor",
-                        "Show the cursor in videos",
+                        "Show the cursor in recordings",
                         Some("Screenshots have their own setting under Capture."),
                         |s| s.defaults.recording.show_cursor,
                         rec(|r, c| r.show_cursor = c),
@@ -2097,7 +2131,7 @@ impl SettingsWindow {
                     .child(self.input_row(
                         "rec-keyframe-reset",
                         "Keyframe interval",
-                        Some("Seconds; 0 lets the encoder choose. Short intervals make seeking and trimming exact and files bigger."),
+                        Some("Seconds. 0 lets the encoder choose. Short intervals make seeking and trimming exact and files bigger."),
                         Slot::Number,
                         &self.rec.keyframe,
                         |d| &d.rec_keyframe,
@@ -2572,7 +2606,12 @@ impl SettingsWindow {
                 Some(if changed == 0 {
                     "Every setting is at its default.".to_owned()
                 } else {
-                    format!("Puts {changed} changed settings back to their defaults. Accounts, custom uploaders, effect presets, watch folders, history and the shortcuts and models you added stay.")
+                    let what = if changed == 1 {
+                        "the changed setting back to its default".to_owned()
+                    } else {
+                        format!("{changed} changed settings back to their defaults")
+                    };
+                    format!("Puts {what}. Accounts, custom uploaders, effect presets, watch folders, history and the shortcuts and models you added stay.")
                 }),
                 widgets::pill("reset-all", "Reset all…", Pill::Default, false, cx.listener(|this, _, window, cx| this.confirm_reset(Scope::All, window, cx)), cx)
                     .when(changed == 0, |p| p.opacity(0.5)),
@@ -2638,6 +2677,13 @@ impl SettingsWindow {
         let services = cx.global::<UiState>().services.clone();
         let u = &self.draft.defaults.upload;
         let destinations = services.uploaders.destination_list();
+        // The accounts as typed so far, as Save collects them.
+        let mut hosts = self.draft.hosts.clone();
+        for (account, inputs) in hosts.iter_mut().zip(&self.hosts) {
+            for (key, _, input) in inputs.iter().filter(|(_, secret, _)| !secret) {
+                account.values.insert(key.to_string(), Self::value(input, cx));
+            }
+        }
         let mut dest = widgets::section("Destinations", cx);
         for (kind, label, description) in [
             (DestKind::Image, "Images", "Captures and image files."),
@@ -2679,6 +2725,7 @@ impl SettingsWindow {
                     )
                 })
                 .collect();
+            let description = present::destination_note(&current, &hosts).unwrap_or(description);
             dest = dest.child(widgets::row_with(
                 label,
                 Some(description),
@@ -2972,8 +3019,15 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| match r {
-                Ok(Some(rep)) => this
-                    .report(Ok(format!("Imported {} items ({} already there, {} unreadable).", rep.imported, rep.skipped, rep.failed)), cx),
+                Ok(Some(rep)) => this.report(
+                    Ok(format!(
+                        "Imported {} ({} already there, {} unreadable).",
+                        crate::presenters::copy::count(rep.imported as usize, "item", "items"),
+                        rep.skipped,
+                        rep.failed
+                    )),
+                    cx,
+                ),
                 Ok(None) => {}
                 Err(e) => this.report(Err(format!("Import failed: {e}")), cx),
             });
@@ -3190,7 +3244,7 @@ impl SettingsWindow {
                     .child(self.sw(
                         "cursor",
                         "Show the cursor in screenshots",
-                        Some("Also covers scrolling capture. Videos have their own setting under Recording."),
+                        Some("Also covers scrolling capture. Recordings have their own setting under Recording."),
                         |s| s.defaults.capture.show_cursor,
                         |this, v| this.draft.defaults.capture.show_cursor = v,
                         cx,
@@ -3331,7 +3385,7 @@ impl SettingsWindow {
                 widgets::section("Fixed areas", cx)
                     .child(self.input_row("custom-region-reset", 
                         "Custom area",
-                        Some("x, y, width, height in pixels, used by “Capture custom region”."),
+                        Some("x, y, width, height in pixels, used by “Capture custom region” and by recording the custom region."),
                         Slot::Field,
                         &self.custom_region, |d| &d.custom_region,
                         cx,
@@ -3914,18 +3968,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut nav = div().w(px(232.)).flex_none().flex().flex_col().gap(px(2.)).p(space::S3).pt(space::S1);
         for (page, label, glyph) in PAGES {
-            let listener = cx.listener(move |this, _, window, cx| {
-                this.page = page;
-                this.highlight = None;
-                if !this.query.is_empty() {
-                    this.query.clear();
-                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                }
-                // Leaving the page ends a recording, so the global shortcuts work again.
-                this.recording = None;
-                this.sync_key_hook(window, cx);
-                cx.notify();
-            });
+            let listener = cx.listener(move |this, _, window, cx| this.show_page(page, window, cx));
             // While searching, no page is the current one: the results stand in for a page.
             let current = self.page == page && self.query.trim().is_empty();
             nav = nav.child(widgets::nav_row(SharedString::from(format!("nav-{label}")), glyph, label, current, listener, cx));

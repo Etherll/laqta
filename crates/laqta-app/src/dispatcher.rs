@@ -544,7 +544,10 @@ impl App {
             }
             Action::RectangleRegion | Action::RectangleLight | Action::RectangleTransparent => self.region(ts).await,
             Action::CustomRegion => {
-                let rect = ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set a custom region in settings".into()))?;
+                let rect = ts
+                    .capture
+                    .custom_region
+                    .ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".into()))?;
                 let frames = self.frames(&ts).await?;
                 self.crop(frames, vec![rect], None, ts).await
             }

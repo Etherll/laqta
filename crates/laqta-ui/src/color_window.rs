@@ -174,7 +174,8 @@ fn swatch(
         .border_1()
         .border_color(ring.opacity(0.12))
         .when(current, |d| d.border_2().border_color(ring))
-        .hover(|s| s.opacity(0.85))
+        // Fading the swatch would show a different color than the one a click picks.
+        .when(!current, |d| d.hover(move |s| s.border_color(ring.opacity(0.35))))
         .tooltip(move |window, cx| Tooltip::new(hex.clone()).build(window, cx))
         .map(|el| widgets::clickable(el, cx.listener(move |this, _, window, cx| on_click(this, window, cx)), cx))
 }

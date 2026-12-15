@@ -160,8 +160,9 @@ impl RemoteWindow {
                     }
                     Err(e) => {
                         this.entries.clear();
-                        this.listed = Some(Err(e.to_string()));
-                        Flash::notice(this, Notice::failure_text("Couldn't list the folder", &e.to_string()), cx);
+                        let error = laqta_ports::AppError::from(e);
+                        this.listed = Some(Err(crate::presenters::notice::reason(&error)));
+                        Flash::notice(this, Notice::failure("Couldn't list the folder", &error), cx);
                     }
                 }
                 cx.notify();

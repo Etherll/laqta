@@ -39,9 +39,10 @@ impl LibraryTab {
 
 /// The history query behind a tab.
 pub fn query(tab: LibraryTab, search: &str, limit: u32) -> HistoryQuery {
-    let text = search.trim();
+    let (text, tag) = super::history::search_terms(search);
     HistoryQuery {
-        text: (!text.is_empty()).then(|| text.to_string()),
+        text,
+        tag,
         kind: match tab {
             LibraryTab::Images => Some(HistoryKind::Image),
             LibraryTab::Files => Some(HistoryKind::File),
@@ -98,6 +99,7 @@ pub enum CardGlyph {
     Image,
     Text,
     File,
+    Video,
     Link,
 }
 
@@ -133,12 +135,7 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
         name: row.title,
         when: relative_when(item.time, now),
         meta,
-        glyph: match item.kind {
-            HistoryKind::Image => CardGlyph::Image,
-            HistoryKind::Text => CardGlyph::Text,
-            HistoryKind::File => CardGlyph::File,
-            HistoryKind::Url => CardGlyph::Link,
-        },
+        glyph: row.glyph,
         path: row.path,
         url: row.url,
         short_url: row.short_url,
@@ -146,6 +143,25 @@ pub fn card(item: &HistoryItem, now: DateTime) -> LibraryCard {
         is_image: item.kind == HistoryKind::Image,
         missing: false,
     }
+}
+
+/// What stands for `item` when it has no thumbnail.
+pub fn glyph(item: &HistoryItem) -> CardGlyph {
+    match item.kind {
+        HistoryKind::Image => CardGlyph::Image,
+        HistoryKind::Text => CardGlyph::Text,
+        HistoryKind::File if is_video(&item.file_name) => CardGlyph::Video,
+        HistoryKind::File => CardGlyph::File,
+        HistoryKind::Url => CardGlyph::Link,
+    }
+}
+
+/// A recording or another video, told by its extension.
+pub(crate) fn is_video(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["mp4", "webm", "mkv", "mov", "avi", "m4v"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -234,6 +250,9 @@ mod tests {
     fn tabs_filter_by_kind_and_link() {
         assert_eq!(query(LibraryTab::Images, "", 24).kind, Some(HistoryKind::Image));
         assert_eq!(query(LibraryTab::Recent, "  cat ", 24).text.as_deref(), Some("cat"));
+        // A #tag filters by tag, as in the history window.
+        let tagged = query(LibraryTab::Recent, "#bug cat", 24);
+        assert_eq!((tagged.text.as_deref(), tagged.tag.as_deref()), (Some("cat"), Some("bug")));
         let uploads = query(LibraryTab::Uploads, "", 24);
         assert!(uploads.uploaded);
         assert_eq!(uploads.limit, 24);
@@ -257,6 +276,10 @@ mod tests {
         };
         let c = card(&item, date(2026, 11, 8).at(12, 0, 0, 0));
         assert_eq!(c.meta, "10×5 · 2.0 KB");
+        let video = HistoryItem { kind: HistoryKind::File, file_name: "Laqta_1.MP4".into(), ..item.clone() };
+        assert_eq!(card(&video, date(2026, 11, 8).at(12, 0, 0, 0)).glyph, CardGlyph::Video);
+        let file = HistoryItem { kind: HistoryKind::File, file_name: "notes.zip".into(), ..item.clone() };
+        assert_eq!(card(&file, date(2026, 11, 8).at(12, 0, 0, 0)).glyph, CardGlyph::File);
         assert_eq!(c.when, "Today 00:00");
         assert_eq!(c.short_url, None);
         let shortened = HistoryItem { url: Some("https://h/a.png".into()), short_url: Some("https://s/x".into()), ..item };

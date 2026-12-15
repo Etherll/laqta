@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::Duration;
@@ -522,10 +522,8 @@ fn record_saved(history: &History, path: &Path, now: jiff::civil::DateTime) -> R
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "saved path has no UTF-8 file name"))?;
     let kind = kind_for_path(path);
-    let (width, height) = match image_dimensions(path) {
-        Some((width, height)) if kind == HistoryKind::Image => (Some(width), Some(height)),
-        _ => (None, None),
-    };
+    let size = if kind == HistoryKind::Image { image_dimensions(path) } else { video_dimensions(path) };
+    let (width, height) = size.map_or((None, None), |(width, height)| (Some(width), Some(height)));
     history.add(&NewHistoryItem {
         time: now,
         kind,
@@ -688,6 +686,120 @@ fn jpeg_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
             _ => file.seek_relative(i64::from(u16::from_be_bytes([high, low])).checked_sub(2)?).ok()?,
         }
     }
+}
+
+/// Width and height of the first video track of an MP4, MOV, MKV or WebM file. `None` for other
+/// files, or when the header does not read. Only the boxes or elements on the way are read.
+fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let read: fn(&mut io::BufReader<fs::File>) -> Option<(u32, u32)> = match extension.as_str() {
+        "mp4" | "m4v" | "mov" => mp4_dimensions,
+        "mkv" | "webm" => matroska_dimensions,
+        _ => return None,
+    };
+    read(&mut io::BufReader::new(fs::File::open(path).ok()?))
+}
+
+/// The size in the track header (tkhd) of the first track that has one, so not a sound track. The
+/// movie box may come before or after the media data.
+fn mp4_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
+    let end = file.seek(SeekFrom::End(0)).ok()?;
+    let movie = mp4_box(file, 0, end, b"moov")?;
+    let mut at = movie.0;
+    while let Some(track) = mp4_box(file, at, movie.1, b"trak") {
+        at = track.1;
+        let Some((header_at, _)) = mp4_box(file, track.0, track.1, b"tkhd") else { continue };
+        file.seek(SeekFrom::Start(header_at)).ok()?;
+        // Version 1 has 64-bit times. Then come layer, group, volume and the matrix, 52 bytes.
+        let times = if header::<4>(file)?[0] == 1 { 32 } else { 20 };
+        file.seek(SeekFrom::Current(times + 52)).ok()?;
+        let Some(size) = header::<8>(file) else { continue };
+        let side = |at: usize| u32::from_be_bytes([size[at], size[at + 1], size[at + 2], size[at + 3]]) >> 16;
+        if side(0) > 0 && side(4) > 0 {
+            return Some((side(0), side(4)));
+        }
+    }
+    None
+}
+
+/// Where the content of the first `kind` box between `from` and `to` starts and ends.
+fn mp4_box(file: &mut (impl Read + Seek), mut from: u64, to: u64, kind: &[u8; 4]) -> Option<(u64, u64)> {
+    while from + 8 <= to {
+        file.seek(SeekFrom::Start(from)).ok()?;
+        let head = header::<8>(file)?;
+        let (start, size) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            1 => (from + 16, u64::from_be_bytes(header::<8>(file)?)),
+            0 => (from + 8, to - from),
+            size => (from + 8, u64::from(size)),
+        };
+        let stop = from.checked_add(size).filter(|stop| *stop >= start)?.min(to);
+        if &head[4..] == kind {
+            return Some((start, stop));
+        }
+        from = stop;
+    }
+    None
+}
+
+/// The PixelWidth and PixelHeight of the first video track, from the Tracks element that comes
+/// before the first cluster. Segment, Tracks, TrackEntry and Video are read into; the rest is skipped.
+fn matroska_dimensions(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
+    const EBML: u64 = 0x1A45_DFA3;
+    const SEGMENT: u64 = 0x1853_8067;
+    const TRACKS: u64 = 0x1654_AE6B;
+    const TRACK_ENTRY: u64 = 0xAE;
+    const VIDEO: u64 = 0xE0;
+    const CLUSTER: u64 = 0x1F43_B675;
+    const PIXEL_WIDTH: u64 = 0xB0;
+    const PIXEL_HEIGHT: u64 = 0xBA;
+    if ebml_number(file, true)?.0 != EBML {
+        return None;
+    }
+    let (size, _) = ebml_number(file, false)?;
+    file.seek(SeekFrom::Current(i64::try_from(size).ok()?)).ok()?;
+    let (mut width, mut height) = (None, None);
+    loop {
+        let (id, _) = ebml_number(file, true)?;
+        let (size, size_len) = ebml_number(file, false)?;
+        match id {
+            SEGMENT | TRACKS | TRACK_ENTRY | VIDEO => continue,
+            CLUSTER => return None,
+            PIXEL_WIDTH | PIXEL_HEIGHT if size <= 8 => {
+                let mut value = 0u64;
+                for _ in 0..size {
+                    value = value << 8 | u64::from(header::<1>(file)?[0]);
+                }
+                let value = u32::try_from(value).ok()?;
+                if id == PIXEL_WIDTH {
+                    width = Some(value)
+                } else {
+                    height = Some(value)
+                }
+                if let (Some(width), Some(height)) = (width, height) {
+                    return (width > 0 && height > 0).then_some((width, height));
+                }
+            }
+            // An element of unknown size can't be skipped.
+            _ if size == (1 << (7 * size_len)) - 1 => return None,
+            _ => {
+                file.seek(SeekFrom::Current(i64::try_from(size).ok()?)).ok()?;
+            }
+        }
+    }
+}
+
+/// An EBML variable-length number and its length in bytes. An element ID keeps its length marker.
+fn ebml_number(file: &mut impl Read, keep_marker: bool) -> Option<(u64, u32)> {
+    let first = header::<1>(file)?[0];
+    let len = first.leading_zeros() + 1;
+    if len > 8 {
+        return None;
+    }
+    let mut value = if keep_marker { u64::from(first) } else { u64::from(first) & (0xff >> len) };
+    for _ in 1..len {
+        value = value << 8 | u64::from(header::<1>(file)?[0]);
+    }
+    Some((value, len))
 }
 
 /// Width and height from the IHDR chunk of a PNG file.

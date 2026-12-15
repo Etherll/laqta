@@ -13,6 +13,8 @@ pub fn tray_menu(settings: &Settings) -> TrayMenu {
             item("Capture active window", Action::ActiveWindow),
             item("Capture active monitor", Action::ActiveMonitor),
             item("Capture last region", Action::LastRegion),
+            item("Record video", Action::ScreenRecorder),
+            item("Record GIF", Action::ScreenRecorderGif),
             item("Open main window", Action::OpenMainWindow),
             item("History", Action::OpenHistory),
             item("Settings", Action::OpenSettings),
@@ -35,8 +37,10 @@ mod tests {
         assert_eq!(menu.tooltip, "Laqta");
         assert_eq!(menu.default_action, Action::OpenMainWindow);
         let got: Vec<_> = menu.items.iter().map(|i| (i.label.as_str(), i.action)).collect();
-        assert_eq!(got.len(), 10);
+        assert_eq!(got.len(), 12);
         assert!(got.contains(&("Capture fullscreen", Action::PrintScreen)));
+        assert!(got.contains(&("Record video", Action::ScreenRecorder)), "the recordings the home page offers");
+        assert!(got.contains(&("Record GIF", Action::ScreenRecorderGif)));
         assert!(got.contains(&("Open screenshots folder", Action::OpenScreenshotsFolder)));
         assert_eq!(got.last(), Some(&("Quit Laqta", Action::ExitLaqta)));
     }

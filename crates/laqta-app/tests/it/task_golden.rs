@@ -259,7 +259,7 @@ fn capture_ok() {
         assert_eq!((copied[0].width(), copied[0].height()), (8, 4));
         let toasts = rig.notifier.toasts.lock().unwrap();
         assert_eq!(toasts.len(), 1);
-        assert_eq!(toasts[0].title, "Screenshot saved");
+        assert_eq!(toasts[0].title, "Screenshot saved and copied");
         assert_eq!(toasts[0].path.as_deref(), Some(saved_png(tmp.path()).as_path()));
     });
 }
@@ -633,7 +633,10 @@ fn upload_ok() {
         assert_eq!(requests[0].data, UploadData::Bytes(std::fs::read(saved_png(tmp.path())).unwrap()));
         assert_eq!(*rig.clipboard.texts.lock().unwrap(), vec!["https://img.example/1".to_owned()]);
         // The toast carries the URL, so the UI can offer it.
-        assert_eq!(rig.notifier.toasts.lock().unwrap()[0].url.as_deref(), Some("https://img.example/1"));
+        let toasts = rig.notifier.toasts.lock().unwrap();
+        assert_eq!(toasts[0].url.as_deref(), Some("https://img.example/1"));
+        // The URL replaced the copied image, so the toast doesn't say the image is on the clipboard.
+        assert_eq!(toasts[0].title, "Screenshot saved");
     });
 }
 
@@ -711,7 +714,7 @@ fn upload_auth_fails_no_retry() {
         let toasts = rig.notifier.toasts.lock().unwrap();
         assert_eq!(toasts.len(), 1, "the failure is told even with no window open");
         assert_eq!((toasts[0].title.as_str(), toasts[0].path.clone()), ("Upload failed", Some(saved_png(tmp.path()))));
-        assert!(toasts[0].body.contains("bad token"), "{}", toasts[0].body);
+        assert_eq!(toasts[0].body, "Bad token", "the body says why, without the kind of error");
     });
 }
 
@@ -1353,6 +1356,24 @@ fn nothing_to_read_is_said() {
         let toast = toasts.last().unwrap();
         assert_eq!(toast.title, "Screenshot saved");
         assert!(toast.body.starts_with("No text found. "), "{}", toast.body);
+    });
+}
+
+/// Text read from a capture that is not kept, when the user turns down the model download: nothing was
+/// kept or read, so no toast says a screenshot was taken.
+#[test]
+fn a_declined_read_shows_no_toast() {
+    in_compute_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let spawner = Arc::new(InlineSpawner::default());
+        let rig = build(ClipboardBehaviour::Succeed, spawner.clone(), with_flags(tmp.path(), AfterCaptureTasks::DO_OCR));
+        *rig.ocr.error.lock().unwrap() = Some(PortError::Cancelled);
+        let mut events = rig.app.events();
+
+        dispatch_and_trace(&rig, &spawner, &mut events, tmp.path(), Action::PrintScreen);
+
+        assert!(rig.notifier.toasts.lock().unwrap().is_empty());
+        assert!(rig.tools.texts.lock().unwrap().is_empty());
     });
 }
 

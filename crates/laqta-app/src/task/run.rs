@@ -61,6 +61,7 @@ pub(super) async fn capture(
         save_error: None,
         copied: Default::default(),
         not_found: Default::default(),
+        declined: Default::default(),
     };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here. A panic is not: it ends the job as a
@@ -95,10 +96,12 @@ pub(super) struct Job {
     pub(super) upload_sound: std::sync::atomic::AtomicBool,
     /// Why the save failed, when it did. The toast reports it, since there is no saved file to name.
     pub(super) save_error: Option<String>,
-    /// The image went on the clipboard, so the toast may say so.
+    /// The image is on the clipboard, so the toast may say so. A later step that copies something else clears it.
     pub(super) copied: AtomicBool,
     /// What a text step looked for and did not find. The toast says so.
     pub(super) not_found: std::sync::Mutex<Vec<&'static str>>,
+    /// The user said no to a step's question (a model download), so the step showed nothing.
+    pub(super) declined: AtomicBool,
 }
 
 impl Job {
@@ -666,7 +669,10 @@ impl Job {
         self.checkpoint()?;
         let path = saved.path.clone();
         match self.clipboard(move |clipboard| clipboard.set_files(std::slice::from_ref(&path))).await {
-            Ok(()) => self.emit(TaskEvent::FileCopied { id: self.id }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::FileCopied { id: self.id });
+            }
             Err(error) => self.step_failed("copy_file", error),
         }
         Ok(())
@@ -680,7 +686,10 @@ impl Job {
         self.checkpoint()?;
         let text = saved.path.display().to_string();
         match self.clipboard(move |clipboard| clipboard.set_text(&text)).await {
-            Ok(()) => self.emit(TaskEvent::PathCopied { id: self.id, path: saved.path.clone() }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::PathCopied { id: self.id, path: saved.path.clone() });
+            }
             Err(error) => self.step_failed("copy_path", error),
         }
         Ok(())
@@ -695,7 +704,10 @@ impl Job {
         self.checkpoint()?;
         let text = dir.display().to_string();
         match self.clipboard(move |clipboard| clipboard.set_text(&text)).await {
-            Ok(()) => self.emit(TaskEvent::PathCopied { id: self.id, path: dir.to_path_buf() }),
+            Ok(()) => {
+                self.copied.store(false, Ordering::Relaxed);
+                self.emit(TaskEvent::PathCopied { id: self.id, path: dir.to_path_buf() });
+            }
             Err(error) => self.step_failed("copy_folder_path", error),
         }
         Ok(())
@@ -759,7 +771,9 @@ impl Job {
             };
             self.not_found.lock().unwrap_or_else(PoisonError::into_inner).push(missing);
         } else {
-            let _ = self.cx.ports.clipboard.set_text(&text);
+            if self.cx.ports.clipboard.set_text(&text).is_ok() {
+                self.copied.store(false, Ordering::Relaxed);
+            }
             if let Err(error) = self.cx.ports.tools.show_text(title, &text) {
                 self.step_failed(step, error);
             }
@@ -809,6 +823,7 @@ impl Job {
         self.checkpoint()?;
         match self.cx.ports.ocr.recognize(image.clone(), String::new()).await {
             Ok(result) => self.found("ocr", "Recognised text (copied)", result.text()),
+            Err(PortError::Cancelled) => self.declined.store(true, Ordering::Relaxed),
             Err(error) => self.step_failed("ocr", error),
         }
         Ok(())
@@ -837,11 +852,17 @@ impl Job {
             Some(saved) if preview.is_none() && is_recording(&saved.path) => {
                 ("Recording saved", where_saved(&saved.path), Some(saved.path.clone()))
             }
+            // Copied too: the toast says so, as it does for a capture that was only copied.
+            Some(saved) if self.copied.load(Ordering::Relaxed) => {
+                ("Screenshot saved and copied", with_not_found(where_saved(&saved.path)), Some(saved.path.clone()))
+            }
             Some(saved) => ("Screenshot saved", with_not_found(where_saved(&saved.path)), Some(saved.path.clone())),
             None => match (&self.save_error, &url) {
                 (Some(error), _) => ("Screenshot not saved", error.clone(), None),
                 (None, Some(url)) => ("Screenshot uploaded", with_not_found(url.clone()), None),
                 (None, None) if self.copied.load(Ordering::Relaxed) => ("Screenshot copied", not_found.clone(), None),
+                // Nothing was kept or shown: the toast would only say a capture happened.
+                (None, None) if self.declined.load(Ordering::Relaxed) && not_found.is_empty() => return Ok(()),
                 // Pinned, read or printed: each shows its own result.
                 (None, None) => ("Screenshot taken", not_found, None),
             },
@@ -903,7 +924,7 @@ impl Job {
     pub(super) fn fail_upload(&self, error: AppError) -> Halt {
         if !matches!(error, AppError::Cancelled) {
             let kept = self.file.clone().filter(|_| !self.settings.after_capture.contains(AfterCaptureTasks::DELETE_FILE));
-            self.notice("Upload failed", error.to_string(), kept, None);
+            self.notice("Upload failed", super::reason(&error), kept, None);
         }
         self.fail(error)
     }

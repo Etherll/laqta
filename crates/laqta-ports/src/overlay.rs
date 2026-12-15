@@ -76,6 +76,8 @@ pub struct RegionView {
     /// The session exists to read text (text capture): it has no capture toolbar to go back to,
     /// so leaving the text ends it.
     pub text_only: bool,
+    /// The area is chosen for a recording, which the hint says.
+    pub records: bool,
 }
 
 impl PartialEq for RegionView {
@@ -107,6 +109,7 @@ impl PartialEq for RegionView {
             pick_point,
             text,
             text_only,
+            records,
         } = self;
         let same_image = match (selection_image, &other.selection_image) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -136,6 +139,7 @@ impl PartialEq for RegionView {
             && *pick_point == other.pick_point
             && *text == other.text
             && *text_only == other.text_only
+            && *records == other.records
     }
 }
 

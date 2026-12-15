@@ -254,7 +254,7 @@ impl App {
             return Ok(None);
         };
         for seconds_left in (1..=ts.recording.countdown_secs).rev() {
-            self.emit(TaskEvent::RecordingCountdown { id, seconds_left, area: rect });
+            self.emit(TaskEvent::RecordingCountdown { id, seconds_left, area: rect, codec });
             self.ports.clock.sleep(SECOND).await;
             if stop_requested(&mut commands) {
                 return Ok(None);
@@ -267,6 +267,7 @@ impl App {
             area: rect,
             show_border: ts.recording.show_border,
             hide_bar_in_video: ts.recording.hide_bar_in_video,
+            codec,
         });
         // The output is prepared before the stream opens, so no error path below drops an open stream.
         let dir = self.settings.get().screenshots_dir_for(&ts);
@@ -340,6 +341,7 @@ impl App {
                     area: part,
                     show_border: ts.recording.show_border,
                     hide_bar_in_video: ts.recording.hide_bar_in_video,
+                    codec,
                 });
                 part
             }
@@ -409,7 +411,7 @@ impl App {
                 target.ok_or_else(|| AppError::Unsupported("no active window".to_owned()))?.rect
             }
             Area::CustomRegion => {
-                ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set a custom region in settings".to_owned()))?
+                ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".to_owned()))?
             }
             Area::LastRecording => {
                 let last = *self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner);
@@ -449,7 +451,7 @@ impl App {
     /// An area the user draws. Several drawn rects give their bounding box.
     async fn drawn_area(&self, ts: &TaskSettings) -> Result<PhysRect, AppError> {
         let frames = self.frames(ts).await?;
-        let selection = region::pick(&self.ports, frames, &ts.capture.region).await?;
+        let selection = region::pick_to_record(&self.ports, frames, &ts.capture.region).await?;
         selection.rects.into_iter().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no area was selected".to_owned()))
     }
 
@@ -523,7 +525,7 @@ impl App {
         if !matches!(error, AppError::Cancelled) {
             let toast = Toast {
                 title: "Recording failed".to_owned(),
-                body: error.to_string(),
+                body: crate::task::reason(&error),
                 image: None,
                 path: None,
                 url: None,

@@ -992,7 +992,11 @@ impl EffectsWindow {
             .child(
                 Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted_foreground)).cleanable(true),
             );
-        body = if shown == 0 { body.child(widgets::muted("No effects match your search.", cx).py(space::S4)) } else { body.child(grid) };
+        body = if shown == 0 {
+            body.child(widgets::empty_state(IconName::Search, "Nothing matches", "Try another name, like “blur” or “border”.", cx))
+        } else {
+            body.child(grid)
+        };
         body
     }
 
@@ -1247,8 +1251,7 @@ impl EffectsWindow {
             .child(div().pl(px(10.)).mt(px(-8.)).text_size(text::LABEL).text_color(t.muted_foreground).child(summary))
             .child(section_head)
             .child(stack)
-            .child(div().my(space::S5).h(px(1.)).bg(t.border))
-            .child(lower)
+            .when(self.adding || count > 0, |d| d.child(div().my(space::S5).h(px(1.)).bg(t.border)).child(lower))
     }
 
     fn preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

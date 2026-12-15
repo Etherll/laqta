@@ -134,9 +134,30 @@ mod optional_civil_datetime {
     }
 }
 
+/// A file size as every surface shows it: `512 B`, `1.5 KB`, `12.4 MB`.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    // Rounded first, so a size just under a unit reads 1.0 MB rather than 1024.0 KB.
+    while (v * 10.0).round() >= 10240.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_is_read_in_the_unit_that_fits() {
+        assert_eq!(format_size(900), "900 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1_048_575), "1.0 MB");
+        assert_eq!(format_size(13_000_000), "12.4 MB");
+    }
 
     #[test]
     fn kind_follows_extension_ignoring_case() {

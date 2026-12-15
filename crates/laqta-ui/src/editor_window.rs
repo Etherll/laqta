@@ -761,6 +761,8 @@ impl EditorWindow {
                         let title = "Image description".into();
                         crate::text_window::open(crate::text_window::TextResult { title, image: Some(image), text, copied: false }, cx);
                     }
+                    // Declined (the text models' download, say): nothing went wrong.
+                    Err(laqta_ports::AppError::Cancelled) => {}
                     Err(e) => this.message = Some(Notice::failure(op.tool().failed(), &e)),
                 }
                 cx.notify();

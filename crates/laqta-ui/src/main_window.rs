@@ -9,8 +9,8 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, Root};
+use laqta_domain::Action;
 use laqta_domain::hotkey::KeyChord;
-use laqta_domain::{Action, Bitmap};
 
 use crate::assets::IconName;
 use crate::chrome;
@@ -169,39 +169,21 @@ impl MainWindow {
         .detach();
     }
 
+    /// Puts `text` in the library search and lists again; `set_value` sends no Change event.
+    fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+        self.reload(cx);
+    }
+
     /// Shows `text` in the library header for a moment.
     fn flash(&mut self, text: &'static str, cx: &mut Context<Self>) {
         Flash::show(self, text, cx);
     }
 
-    /// Reads and decodes an image file off the UI thread, then hands it to `then`.
-    fn with_image(
-        &mut self,
-        path: std::path::PathBuf,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Bitmap, &mut Context<Self>) + 'static,
-    ) {
-        let services = &cx.global::<UiState>().services;
-        let (app, spawner) = (services.app.clone(), services.spawner.clone());
-        let task = cx.background_spawn(async move {
-            let decoded = app.decode_file(path.clone()).await;
-            let there = crate::runtime::blocking(&spawner, move || Ok(path.try_exists().unwrap_or(true))).await.unwrap_or(true);
-            (decoded, there)
-        });
-        cx.spawn(async move |this, cx| {
-            let (image, there) = task.await;
-            let _ = this.update(cx, |this, cx| match image {
-                Ok(image) => then(this, image, cx),
-                Err(error) => Flash::fail(this, crate::presenters::notice::open_image_failure(&error, there), cx),
-            });
-        })
-        .detach();
-    }
-
     /// Recognises the text in a library image and shows it beside the image (copied).
     fn text_item(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         self.flash("Reading the text…", cx);
-        self.with_image(path, cx, |_, image, cx| {
+        crate::history_window::with_image(path, cx, |_, image, cx| {
             let app = cx.global::<UiState>().services.app.clone();
             let work = cx.background_spawn(app.recognize_text(image.clone()));
             cx.spawn(async move |this, cx| {
@@ -216,6 +198,8 @@ impl MainWindow {
                         let title = "Text capture".into();
                         crate::text_window::open(crate::text_window::TextResult { title, image: Some(image), text, copied }, cx);
                     }
+                    // The download of the text models was declined: nothing went wrong.
+                    Err(laqta_ports::AppError::Cancelled) => Flash::dismiss(this, cx),
                     Err(e) => {
                         tracing::warn!("ocr: {e}");
                         Flash::fail(this, "Couldn't read text from the image", cx);
@@ -224,27 +208,6 @@ impl MainWindow {
             })
             .detach();
         });
-    }
-
-    /// Copies an image to the clipboard (read off the UI thread); other files copy their path.
-    fn copy_item(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        if !crate::history_window::is_picture(&path) {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
-            self.flash("Copied the file path", cx);
-            return;
-        }
-        let app = cx.global::<UiState>().services.app.clone();
-        cx.spawn(async move |this, cx| {
-            let result = app.copy_image_file(path).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.flash("Copied", cx),
-                Err(e) => {
-                    tracing::warn!("copy: {e}");
-                    Flash::fail(this, "Couldn't copy the image. Check the file still exists.", cx);
-                }
-            });
-        })
-        .detach();
     }
 }
 
@@ -278,17 +241,7 @@ fn on_dispatch(action: Action, cx: &App) -> impl Fn(&gpui::ClickEvent, &mut Wind
     }
 }
 
-fn open_path(path: std::path::PathBuf, reveal: bool, cx: &App) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
-    let shell = cx.global::<UiState>().services.shell.clone();
-    move |_, _, _| {
-        let r = if reveal { shell.reveal(&path) } else { shell.open_path(&path) };
-        if let Err(e) = r {
-            tracing::warn!("open {}: {e}", path.display());
-        }
-    }
-}
-
-fn sidebar(cx: &App) -> Div {
+fn sidebar(cx: &App) -> gpui::Stateful<Div> {
     let t = cx.theme();
     let hover = t.secondary_hover;
     let new_capture = widgets::clickable(
@@ -320,9 +273,12 @@ fn sidebar(cx: &App) -> Div {
     };
 
     div()
+        .id("sidebar")
         .w(theme::SIDEBAR_W)
         .h_full()
         .flex_none()
+        // A short window scrolls the rows rather than cutting off Settings.
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -380,7 +336,7 @@ const CAPTURES: [CaptureCard; 8] = [
         id: "cap-monitor",
         glyph: IconName::SquareDashedMousePointer,
         title: "Monitor",
-        hint: "The active window's screen",
+        hint: "Active window's screen",
         action: Action::ActiveMonitor,
     },
     CaptureCard {
@@ -417,7 +373,9 @@ fn capture_card(c: &CaptureCard, featured: bool, hotkeys: &[(KeyChord, Action)],
         top = top.child(widgets::kbd(keys, cx));
     } else {
         // No shortcut yet: a quiet way to add one, shown when the card is hovered or reached by Tab.
-        let open = on_dispatch(Action::OpenSettings, cx);
+        let open = |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            crate::settings_window::open_on(crate::settings_window::Link::Shortcuts, cx)
+        };
         let link = div()
             .id(SharedString::from(format!("{}-set-key", c.id)))
             .h(px(20.))
@@ -473,53 +431,14 @@ fn library_surface(cx: &App) -> gpui::Hsla {
 }
 
 /// The icon for an item with no thumbnail.
-fn glyph_icon(g: CardGlyph) -> IconName {
+pub(crate) fn glyph_icon(g: CardGlyph) -> IconName {
     match g {
         CardGlyph::Image => IconName::Image,
         CardGlyph::Text => IconName::Type,
         CardGlyph::File => IconName::File,
+        CardGlyph::Video => IconName::Video,
         CardGlyph::Link => IconName::Link,
     }
-}
-
-/// A round icon button that sits on a thumbnail: dark glass, white glyph.
-fn overlay_button(
-    group: &SharedString,
-    id: SharedString,
-    glyph: IconName,
-    tip: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let el = div()
-        .id(id)
-        .size(px(30.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(radius::PILL)
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .bg(gpui::black().opacity(0.62))
-        .hover(|s| s.bg(gpui::black().opacity(0.8)))
-        // Out of the way until the card is hovered, so the thumbnails read as pictures; a button
-        // reached with Tab shows itself.
-        .opacity(0.)
-        .group_hover(group.clone(), |s| s.opacity(1.))
-        .focus_visible(|s| s.opacity(1.))
-        .aria_label(tip)
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
-        .child(widgets::icon(glyph, gpui::white()).size(crate::theme::icon::SM));
-    // A tab stop with a focus ring, like the rest of the window's controls.
-    widgets::clickable(
-        el,
-        move |e, w, cx| {
-            cx.stop_propagation();
-            on_click(e, w, cx)
-        },
-        cx,
-    )
-    .into_any_element()
 }
 
 /// Whether a task has finished, so its row can be dismissed.
@@ -535,7 +454,9 @@ impl MainWindow {
         if rows.is_empty() {
             return None;
         }
-        let mut list = widgets::card(cx).p(space::S1).flex().flex_col().gap(px(2.));
+        // Running tasks and those that ended without a result are listed under their own headings.
+        let new_list = || widgets::card(cx).p(space::S1).flex().flex_col().gap(px(2.));
+        let (mut running, mut ended) = (None::<Div>, None::<Div>);
         for (i, r) in rows.iter().enumerate() {
             let label = status_label(r.status);
             let detail = r.error.clone().unwrap_or_else(|| r.detail.clone());
@@ -551,49 +472,67 @@ impl MainWindow {
                 let color = if r.error.is_some() { t.danger } else { t.muted_foreground };
                 text_col = text_col.child(div().truncate().text_size(text::CAPTION).text_color(color).child(detail));
             }
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("task-{i}")))
-                    .flex()
-                    .items_center()
-                    .gap(space::S3)
-                    .px(space::S4)
-                    .py(space::S3)
-                    .child(text_col)
-                    .child(widgets::badge(label, tone(r.status), cx))
-                    .when(r.uploading, |d| {
-                        let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
-                        d.child(widgets::icon_button(
-                            SharedString::from(format!("task-stop-{i}")),
-                            IconName::CircleStop,
-                            "Stop upload",
-                            false,
-                            move |_, _, _| {
-                                app.stop(id);
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(settled(r.status), |d| {
-                        // A failed or stopped task stays until it is dismissed, so its reason can be read.
-                        let (tasks, id) = (self.tasks.clone(), r.id);
-                        d.child(widgets::icon_button(
-                            SharedString::from(format!("task-dismiss-{i}")),
-                            IconName::CircleX,
-                            "Dismiss",
-                            false,
-                            move |_, _, cx| {
-                                tasks.update(cx, |t, cx| {
-                                    t.dismiss(id);
-                                    cx.notify();
-                                })
-                            },
-                            cx,
-                        ))
-                    }),
+            let list = if settled(r.status) { &mut ended } else { &mut running };
+            *list = Some(
+                list.take().unwrap_or_else(new_list).child(
+                    div()
+                        .id(SharedString::from(format!("task-{i}")))
+                        .flex()
+                        .items_center()
+                        .gap(space::S3)
+                        .px(space::S4)
+                        .py(space::S3)
+                        .child(text_col)
+                        .child(widgets::badge(label, tone(r.status), cx))
+                        .when(r.uploading, |d| {
+                            let (app, id) = (cx.global::<UiState>().services.app.clone(), r.id);
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-stop-{i}")),
+                                IconName::CircleStop,
+                                "Stop upload",
+                                false,
+                                move |_, _, _| {
+                                    app.stop(id);
+                                },
+                                cx,
+                            ))
+                        })
+                        // The recording bar may be hidden or on another screen; this row can stop it too.
+                        .when(r.recording.is_some(), |d| {
+                            let app = cx.global::<UiState>().services.app.clone();
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-stop-recording-{i}")),
+                                IconName::CircleStop,
+                                "Stop recording",
+                                false,
+                                move |_, _, _| app.recording_stop(),
+                                cx,
+                            ))
+                        })
+                        .when(settled(r.status), |d| {
+                            // A failed or stopped task stays until it is dismissed, so its reason can be read.
+                            let (tasks, id) = (self.tasks.clone(), r.id);
+                            d.child(widgets::icon_button(
+                                SharedString::from(format!("task-dismiss-{i}")),
+                                IconName::CircleX,
+                                "Dismiss",
+                                false,
+                                move |_, _, cx| {
+                                    tasks.update(cx, |t, cx| {
+                                        t.dismiss(id);
+                                        cx.notify();
+                                    })
+                                },
+                                cx,
+                            ))
+                        }),
+                ),
             );
         }
-        Some(div().flex().flex_col().child(widgets::group_title("In progress", cx).pb(space::S3)).child(list))
+        let group = |title: &'static str, list: Option<Div>| {
+            list.map(|l| div().flex().flex_col().child(widgets::group_title(title, cx).pb(space::S3)).child(l))
+        };
+        Some(div().flex().flex_col().gap(space::S8).children(group("In progress", running)).children(group("Didn't finish", ended)))
     }
 
     fn library_header(&self, cx: &mut Context<Self>) -> Div {
@@ -663,11 +602,10 @@ impl MainWindow {
             let body = if self.tab == LibraryTab::Recent { hint.clone() } else { body.to_string() };
             return widgets::card(cx).child(widgets::empty_state(IconName::Images, title, body, cx)).into_any_element();
         }
-        let search = self.search.clone();
         if let Some(shown) = widgets::list_state(
             &state,
             "No captures yet",
-            cx.listener(move |_, _, window, cx| search.update(cx, |s, cx| s.set_value("", window, cx))),
+            cx.listener(|this, _, window, cx| this.set_search("", window, cx)),
             cx.listener(|this, _, _, cx| this.reload(cx)),
             cx,
         ) {
@@ -710,7 +648,7 @@ impl MainWindow {
                         .into_any_element(),
                     _ => widgets::icon(glyph_icon(c.glyph), t.muted_foreground).size(px(28.)).into_any_element(),
                 })
-                .child(self.overlay_actions(c, &group, cx));
+                .child(self.overlay_actions(c, &group, false, cx));
             let mut card = div()
                 .id(SharedString::from(format!("lib-card-{}", c.id)))
                 .group(group.clone())
@@ -770,27 +708,39 @@ impl MainWindow {
     }
 
     /// Hover actions in the corner of a thumbnail.
-    fn overlay_actions(&self, c: &LibraryCard, group: &SharedString, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().flex().gap(space::S1);
-        // The destructive button sits alone in the other corner, away from Copy and Edit.
+    fn overlay_actions(&self, c: &LibraryCard, group: &SharedString, in_row: bool, cx: &mut Context<Self>) -> Div {
+        let mut bar = div().flex().flex_wrap().justify_end().gap(space::S1);
+        // The destructive button sits alone in the other corner, away from Copy and Edit. On a card
+        // that is the bottom one: six buttons don't fit across the narrowest card, so they wrap.
         let corner = |bar: Div, remove: Option<AnyElement>| {
+            if in_row {
+                return div()
+                    .absolute()
+                    .top(space::S2)
+                    .left(space::S2)
+                    .right(space::S2)
+                    .flex()
+                    .justify_between()
+                    .child(div().children(remove))
+                    .child(bar);
+            }
             div()
                 .absolute()
-                .top(space::S2)
-                .left(space::S2)
-                .right(space::S2)
+                .inset_0()
+                .p(space::S2)
                 .flex()
+                .flex_col()
                 .justify_between()
-                .child(div().children(remove))
-                .child(bar)
+                .child(bar.w_full())
+                .child(div().flex().children(remove))
         };
         // Removing only drops the history entry; the file stays on disk.
         let id = c.id;
-        let remove = overlay_button(
+        let remove = widgets::overlay_button(
             group,
             SharedString::from(format!("lib-remove-{}", c.id)),
             IconName::Trash,
-            "Remove from history",
+            "Remove from history (keeps the file)",
             cx.listener(move |this, _, _, cx| this.remove(id, cx)),
             cx,
         );
@@ -799,26 +749,37 @@ impl MainWindow {
         }
         if let Some(path) = c.path.clone() {
             let p = path.clone();
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-copy-{}", c.id)),
                 IconName::Copy,
-                if c.is_image { "Copy image" } else { "Copy path" },
-                cx.listener(move |this, _, _, cx| this.copy_item(p.clone(), cx)),
+                crate::history_window::copy_label(&path),
+                cx.listener(move |this, _, _, cx| crate::history_window::copy_capture(this, p.clone(), cx)),
                 cx,
             ));
+            if c.glyph == CardGlyph::Video {
+                let gif = path.clone();
+                bar = bar.child(widgets::overlay_button(
+                    group,
+                    SharedString::from(format!("lib-gif-{}", c.id)),
+                    IconName::Film,
+                    "Make a GIF",
+                    move |_, _, cx| crate::tools_window::open(laqta_ports::ToolKind::GifMaker, vec![gif.clone()], cx),
+                    cx,
+                ));
+            }
             if c.is_image {
                 let (edit, text, pin) = (path.clone(), path.clone(), path.clone());
                 bar = bar
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-edit-{}", c.id)),
                         IconName::SquarePen,
                         "Open in editor",
-                        move |_, _, cx| crate::editor_window::open_file(Some(edit.clone()), cx),
+                        cx.listener(move |_, _, _, cx| crate::history_window::edit_capture(edit.clone(), cx)),
                         cx,
                     ))
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-text-{}", c.id)),
                         IconName::ScanText,
@@ -826,30 +787,28 @@ impl MainWindow {
                         cx.listener(move |this, _, _, cx| this.text_item(text.clone(), cx)),
                         cx,
                     ))
-                    .child(overlay_button(
+                    .child(widgets::overlay_button(
                         group,
                         SharedString::from(format!("lib-pin-{}", c.id)),
                         IconName::Pin,
                         "Pin to screen",
-                        cx.listener(move |this, _, _, cx| {
-                            this.with_image(pin.clone(), cx, |_, image, cx| crate::pin_window::pin(image, cx))
-                        }),
+                        cx.listener(move |_, _, _, cx| crate::history_window::pin_capture(pin.clone(), cx)),
                         cx,
                     ));
             }
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-folder-{}", c.id)),
                 IconName::FolderOpen,
                 "Show in folder",
-                open_path(path, true, cx),
+                cx.listener(move |_, _, _, cx| crate::history_window::open_capture(path.clone(), true, cx)),
                 cx,
             ));
         }
         // A shortened upload copies its short link, as the clipboard got after the upload.
         if let Some(url) = c.short_url.clone().or_else(|| c.url.clone()) {
             let tip = if c.short_url.is_some() { "Copy short link" } else { "Copy link" };
-            bar = bar.child(overlay_button(
+            bar = bar.child(widgets::overlay_button(
                 group,
                 SharedString::from(format!("lib-link-{}", c.id)),
                 IconName::Link,
@@ -879,9 +838,11 @@ impl MainWindow {
             .items_center()
             .justify_center()
             .child(match c.thumbnail.as_deref().and_then(|p| thumbnails::get(p, cx)) {
+                _ if c.missing => widgets::icon(IconName::TriangleAlert, t.warning).into_any_element(),
                 Some(image) => img(image).size_full().rounded(radius::SM).object_fit(gpui::ObjectFit::Cover).into_any_element(),
                 None => widgets::icon(glyph_icon(c.glyph), t.muted_foreground).into_any_element(),
             });
+        let meta = if c.missing { format!("File not found · {}", when_meta(c)) } else { when_meta(c) };
         let mut row = div()
             .id(SharedString::from(format!("lib-li-{}", c.id)))
             .group(group.clone())
@@ -904,9 +865,9 @@ impl MainWindow {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().truncate().text_size(text::ROW).font_weight(FontWeight::MEDIUM).child(c.name.clone()))
-                    .child(div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(when_meta(c))),
+                    .child(div().truncate().text_size(text::SMALL).text_color(t.muted_foreground).child(meta)),
             )
-            .child(self.overlay_actions(c, &group, cx).relative().top(px(0.)).right(px(0.)));
+            .child(self.overlay_actions(c, &group, true, cx).relative().top(px(0.)).right(px(0.)));
         // A card whose file is gone has nothing to open, as in the grid.
         if !c.missing
             && let Some(open) = open_card(c, cx)
@@ -923,15 +884,12 @@ fn when_meta(c: &LibraryCard) -> String {
 }
 
 /// Clicking a card opens the file, or the link for link-only items.
-fn open_card(c: &LibraryCard, cx: &App) -> Option<widgets::OnClick> {
+fn open_card(c: &LibraryCard, cx: &mut Context<MainWindow>) -> Option<widgets::OnClick> {
     if let Some(path) = c.path.clone() {
-        return Some(Box::new(open_path(path, false, cx)));
+        return Some(Box::new(cx.listener(move |_, _, _, cx| crate::history_window::open_capture(path.clone(), false, cx))));
     }
     let url = c.url.clone()?;
-    let shell = cx.global::<UiState>().services.shell.clone();
-    Some(Box::new(move |_, _, _| {
-        let _ = shell.open_url(&url);
-    }))
+    Some(Box::new(cx.listener(move |this, _, _, cx| crate::history_window::open_link(this, &url, cx))))
 }
 
 impl Render for MainWindow {
@@ -955,8 +913,25 @@ impl Render for MainWindow {
             .text_size(text::LABEL)
             .text_color(t.muted_foreground)
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.foreground).child("After capture"))
-            .child(div().min_w_0().truncate().child(after_capture::summary(&settings, home.as_deref())))
-            .child(widgets::pill("after-change", "Change", Pill::Ghost, true, on_dispatch(Action::OpenSettings, cx), cx));
+            .child({
+                // A long list is cut to the line; the whole of it is a hover away.
+                let summary = SharedString::from(after_capture::summary(&settings, home.as_deref()));
+                let full = summary.clone();
+                div()
+                    .id("after-summary")
+                    .min_w_0()
+                    .truncate()
+                    .child(summary)
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+            })
+            .child(widgets::pill(
+                "after-change",
+                "Change",
+                Pill::Ghost,
+                true,
+                |_, _, cx| crate::settings_window::open_on(crate::settings_window::Link::AfterCapture, cx),
+                cx,
+            ));
         let mut grid = div().grid().grid_cols(capture_cols).gap(space::S3);
         for (i, c) in CAPTURES.iter().enumerate() {
             grid = grid.child(capture_card(c, i == 0, &hotkeys, cx));
@@ -1003,7 +978,16 @@ impl Render for MainWindow {
         let app = cx.global::<UiState>().services.app.clone();
         let drop_tint = t.drop_target;
         let view = cx.entity().downgrade();
+        // Escape in the library search with text empties it, as in History and Settings.
+        let clear_search = cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+            if !this.search.read(cx).value().is_empty() && gpui::Focusable::focus_handle(this.search.read(cx), cx).is_focused(window) {
+                this.set_search("", window, cx);
+            } else {
+                cx.propagate();
+            }
+        });
         widgets::tab_keys(crate::chrome::rounded(widgets::page(cx), window).bg(t.sidebar), &self.focus)
+            .on_action(clear_search)
             .text_size(text::BODY)
             .id("main-drop")
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drop_tint))

@@ -36,7 +36,8 @@ async fn prepare(
         return Err(PortError::Failed("the chosen custom model's file is gone; choose another model in Settings → AI features".into()));
     }
     if !lib_ok || !model_ok {
-        let mb = (if lib_ok { 0 } else { ort.size_bytes } + entry.filter(|_| !model_ok).map_or(0, |e| e.size_bytes)) / 1_000_000;
+        // In the MB the settings page shows (1024 × 1024 bytes), rounded.
+        let mb = (if lib_ok { 0 } else { ort.size_bytes } + entry.filter(|_| !model_ok).map_or(0, |e| e.size_bytes) + (1 << 19)) >> 20;
         let ok = prompt.confirm(what, &format!("{what} needs ONNX Runtime and its model (about {mb} MB). Download them now?")).await?;
         if !ok {
             return Err(PortError::Cancelled);

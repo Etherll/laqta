@@ -4,6 +4,7 @@
 //! (text, file, URL to download, URL to shorten) share these steps.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -66,6 +67,7 @@ pub(super) async fn run(cx: Context, id: TaskId, source: UploadSource, settings:
         save_error: None,
         copied: Default::default(),
         not_found: Default::default(),
+        declined: Default::default(),
     };
     job.read_random_lines().await;
     // The outcome is already reported, so there is nothing to do with it here.
@@ -186,7 +188,7 @@ impl Job {
         self.checkpoint()?;
         if settings.large_file_warning_bytes > 0 && size > settings.large_file_warning_bytes {
             // The question gives the slot up, as the other prompts do, so captures go on while it is open.
-            let text = format!("This file is {}. Upload it?", size_text(size));
+            let text = format!("This file is {}. Upload it?", laqta_domain::history::format_size(size));
             let answer = self.slot.lend(&self.stop, self.cx.ports.prompt.confirm(&request.file_name, &text)).await;
             let confirmed = answer.map_err(|error| Ended::Failed(AppError::from(error)))?;
             // A stop asked for while the question was open wins over its Yes.
@@ -266,7 +268,7 @@ impl Job {
                 }
                 // Shortening is all the job does: the long URL is not a result.
                 Err(error) if sent.shorten_only => {
-                    self.notice("Shortening failed", error.to_string(), None, None);
+                    self.notice("Shortening failed", super::reason(&error), None, None);
                     return Err(self.fail(error));
                 }
                 Err(error) => self.step_failed("shorten", error),
@@ -303,7 +305,10 @@ impl Job {
             let template = naming::clipboard_template(&self.settings.upload.clipboard_format, short.is_some());
             let text = naming::upload_info(template, &info);
             match self.cx.ports.clipboard.set_text(&text) {
-                Ok(()) => self.emit(TaskEvent::UrlCopied { id, text }),
+                Ok(()) => {
+                    self.copied.store(false, Ordering::Relaxed);
+                    self.emit(TaskEvent::UrlCopied { id, text });
+                }
                 Err(error) => self.step_failed("copy_url", error),
             }
         }
@@ -347,16 +352,6 @@ impl Job {
     /// A file name for an upload that has no file on disk: the naming pattern with `ext`.
     pub(super) fn generated_name(&self, ext: &str, size: Option<(u32, u32)>) -> String {
         save::generated_name(&self.cx, &self.settings, &self.info, size, ext)
-    }
-}
-
-/// A file size as people read it: `12.4 MB`, or whole kilobytes under a megabyte.
-fn size_text(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    match bytes {
-        0..KB => format!("{bytes} bytes"),
-        KB..1_048_576 => format!("{} KB", bytes / KB),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
     }
 }
 
@@ -444,14 +439,6 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_size_is_read_in_the_unit_that_fits() {
-        assert_eq!(size_text(900), "900 bytes");
-        assert_eq!(size_text(1024), "1 KB");
-        assert_eq!(size_text(1_048_575), "1023 KB");
-        assert_eq!(size_text(13_000_000), "12.4 MB");
-    }
 
     #[test]
     fn progress_reports_the_first_value_then_each_percent() {
