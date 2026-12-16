@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use laqta_domain::record::{RecordSpec, VideoCodec};
+use laqta_domain::record::{AudioSource, RecordSpec, VideoCodec};
 use laqta_domain::{Bitmap, PixelFormat};
-use laqta_ports::recording::{FrameSource, OsScreen, PcmSource, RecordingHandle};
+use laqta_ports::recording::{FrameSource, OsScreen, PcmFormat, PcmSource, RecordingHandle};
 use laqta_ports::{BoxFuture, PortError};
 
 use crate::argv::{self, AudioInputDesc, Host, VideoInputDesc, WindowsCapture};
@@ -59,6 +59,72 @@ pub(crate) struct Plan {
     pub(crate) host: Host,
     /// The VA-API render node the VAAPI encoders use, for this recording.
     pub(crate) vaapi_device: String,
+    /// What is muted. The PCM sources read it too (`MutedPcm`).
+    pub(crate) mutes: Arc<Mutes>,
+}
+
+/// The sources muted while recording. Laqta's own PCM (system sound) is zeroed as it is read; a device FFmpeg opens
+/// is silenced in the next segment's filter graph.
+#[derive(Debug, Default)]
+pub(crate) struct Mutes {
+    microphone: AtomicBool,
+    system: AtomicBool,
+}
+
+impl Mutes {
+    fn flag(&self, source: AudioSource) -> &AtomicBool {
+        match source {
+            AudioSource::Microphone => &self.microphone,
+            AudioSource::System => &self.system,
+        }
+    }
+
+    pub(crate) fn set(&self, source: AudioSource, muted: bool) {
+        self.flag(source).store(muted, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_muted(&self, source: AudioSource) -> bool {
+        self.flag(source).load(Ordering::SeqCst)
+    }
+
+    fn muted(&self) -> Vec<AudioSource> {
+        [AudioSource::Microphone, AudioSource::System].into_iter().filter(|source| self.is_muted(*source)).collect()
+    }
+}
+
+/// A PCM source (system sound, see `AudioInput::Pcm`) that reads as silence while system sound is muted. The samples
+/// keep coming, so the sound keeps its pace beside the picture.
+pub(crate) struct MutedPcm {
+    source: Box<dyn PcmSource>,
+    mutes: Arc<Mutes>,
+}
+
+impl MutedPcm {
+    pub(crate) fn wrap(source: Box<dyn PcmSource>, mutes: Arc<Mutes>) -> Box<dyn PcmSource> {
+        Box::new(MutedPcm { source, mutes })
+    }
+}
+
+impl PcmSource for MutedPcm {
+    fn format(&self) -> PcmFormat {
+        self.source.format()
+    }
+
+    fn read(&mut self, buf: &mut [i16]) -> Result<usize, PortError> {
+        let read = self.source.read(buf)?;
+        if self.mutes.is_muted(AudioSource::System) {
+            buf[..read].fill(0);
+        }
+        Ok(read)
+    }
+
+    fn discard_pending(&mut self) {
+        self.source.discard_pending();
+    }
+
+    fn stop(&mut self) {
+        self.source.stop();
+    }
 }
 
 /// Refuses a plan this host cannot run, before FFmpeg is spawned. A codec the OS lacks is
@@ -105,6 +171,8 @@ pub struct FfmpegRecorder {
     failure: Arc<Mutex<Option<String>>>,
     /// Set by `stop` and `abort`, which take the handle. Then `Drop` leaves the files to them.
     closing: bool,
+    /// The sound sources the recording takes, as FFmpeg got them (inputs it could not open are gone).
+    sources: Vec<AudioSource>,
 }
 
 struct Inner {
@@ -210,7 +278,8 @@ impl FfmpegRecorder {
             return Err(err);
         }
         let failure = Arc::clone(&inner.failure);
-        Ok(FfmpegRecorder { inner: Arc::new(Mutex::new(inner)), failure, closing: false })
+        let sources = inner.sources();
+        Ok(FfmpegRecorder { inner: Arc::new(Mutex::new(inner)), failure, closing: false, sources })
     }
 
     /// The FFmpeg process of the current segment, when one runs. Crash tests kill it through this.
@@ -277,6 +346,15 @@ impl RecordingHandle for FfmpegRecorder {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    fn audio_sources(&self) -> Vec<AudioSource> {
+        self.sources.clone()
+    }
+
+    fn set_muted(&mut self, source: AudioSource, muted: bool) -> BoxFuture<'_, Result<(), PortError>> {
+        let inner = Arc::clone(&self.inner);
+        run_blocking(move || locked(&inner, |state| state.set_muted(source, muted)))
+    }
+
     fn is_alive(&mut self) -> bool {
         match self.inner.try_lock() {
             Ok(mut inner) => inner.check_alive(),
@@ -334,7 +412,7 @@ impl Inner {
         let name = format!("seg-{:04}.mkv", self.index);
         let log = self.session.join(format!("seg-{:04}.log", self.index));
         let output = self.session.join(&name);
-        let args = argv::record_args_on(
+        let args = argv::record_args_muted(
             self.plan.host,
             self.capture,
             &self.plan.vaapi_device,
@@ -342,6 +420,7 @@ impl Inner {
             &self.plan.video,
             &self.plan.audio,
             &output,
+            &self.plan.mutes.muted(),
         );
         let mut child = spawn_ffmpeg(&self.paths.ffmpeg, &args, &log)?;
         let stdin = child.stdin.take();
@@ -374,6 +453,41 @@ impl Inner {
         };
         self.current = Some(Segment { name, log, child, feeder, stdin, side });
         Ok(())
+    }
+
+    /// The sound sources of the plan, each once, in the order the bar shows them.
+    fn sources(&self) -> Vec<AudioSource> {
+        let has = |source: AudioSource| {
+            self.plan.audio.iter().any(|input| match input {
+                AudioInputDesc::Device { loopback, .. } => argv::source_of(*loopback) == source,
+                AudioInputDesc::Pcm { .. } => source == AudioSource::System,
+            })
+        };
+        [AudioSource::Microphone, AudioSource::System].into_iter().filter(|source| has(*source)).collect()
+    }
+
+    /// Mutes or unmutes `source`. PCM goes silent at once. A device FFmpeg opens gets its silence from the filter
+    /// graph, which is fixed for the life of a process, so the running segment ends and the next one starts at
+    /// once with the new graph, as a pause and a resume would. While paused, the resume picks it up.
+    fn set_muted(&mut self, source: AudioSource, muted: bool) -> Result<(), PortError> {
+        if self.plan.mutes.is_muted(source) == muted {
+            return Ok(());
+        }
+        self.plan.mutes.set(source, muted);
+        let device = self
+            .plan
+            .audio
+            .iter()
+            .any(|input| matches!(input, AudioInputDesc::Device { loopback, .. } if argv::source_of(*loopback) == source));
+        if !device || self.current.is_none() {
+            return Ok(());
+        }
+        self.finish_segment();
+        // A segment that cannot start again ends the recording, so the next check reports it as a failed resume would.
+        self.resume().inspect_err(|error| {
+            self.ended = true;
+            self.failure.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| error.to_string());
+        })
     }
 
     fn pause(&mut self) -> Result<(), PortError> {
@@ -1037,7 +1151,80 @@ mod tests {
             spec,
             host,
             vaapi_device: argv::VAAPI_DEVICE.to_owned(),
+            mutes: Arc::default(),
         }
+    }
+
+    struct Ones;
+
+    impl PcmSource for Ones {
+        fn format(&self) -> PcmFormat {
+            PcmFormat { sample_rate: 48_000, channels: 2 }
+        }
+        fn read(&mut self, buf: &mut [i16]) -> Result<usize, PortError> {
+            buf.fill(1);
+            Ok(buf.len())
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn muted_system_sound_reads_as_silence_of_the_same_length() {
+        let mutes = Arc::<Mutes>::default();
+        let mut source = MutedPcm::wrap(Box::new(Ones), Arc::clone(&mutes));
+        let mut buf = [0i16; 8];
+        assert_eq!(source.read(&mut buf).expect("read"), 8);
+        assert_eq!(buf, [1; 8]);
+        // A muted microphone leaves system sound alone.
+        mutes.set(AudioSource::Microphone, true);
+        source.read(&mut buf).expect("read");
+        assert_eq!(buf, [1; 8]);
+        mutes.set(AudioSource::System, true);
+        assert_eq!(source.read(&mut buf).expect("read"), 8);
+        assert_eq!(buf, [0; 8]);
+        mutes.set(AudioSource::System, false);
+        source.read(&mut buf).expect("read");
+        assert_eq!(buf, [1; 8]);
+    }
+
+    /// A mute restarts the segment of a device. A restart that fails ends the recording, so the next check reports it
+    /// instead of the recording going on with nothing running.
+    #[cfg(unix)]
+    #[test]
+    fn a_mute_whose_restart_fails_ends_the_recording() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Ends on the `q` a finished segment gets.
+        let ffmpeg = dir.path().join("ffmpeg");
+        fs::write(&ffmpeg, "#!/bin/sh\nread line\n").expect("script");
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let session = dir.path().join("session");
+        fs::create_dir_all(&session).expect("session");
+        let mut plan = plan(VideoCodec::X264, Host::Linux, None);
+        plan.video = VideoInputDesc::Target(OsScreen::X11 { display: ":0".into(), x: 0, y: 0, width: 640, height: 480 });
+        plan.audio = vec![AudioInputDesc::Device { id: "mic".into(), name: "Mic".into(), loopback: false }];
+        let mut inner = Inner {
+            paths: FfmpegPaths { ffmpeg: ffmpeg.clone(), ffprobe: ffmpeg.clone() },
+            plan,
+            capture: WindowsCapture::Ddagrab,
+            session,
+            output: dir.path().join("out.mp4"),
+            feed: None,
+            side: None,
+            side_pipe: None,
+            current: None,
+            segments: Vec::new(),
+            last_log: None,
+            index: 0,
+            ended: false,
+            failure: Arc::default(),
+        };
+        inner.resume().expect("first segment");
+        // The next segment cannot start.
+        fs::remove_file(&ffmpeg).expect("remove");
+        assert!(inner.set_muted(AudioSource::Microphone, true).is_err());
+        assert!(!inner.check_alive(), "a recording with no segment running must not count as alive");
+        assert!(inner.failure.lock().expect("failure").as_deref().is_some_and(|why| why.contains("could not start")));
     }
 
     fn camera(enabled: bool, device: &str) -> Option<CameraOverlay> {

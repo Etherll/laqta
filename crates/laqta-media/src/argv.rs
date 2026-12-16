@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use laqta_domain::record::{Effort, EncodeOptions, GifDither, HwVendor, Quality, QualityLevel, RecordSpec, VideoCodec, VideoFormat};
+use laqta_domain::record::{
+    AudioSource, Effort, EncodeOptions, GifDither, HwVendor, Quality, QualityLevel, RecordSpec, VideoCodec, VideoFormat,
+};
 use laqta_ports::recording::{OsScreen, TranscodeSpec};
 
 /// Every run starts with these: overwrite the output, and print only errors.
@@ -107,6 +109,22 @@ pub fn record_args_on(
     audio: &[AudioInputDesc],
     output: &Path,
 ) -> Vec<String> {
+    record_args_muted(host, capture, vaapi, spec, video, audio, output, &[])
+}
+
+/// `record_args_on` with the `muted` sources silenced. A muted device stays an input, through `volume=0`, so
+/// every segment has the same sound stream and the segments still join. PCM is silenced before FFmpeg gets it.
+#[allow(clippy::too_many_arguments)]
+pub fn record_args_muted(
+    host: Host,
+    capture: WindowsCapture,
+    vaapi: &str,
+    spec: &RecordSpec,
+    video: &VideoInputDesc,
+    audio: &[AudioInputDesc],
+    output: &Path,
+    muted: &[AudioSource],
+) -> Vec<String> {
     let codec = spec.codec;
     // GIF, WebP and APNG carry no sound.
     let audio: &[AudioInputDesc] = if codec.is_animation() { &[] } else { audio };
@@ -139,7 +157,7 @@ pub fn record_args_on(
         }
         a.flag(&["-map", "0:v"]);
     }
-    map_audio(&mut a, first_audio, audio.len(), stdin_fed);
+    map_audio(&mut a, first_audio, audio, stdin_fed, muted);
     encoder(&mut a, codec, spec.quality, &spec.encode, gop_frames(spec));
     if !audio.is_empty() {
         audio_encoder(&mut a, codec, spec.encode.audio_kbps, spec.encode.audio_mono);
@@ -871,20 +889,40 @@ fn camera_graph(
 
 /// Maps the audio, `count` inputs from `first`: one input as is, several through `amix`. A stdin input ends
 /// `amix` with the shortest input, so a stopped PCM stream ends the file.
-fn map_audio(a: &mut Argv, first: usize, count: usize, stdin_fed: bool) {
+fn map_audio(a: &mut Argv, first: usize, audio: &[AudioInputDesc], stdin_fed: bool, muted: &[AudioSource]) {
+    let count = audio.len();
+    let quiet: Vec<usize> = (first..).zip(audio).filter(|(_, input)| silenced(input, muted)).map(|(index, _)| index).collect();
+    let label = |index: usize| if quiet.contains(&index) { format!("[q{index}]") } else { format!("[{index}:a]") };
     match count {
         0 => {}
-        1 => {
+        1 if quiet.is_empty() => {
             a.opt("-map", format!("{first}:a"));
         }
+        1 => {
+            a.flag(&["-filter_complex"]).push(format!("[{first}:a]volume=0[aout]")).flag(&["-map", "[aout]"]);
+        }
         _ => {
-            let labels: String = (first..first + count).map(|index| format!("[{index}:a]")).collect();
+            let silence: String = quiet.iter().map(|index| format!("[{index}:a]volume=0[q{index}];")).collect();
+            let labels: String = (first..first + count).map(label).collect();
             let shortest = if stdin_fed { ":duration=shortest" } else { "" };
             // By itself amix halves two sources. The limiter keeps their loud moments together from clipping.
-            let mix = format!("{labels}amix=inputs={count}{shortest}:normalize=0,alimiter=limit=0.97:level=0[aout]");
+            let mix = format!("{silence}{labels}amix=inputs={count}{shortest}:normalize=0,alimiter=limit=0.97:level=0[aout]");
             a.flag(&["-filter_complex"]).push(mix).flag(&["-map", "[aout]"]);
         }
     }
+}
+
+/// Whether FFmpeg silences `input`: a device whose source is muted.
+fn silenced(input: &AudioInputDesc, muted: &[AudioSource]) -> bool {
+    match input {
+        AudioInputDesc::Device { loopback, .. } => muted.contains(&source_of(*loopback)),
+        AudioInputDesc::Pcm { .. } => false,
+    }
+}
+
+/// The source a device gives: system sound for a loopback device, else a microphone.
+pub(crate) fn source_of(loopback: bool) -> AudioSource {
+    if loopback { AudioSource::System } else { AudioSource::Microphone }
 }
 
 /// The encoder and its quality, with the BT.709 tags for every encoder that `bt709` names. The filters
@@ -1588,6 +1626,37 @@ mod tests {
         );
         assert!(seq(&args, &["-f", "pulse", "-i", "alsa_output.x.monitor"]));
         assert!(seq(&args, &["-c:a", "aac", "-b:a", "192k"]));
+    }
+
+    fn muted(audio: &[AudioInputDesc], muted: &[AudioSource]) -> Vec<String> {
+        let s = spec(VideoCodec::X264, Quality::Default);
+        record_args_muted(Host::Linux, WindowsCapture::Ddagrab, VAAPI_DEVICE, &s, &x11_target(), audio, &out(), muted)
+    }
+
+    #[test]
+    fn a_muted_device_stays_an_input_as_silence() {
+        let mic = device("mic", "Mic");
+        // Unmuted, or muted for another source: mapped as it is.
+        assert!(seq(&muted(std::slice::from_ref(&mic), &[]), &["-map", "1:a"]));
+        assert!(seq(&muted(std::slice::from_ref(&mic), &[AudioSource::System]), &["-map", "1:a"]));
+        // Muted: the same input through volume=0, so the segments still join.
+        let args = muted(std::slice::from_ref(&mic), &[AudioSource::Microphone]);
+        assert!(seq(&args, &["-f", "pulse", "-i", "mic"]));
+        assert!(seq(&args, &["-filter_complex", "[1:a]volume=0[aout]", "-map", "[aout]"]), "{args:?}");
+    }
+
+    #[test]
+    fn a_muted_device_is_silenced_before_the_mix() {
+        let monitor = AudioInputDesc::Device { id: "mon".into(), name: "Monitor".into(), loopback: true };
+        let args = muted(&[device("mic", "Mic"), monitor], &[AudioSource::System]);
+        let mix = "[2:a]volume=0[q2];[1:a][q2]amix=inputs=2:normalize=0,alimiter=limit=0.97:level=0[aout]";
+        assert!(seq(&args, &["-filter_complex", mix]), "{args:?}");
+    }
+
+    #[test]
+    fn pcm_is_not_silenced_by_ffmpeg() {
+        let args = muted(&[pcm()], &[AudioSource::System]);
+        assert!(!args.iter().any(|arg| arg.contains("volume=0")), "{args:?}");
     }
 
     #[test]

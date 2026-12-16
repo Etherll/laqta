@@ -45,6 +45,8 @@ pub fn action_name(action: Action) -> &'static str {
         Action::StopScreenRecording => "stop-screen-recording",
         Action::PauseScreenRecording => "pause-screen-recording",
         Action::AbortScreenRecording => "abort-screen-recording",
+        Action::ToggleRecordingMicrophone => "toggle-recording-microphone",
+        Action::ToggleRecordingSystemAudio => "toggle-recording-system-audio",
         Action::ColorPicker => "color-picker",
         Action::ScreenColorPicker => "screen-color-picker",
         Action::Ruler => "ruler",

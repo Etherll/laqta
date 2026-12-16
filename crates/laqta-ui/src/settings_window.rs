@@ -1996,7 +1996,7 @@ impl SettingsWindow {
                     ))
                     .child(self.sw(
                         "rec-border",
-                        "Show a border around the recorded area",
+                        "Mark the corners of the recorded area",
                         None,
                         |s| s.defaults.recording.show_border,
                         rec(|r, c| r.show_border = c),

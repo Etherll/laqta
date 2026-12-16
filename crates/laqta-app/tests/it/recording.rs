@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use async_broadcast::Receiver;
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
-use laqta_domain::record::{AudioDevice, Container, RecordSpec, RecordingSettings, VideoCodec};
+use laqta_domain::record::{AudioDevice, AudioSource, Container, RecordSpec, RecordingSettings, VideoCodec};
 use laqta_domain::region::{Button, HoverTarget, RegionInput, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettingsPatch, Workflow, WorkflowId};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
@@ -392,6 +392,86 @@ fn pause_and_resume_pass_through_to_the_encoder() {
         let resumed = seen.iter().position(|e| matches!(e, TaskEvent::RecordingResumed { .. })).expect("resumed");
         assert!(paused < resumed);
         assert_eq!(calls(&h), vec!["start X264 4x4", "pause", "resume", "stop"]);
+    });
+}
+
+#[test]
+fn mutes_toggle_per_source_and_report_the_sound() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), custom_region);
+        *h.media.audio_sources.lock().unwrap() = vec![AudioSource::Microphone, AudioSource::System];
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        step(&mut h);
+
+        h.app.recording_toggle_mute(AudioSource::Microphone);
+        step(&mut h);
+        assert_eq!(start(&h, Action::ToggleRecordingSystemAudio).unwrap(), Dispatched::Done);
+        step(&mut h);
+        h.app.recording_toggle_mute(AudioSource::Microphone);
+        step(&mut h);
+        h.app.recording_stop();
+        settle(&mut h);
+
+        let sound: Vec<Vec<AudioSource>> = events(&mut h)
+            .into_iter()
+            .filter_map(|e| match e {
+                TaskEvent::RecordingSound { sources, muted, .. } => {
+                    assert_eq!(sources, vec![AudioSource::Microphone, AudioSource::System]);
+                    Some(muted)
+                }
+                _ => None,
+            })
+            .collect();
+        let both = vec![AudioSource::Microphone, AudioSource::System];
+        assert_eq!(sound, vec![vec![], vec![AudioSource::Microphone], both, vec![AudioSource::System]]);
+        assert_eq!(calls(&h), vec!["start X264 4x4", "mute Microphone true", "mute System true", "mute Microphone false", "stop"]);
+    });
+}
+
+#[test]
+fn a_mute_before_the_encoder_runs_applies_once_it_does() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), custom_region);
+        *h.media.audio_sources.lock().unwrap() = vec![AudioSource::Microphone, AudioSource::System];
+        *h.media.slow_start.lock().unwrap() = true;
+        // Pressed while the encoder starts, as during the countdown: the microphone muted, system sound muted and
+        // unmuted again.
+        let mut fut = h.app.dispatch(Action::ScreenRecorderCustomRegion, None);
+        assert_pending(&mut fut);
+        h.app.recording_toggle_mute(AudioSource::Microphone);
+        h.app.recording_toggle_mute(AudioSource::System);
+        h.app.recording_toggle_mute(AudioSource::System);
+        assert_eq!(block_on(fut).unwrap(), Dispatched::Done);
+        step(&mut h);
+        h.app.recording_stop();
+        settle(&mut h);
+        let sound: Vec<Vec<AudioSource>> = events(&mut h)
+            .into_iter()
+            .filter_map(|e| match e {
+                TaskEvent::RecordingSound { muted, .. } => Some(muted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sound, vec![vec![AudioSource::Microphone]]);
+        assert_eq!(calls(&h), vec!["start X264 4x4", "mute Microphone true", "stop"]);
+    });
+}
+
+#[test]
+fn a_mute_for_a_source_the_recording_lacks_does_nothing() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), custom_region);
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        step(&mut h);
+        h.app.recording_toggle_mute(AudioSource::Microphone);
+        step(&mut h);
+        h.app.recording_stop();
+        settle(&mut h);
+        assert!(!events(&mut h).iter().any(|e| matches!(e, TaskEvent::RecordingSound { .. })));
+        assert_eq!(calls(&h), vec!["start X264 4x4", "stop"]);
     });
 }
 

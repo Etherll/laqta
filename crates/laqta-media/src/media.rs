@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::argv::{self, AudioInputDesc, Host, VideoInputDesc};
 use crate::encoders::{self, Encoders};
 use crate::locate::FfmpegPaths;
-use crate::process::{Feed, FfmpegRecorder, Plan, SIDE_PIPE, ensure_success, run_tool};
+use crate::process::{Feed, FfmpegRecorder, MutedPcm, Mutes, Plan, SIDE_PIPE, ensure_success, run_tool};
 use crate::run_blocking;
 
 /// FFmpeg as the `Media` adapter. `work_dir` holds each recording's segments until it stops.
@@ -85,12 +85,13 @@ impl FfmpegMedia {
         output: PathBuf,
     ) -> BoxFuture<'static, Result<FfmpegRecorder, PortError>> {
         let host = Host::current();
-        let prepared = prepare(input, &spec, host);
+        let mutes = Arc::<Mutes>::default();
+        let prepared = prepare(input, &spec, host, &mutes);
         let session = self.work_dir.join(format!("rec-{}-{}", std::process::id(), NEXT_SESSION.fetch_add(1, Ordering::Relaxed)));
         let paths = self.paths.clone();
         // The render node of this recording's encoder check; the default when none was checked.
         let vaapi_device = self.encoders.node_for(&spec).unwrap_or_else(|| argv::VAAPI_DEVICE.to_owned());
-        let plan = Plan { video: prepared.video, audio: prepared.audio, spec, host, vaapi_device };
+        let plan = Plan { video: prepared.video, audio: prepared.audio, spec, host, vaapi_device, mutes };
         let (feed, side) = (prepared.feed, prepared.side);
         run_blocking(move || FfmpegRecorder::start(paths, plan, session, output, feed, side))
     }
@@ -215,7 +216,8 @@ struct Prepared {
 /// beside them gets a named pipe on Unix (`SIDE_PIPE`, placed by the recorder) and is dropped on
 /// Windows, as is a second PCM source anywhere. GIF, WebP and APNG take no sound. A loopback device
 /// cannot be recorded through dshow, so on Windows it is dropped (system sound is `Pcm`).
-fn prepare(input: RecordingInput, spec: &RecordSpec, host: Host) -> Prepared {
+/// Every PCM source reads through `mutes`, so muting system sound silences it.
+fn prepare(input: RecordingInput, spec: &RecordSpec, host: Host, mutes: &Arc<Mutes>) -> Prepared {
     let animation = spec.codec.is_animation();
     let mut feed = None;
     let mut side = None;
@@ -240,7 +242,8 @@ fn prepare(input: RecordingInput, spec: &RecordSpec, host: Host) -> Prepared {
                 }
                 audio.push(AudioInputDesc::Device { id: device.id, name: device.name, loopback: device.loopback });
             }
-            AudioInput::Pcm(mut source) => {
+            AudioInput::Pcm(source) => {
+                let mut source = MutedPcm::wrap(source, Arc::clone(mutes));
                 let format = source.format();
                 if animation {
                     source.stop();
@@ -425,7 +428,7 @@ mod tests {
             video: frames(),
             audio: vec![AudioInput::Pcm(Box::new(Pcm { stopped: Arc::clone(&stopped) })), device("Mic", false)],
         };
-        let prepared = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Linux);
+        let prepared = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Linux, &Arc::default());
         assert!(matches!(prepared.feed, Some(Feed::Frames(_))));
         assert!(matches!(prepared.video, VideoInputDesc::RawFrames { width: 64, height: 48, fps: 30 }));
         if cfg!(unix) {
@@ -457,7 +460,7 @@ mod tests {
             video: VideoSource::Target(screen),
             audio: vec![AudioInput::Pcm(Box::new(Pcm { stopped: Arc::clone(&stopped) }))],
         };
-        let prepared = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Windows);
+        let prepared = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Windows, &Arc::default());
         assert!(matches!(prepared.feed, Some(Feed::Pcm(_))));
         assert!(matches!(&prepared.audio[0], AudioInputDesc::Pcm { pipe, rate: 48_000, channels: 2 } if pipe == "-"));
         assert!(!stopped.load(Ordering::SeqCst));
@@ -478,11 +481,11 @@ mod tests {
     #[test]
     fn animations_take_no_audio_and_windows_drops_loopback_devices() {
         let input = RecordingInput { video: frames(), audio: vec![device("Mic", false)] };
-        let gif = prepare(input, &spec(laqta_domain::record::VideoCodec::Gif), Host::Linux);
+        let gif = prepare(input, &spec(laqta_domain::record::VideoCodec::Gif), Host::Linux, &Arc::default());
         assert!(gif.audio.is_empty());
 
         let input = RecordingInput { video: frames(), audio: vec![device("Speakers", true), device("Mic", false)] };
-        let windows = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Windows);
+        let windows = prepare(input, &spec(laqta_domain::record::VideoCodec::X264), Host::Windows, &Arc::default());
         assert_eq!(windows.audio.len(), 1);
         assert!(matches!(&windows.audio[0], AudioInputDesc::Device { name, .. } if name == "Mic"));
     }

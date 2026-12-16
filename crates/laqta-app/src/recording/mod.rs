@@ -27,7 +27,7 @@ use std::time::Duration;
 use futures_channel::mpsc;
 use futures_lite::{FutureExt, StreamExt, future};
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::{AudioDevice, RecordSpec, VideoCodec};
+use laqta_domain::record::{AudioDevice, AudioSource, RecordSpec, VideoCodec};
 use laqta_domain::workflow::{TaskSettings, ToastOptions};
 use laqta_ports::{AppError, PortError, RecordingHandle, TaskEvent, TaskId, Toast};
 
@@ -60,6 +60,8 @@ pub(crate) enum Control {
     Resume,
     /// Pauses a running recording, or resumes a paused one.
     TogglePause,
+    /// Mutes a sound source of the recording, or unmutes it.
+    ToggleMute(AudioSource),
     Stop,
     Abort,
 }
@@ -102,6 +104,8 @@ struct Live {
     fixed_secs: u32,
     /// The encoder the user chose did not run, and the software one records.
     encoder_fell_back: bool,
+    /// The sources muted before the encoder started (during the countdown): the driver mutes them first.
+    muted: Vec<AudioSource>,
 }
 
 impl App {
@@ -133,6 +137,11 @@ impl App {
         self.send_control(Control::TogglePause);
     }
 
+    /// Mutes `source` in the current recording, or unmutes it. Nothing happens to a recording without that source.
+    pub fn recording_toggle_mute(&self, source: AudioSource) {
+        self.send_control(Control::ToggleMute(source));
+    }
+
     /// Stops the current recording; the file goes to Task.
     pub fn recording_stop(&self) {
         self.send_control(Control::Stop);
@@ -150,7 +159,7 @@ impl App {
             return Ok(Dispatched::Done);
         };
         let toast = ts.general.toast.clone();
-        match self.begin(id, commands, area, gif, ts).await {
+        match self.begin(id, Commands { receiver: commands, muted: Vec::new() }, area, gif, ts).await {
             Ok(Some(live)) => {
                 let app = Arc::clone(&self);
                 let toast = live.ts.general.toast.clone();
@@ -191,14 +200,7 @@ impl App {
 
     /// Gets the recorder ready, draws the area, counts down, opens the stream and starts the encoder. `None` means a
     /// stop or abort arrived first, so nothing started.
-    async fn begin(
-        &self,
-        id: TaskId,
-        mut commands: mpsc::UnboundedReceiver<Control>,
-        area: Area,
-        gif: bool,
-        ts: TaskSettings,
-    ) -> Result<Option<Live>, AppError> {
+    async fn begin(&self, id: TaskId, mut commands: Commands, area: Area, gif: bool, ts: TaskSettings) -> Result<Option<Live>, AppError> {
         let (codec, fps) = if gif { (ts.recording.gif_codec, ts.recording.gif_fps) } else { (ts.recording.codec, ts.recording.fps) };
         // Whether the area is drawn: a stop while choosing then has an overlay of this recording's to close.
         let draws = match area {
@@ -364,16 +366,13 @@ impl App {
         }
         *self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner) = Some(rect);
         let fixed_secs = ts.recording.fixed_duration_secs;
-        Ok(Some(Live { handle, output, codec, commands, ts, fixed_secs, encoder_fell_back }))
+        let Commands { receiver: commands, muted } = commands;
+        Ok(Some(Live { handle, output, codec, commands, ts, fixed_secs, encoder_fell_back, muted }))
     }
 
     /// The encoder `spec` records with, as `Media::pick_encoder` answers. A codec with no hardware candidate is not
     /// asked. `None` means a stop arrived while the probe ran.
-    async fn probe_encoder(
-        &self,
-        commands: &mut mpsc::UnboundedReceiver<Control>,
-        spec: &RecordSpec,
-    ) -> Option<Result<VideoCodec, PortError>> {
+    async fn probe_encoder(&self, commands: &mut Commands, spec: &RecordSpec) -> Option<Result<VideoCodec, PortError>> {
         let candidates = spec.codec.encoder_candidates(spec.encode.auto_hardware);
         if candidates.is_empty() {
             return Some(Ok(spec.codec));
@@ -571,11 +570,36 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Resolves when a stop or abort arrives, or when the channel closes. Pause and resume are dropped: nothing is
-/// recording yet.
-async fn wait_for_stop(commands: &mut mpsc::UnboundedReceiver<Control>) {
-    while let Some(control) = commands.next().await {
-        if matches!(control, Control::Stop | Control::Abort) {
+/// The controls of a recording that has not started yet. Pause and resume are dropped: nothing is recording yet. A mute
+/// is kept, so a source muted during the countdown is muted once the encoder runs.
+struct Commands {
+    receiver: mpsc::UnboundedReceiver<Control>,
+    /// The sources muted so far.
+    muted: Vec<AudioSource>,
+}
+
+impl Commands {
+    /// Takes in `control`; true for a stop or abort.
+    fn take(&mut self, control: Control) -> bool {
+        match control {
+            Control::Stop | Control::Abort => return true,
+            Control::ToggleMute(source) => match self.muted.iter().position(|s| *s == source) {
+                Some(at) => {
+                    self.muted.remove(at);
+                }
+                None => self.muted.push(source),
+            },
+            Control::Pause | Control::Resume | Control::TogglePause => {}
+        }
+        false
+    }
+}
+
+/// Resolves when a stop or abort arrives, or when the channel closes. The other controls are taken in as `Commands`
+/// says.
+async fn wait_for_stop(commands: &mut Commands) {
+    while let Some(control) = commands.receiver.next().await {
+        if commands.take(control) {
             return;
         }
     }
@@ -583,7 +607,7 @@ async fn wait_for_stop(commands: &mut mpsc::UnboundedReceiver<Control>) {
 
 /// Runs `work` unless a stop or abort arrives first. `None` means the stop won, and `work` was dropped (a portal
 /// request in `work` goes with it). `commands` is only borrowed, so it works afterwards.
-async fn unless_stopped<T>(commands: &mut mpsc::UnboundedReceiver<Control>, work: impl Future<Output = T>) -> Option<T> {
+async fn unless_stopped<T>(commands: &mut Commands, work: impl Future<Output = T>) -> Option<T> {
     future::or(async { Some(work.await) }, async {
         wait_for_stop(commands).await;
         None
@@ -591,10 +615,10 @@ async fn unless_stopped<T>(commands: &mut mpsc::UnboundedReceiver<Control>, work
     .await
 }
 
-/// Whether a stop or abort is waiting. Pause and resume are dropped: nothing is recording yet.
-fn stop_requested(commands: &mut mpsc::UnboundedReceiver<Control>) -> bool {
-    while let Ok(control) = commands.try_recv() {
-        if matches!(control, Control::Stop | Control::Abort) {
+/// Whether a stop or abort is waiting. The other controls are taken in as `Commands` says.
+fn stop_requested(commands: &mut Commands) -> bool {
+    while let Ok(control) = commands.receiver.try_recv() {
+        if commands.take(control) {
             return true;
         }
     }

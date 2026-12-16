@@ -719,6 +719,14 @@ impl App {
                 self.recording_abort();
                 Ok(Dispatched::Done)
             }
+            Action::ToggleRecordingMicrophone => {
+                self.recording_toggle_mute(laqta_domain::record::AudioSource::Microphone);
+                Ok(Dispatched::Done)
+            }
+            Action::ToggleRecordingSystemAudio => {
+                self.recording_toggle_mute(laqta_domain::record::AudioSource::System);
+                Ok(Dispatched::Done)
+            }
             Action::ExitLaqta => {
                 let exit = self.may_exit().await;
                 if matches!(exit, Dispatched::Exit) {

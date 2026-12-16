@@ -228,6 +228,13 @@ pub enum TaskEvent {
     RecordingResumed {
         id: TaskId,
     },
+    /// The recording's sound: the sources it can mute while it runs, and which of them are muted. It comes once the
+    /// encoder runs and again after each mute or unmute, and not at all for a recording that cannot mute.
+    RecordingSound {
+        id: TaskId,
+        sources: Vec<laqta_domain::record::AudioSource>,
+        muted: Vec<laqta_domain::record::AudioSource>,
+    },
     RecordingTick {
         id: TaskId,
         elapsed_secs: u32,
@@ -282,6 +289,7 @@ impl TaskEvent {
             | TaskEvent::RecordingStarted { id, .. }
             | TaskEvent::RecordingPaused { id }
             | TaskEvent::RecordingResumed { id }
+            | TaskEvent::RecordingSound { id, .. }
             | TaskEvent::RecordingTick { id, .. }
             | TaskEvent::RecordingFinishing { id }
             | TaskEvent::RecordingStopped { id, .. }

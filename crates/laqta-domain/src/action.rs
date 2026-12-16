@@ -39,6 +39,8 @@ pub enum Action {
     StopScreenRecording,
     PauseScreenRecording,
     AbortScreenRecording,
+    ToggleRecordingMicrophone,
+    ToggleRecordingSystemAudio,
     // Tools
     ColorPicker,
     ScreenColorPicker,
@@ -144,6 +146,8 @@ impl Action {
             Action::StopScreenRecording => "Stop screen recording",
             Action::PauseScreenRecording => "Pause screen recording",
             Action::AbortScreenRecording => "Abort screen recording",
+            Action::ToggleRecordingMicrophone => "Mute or unmute the microphone while recording",
+            Action::ToggleRecordingSystemAudio => "Mute or unmute system sound while recording",
             Action::ColorPicker => "Color picker",
             Action::ScreenColorPicker => "Screen color picker",
             Action::Ruler => "Ruler",
@@ -236,6 +240,8 @@ impl Action {
         Self::StopScreenRecording,
         Self::PauseScreenRecording,
         Self::AbortScreenRecording,
+        Self::ToggleRecordingMicrophone,
+        Self::ToggleRecordingSystemAudio,
         Self::ColorPicker,
         Self::ScreenColorPicker,
         Self::Ruler,
@@ -327,7 +333,9 @@ impl Action {
             | Self::StartScreenRecorderGif
             | Self::StopScreenRecording
             | Self::PauseScreenRecording
-            | Self::AbortScreenRecording => ActionCategory::ScreenRecord,
+            | Self::AbortScreenRecording
+            | Self::ToggleRecordingMicrophone
+            | Self::ToggleRecordingSystemAudio => ActionCategory::ScreenRecord,
             Self::ColorPicker
             | Self::ScreenColorPicker
             | Self::Ruler
@@ -392,7 +400,7 @@ mod tests {
     use std::collections::HashSet;
 
     /// The number of variants in the enum above. Update it together with the enum and `ALL`.
-    const VARIANT_COUNT: usize = 87;
+    const VARIANT_COUNT: usize = 89;
 
     #[test]
     fn all_lists_every_variant_once() {
