@@ -351,8 +351,10 @@ fn xkb_name(key: laqta_domain::hotkey::Key) -> String {
         Key::MediaPrev => "XF86AudioPrev",
         Key::MediaStop => "XF86AudioStop",
         Key::LaunchMail => "XF86Mail",
-        Key::LaunchApp1 => "XF86MyComputer",
-        Key::LaunchApp2 | Key::Calculator => "XF86Calculator",
+        // The keys `record` makes these from, so the binding fires on the key the user pressed.
+        Key::LaunchApp1 => "XF86Launch0",
+        Key::LaunchApp2 => "XF86Launch1",
+        Key::Calculator => "XF86Calculator",
         other => {
             let name = other.name();
             return match name.strip_prefix("Numpad") {
@@ -531,6 +533,15 @@ mod tests {
         assert_eq!(sway_binding(chord("Ctrl+Numpad7"), "x").unwrap(), r#"bindsym Ctrl+KP_7 exec "x""#);
         assert_eq!(sway_binding(chord("Shift+PageDown"), "x").unwrap(), r#"bindsym Shift+Next exec "x""#);
         assert_eq!(sway_binding(chord("Ctrl+3"), "x").unwrap(), r#"bindsym Ctrl+3 exec "x""#);
+    }
+
+    #[test]
+    fn a_sway_binding_names_a_launch_key_as_the_key_it_was_recorded_from() {
+        for key in ["xf86launch0", "xf86launch1", "xf86calculator"] {
+            let Recorded::Chord(recorded) = record(key, Mods::default()) else { panic!("{key} records") };
+            let line = sway_binding(recorded, "x").unwrap();
+            assert_eq!(line.to_lowercase(), format!("bindsym {key} exec \"x\""));
+        }
     }
 
     #[test]
