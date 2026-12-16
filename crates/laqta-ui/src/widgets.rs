@@ -860,7 +860,7 @@ pub(crate) fn menu_button_with(
 /// tool or a toggle that is on.
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
-    glyph: IconName,
+    glyph: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -873,7 +873,7 @@ pub(crate) fn icon_button(
 /// "Undo · Nothing to undo".
 pub(crate) fn icon_button_with(
     id: impl Into<ElementId>,
-    glyph: IconName,
+    glyph: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
     active: bool,
     enabled: Enabled,

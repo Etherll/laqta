@@ -835,7 +835,7 @@ impl LensWindow {
                 let lead = if busy {
                     orb("lens-engine-orb", 16., on_primary)
                 } else {
-                    Icon::new(IconName::ScanSearch).size(icon::MD).into_any_element()
+                    Icon::new(IconName::Search).size(icon::MD).into_any_element()
                 };
                 let label = if busy { format!("Searching {}…", engine.label()) } else { format!("Search {}", engine.label()) };
                 first = Some(

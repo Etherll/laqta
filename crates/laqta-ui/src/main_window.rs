@@ -296,7 +296,7 @@ fn sidebar(cx: &App) -> gpui::Stateful<Div> {
         .child(nav("nav-picker", IconName::Pipette, "Color picker", Action::ColorPicker))
         .child(widgets::nav_group("AI tools", cx))
         .child(nav("nav-ocr", IconName::ScanLine, "Read text (OCR)", Action::Ocr))
-        .child(nav("nav-lens", IconName::ScanSearch, "Lens", Action::Lens))
+        .child(nav("nav-lens", IconName::Search, "Lens", Action::Lens))
         .child(nav("nav-rembg", IconName::WandSparkles, "Remove background", Action::RemoveBackground))
         .child(nav("nav-analyze", IconName::Eye, "Analyze image", Action::AnalyzeImage))
         .child(div().flex_1())

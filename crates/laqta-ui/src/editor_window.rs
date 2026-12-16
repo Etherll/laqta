@@ -1056,8 +1056,9 @@ pub(crate) fn editor_key(key: &str) -> Option<EditorKey> {
     })
 }
 
-fn tool_icon(t: Tool) -> IconName {
-    match t {
+/// The glyph for `t`, on the editor rail and the capture toolbar alike.
+pub(crate) fn tool_icon(t: Tool) -> Icon {
+    let name = match t {
         Tool::Select => IconName::MousePointer2,
         Tool::Rectangle => IconName::Square,
         Tool::Ellipse => IconName::Circle,
@@ -1066,7 +1067,7 @@ fn tool_icon(t: Tool) -> IconName {
         Tool::Freehand => IconName::PenLine,
         Tool::Text => IconName::Type,
         Tool::SpeechBalloon => IconName::MessageSquare,
-        Tool::Step => IconName::ListOrdered,
+        Tool::Step => return Icon::default().path(crate::assets::STEP_ICON),
         Tool::Image => IconName::ImagePlus,
         Tool::Clone => IconName::Stamp,
         Tool::Emoji => IconName::FaceSlightlySmiling,
@@ -1075,12 +1076,13 @@ fn tool_icon(t: Tool) -> IconName {
         Tool::SmartEraser => IconName::Eraser,
         Tool::ObjectEraser => IconName::WandSparkles,
         Tool::Blur => IconName::Droplet,
-        Tool::Pixelate => IconName::Grid3x3,
+        Tool::Pixelate => return Icon::default().path(crate::assets::PIXELATE_ICON),
         Tool::Magnify => IconName::ZoomIn,
         Tool::Spotlight => IconName::Flashlight,
         Tool::Crop => IconName::Crop,
         Tool::CutOut => IconName::Scissors,
-    }
+    };
+    Icon::new(name)
 }
 
 /// "Rectangle  R" for a tooltip.
