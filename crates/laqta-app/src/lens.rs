@@ -405,14 +405,18 @@ async fn similar_captures(
         Some(path) => files::canonical(ports.spawner.as_ref(), path.to_path_buf()).await,
         None => None,
     };
+    // The same file can be in the history more than once (uploaded again); it is one tile.
+    let mut seen = HashSet::new();
     let mut kept = Vec::with_capacity(limit);
     for entry in entries {
         if kept.len() == limit {
             break;
         }
-        match files::canonical(ports.spawner.as_ref(), entry.path.clone()).await {
-            Some(resolved) if Some(&resolved) != source.as_ref() => kept.push(entry),
-            _ => {}
+        if let Some(resolved) = files::canonical(ports.spawner.as_ref(), entry.path.clone()).await
+            && Some(&resolved) != source.as_ref()
+            && seen.insert(resolved)
+        {
+            kept.push(entry);
         }
     }
     Ok(kept)

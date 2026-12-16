@@ -453,7 +453,10 @@ fn phones(text: &str) -> Vec<Entity> {
     let mut out = Vec::new();
     for (start, &first) in b.iter().enumerate() {
         let may_start = first.is_ascii_digit() || first == b'+' || first == b'(';
-        if !may_start || (first.is_ascii_digit() && start > 0 && b[start - 1].is_ascii_digit()) {
+        // A candidate starts where its run of digits and separators starts: the tail of a longer number, such as the
+        // last groups of a card number, is not a phone number of its own.
+        let run_before = b[..start].iter().rev().take_while(|&&c| in_run(c)).any(u8::is_ascii_digit);
+        if !may_start || run_before {
             continue;
         }
         let mut end = start;
@@ -742,6 +745,12 @@ mod tests {
         assert_eq!(normalized("open /usr/local/bin now", EntityKind::FilePath), ["/usr/local/bin"]);
         assert_eq!(normalized(r"save C:\Users\me\a.txt.", EntityKind::FilePath), [r"C:\Users\me\a.txt"]);
         assert!(normalized("/usr and and/or 12/05", EntityKind::FilePath).is_empty());
+    }
+
+    #[test]
+    fn the_tail_of_a_long_number_is_no_phone_number() {
+        assert!(normalized("card 4111 1111 1111 1111 expires", EntityKind::Phone).is_empty());
+        assert!(normalized("ref 2024-0001-555-123-4567-99", EntityKind::Phone).is_empty());
     }
 
     #[test]

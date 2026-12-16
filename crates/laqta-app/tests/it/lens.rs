@@ -179,6 +179,33 @@ fn the_source_named_another_way_is_not_listed_as_similar_to_itself() {
     assert_eq!(similar.map(|entries| entries.len()), Some(0));
 }
 
+/// A file in the history twice (uploaded again) is one tile, not two that crowd out other matches.
+#[test]
+fn a_file_in_the_history_twice_is_one_similar_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let (twice, other) = (dir.path().join("twice.png"), dir.path().join("other.png"));
+    std::fs::write(&twice, b"twice").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let phash = in_pool(|| laqta_imaging::lens::phash(&image()));
+    let entries = vec![(3, twice.clone(), Some(phash)), (2, twice.clone(), Some(phash)), (1, other.clone(), Some(phash ^ 1))];
+    let mut settings = Settings::default();
+    settings.lens.similar_limit = 2;
+    let app = App::new(Ports::fakes(), settings);
+    app.attach_history_lookup(Arc::new(FakeHistoryLookup { entries: Mutex::new(entries) }));
+
+    let updates = run_lens(&app, image(), None);
+
+    let similar = updates
+        .iter()
+        .find_map(|u| match u {
+            LensUpdate::Similar(entries) => Some(entries.clone()),
+            _ => None,
+        })
+        .expect("similar was sent");
+    let paths: Vec<PathBuf> = similar.into_iter().map(|entry| entry.path).collect();
+    assert_eq!(paths, vec![twice, other]);
+}
+
 /// A capture saved over in place is fingerprinted again by the next Lens.
 #[test]
 fn a_forgotten_fingerprint_is_read_again() {

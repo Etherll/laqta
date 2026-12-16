@@ -325,6 +325,14 @@ pub(crate) fn open(image: Bitmap, source: Option<PathBuf>, cx: &mut App) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let view = cx.new(|cx: &mut Context<LensWindow>| {
+            // A copy left on the image host is public until deleted and no history entry records it: once the window
+            // is gone, a toast for each keeps the way to delete it.
+            cx.on_release(|this: &mut LensWindow, cx| {
+                for copy in this.hosted.drain(..) {
+                    crate::toast::show(hosted_toast(copy), cx);
+                }
+            })
+            .detach();
             // The sections arrive on another thread, one message each, and are applied here in order.
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<LensUpdate>();
             let on: Arc<dyn Fn(LensUpdate) + Send + Sync> = Arc::new(move |update| {
