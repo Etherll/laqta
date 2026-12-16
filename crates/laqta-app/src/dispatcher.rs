@@ -339,12 +339,16 @@ impl App {
     async fn region(&self, mut ts: TaskSettings) -> Result<Dispatched, AppError> {
         let frames = self.frames(&ts).await?;
         let sel = region::select(&self.ports, frames, &ts.capture.region).await?;
+        if let Ok(mut last) = self.last_region.lock() {
+            *last = Some((sel.rects.clone(), sel.target.clone()));
+        }
+        // Lens takes the selection, marks and all, to its own window instead of the after-capture steps.
+        if sel.action == SelectionAction::Lens {
+            return self.show_lens(sel.image, None).await;
+        }
         ts.after_capture = after_capture_for(ts.after_capture, sel.action);
         if sel.annotate {
             ts.after_capture.insert(AfterCaptureTasks::ANNOTATE_IMAGE);
-        }
-        if let Ok(mut last) = self.last_region.lock() {
-            *last = Some((sel.rects.clone(), sel.target.clone()));
         }
         Ok(self.submit(CaptureImage::Image(sel.image), ts, sel.target.as_ref()))
     }
@@ -770,6 +774,8 @@ fn after_capture_for(configured: AfterCaptureTasks, action: SelectionAction) -> 
         SelectionAction::Upload => AfterCaptureTasks::SAVE_IMAGE_TO_FILE | AfterCaptureTasks::UPLOAD_IMAGE_TO_HOST,
         SelectionAction::Edit => configured | AfterCaptureTasks::ANNOTATE_IMAGE,
         SelectionAction::CopyText => AfterCaptureTasks::DO_OCR,
+        // `region` sends a Lens selection to the Lens window before any step runs.
+        SelectionAction::Lens => AfterCaptureTasks::empty(),
     }
 }
 

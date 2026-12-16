@@ -275,7 +275,7 @@ impl App {
     }
 
     /// Opens the Lens window on `image`. A host without one answers `Unsupported`, which is the route's error.
-    async fn show_lens(&self, image: laqta_domain::Bitmap, source: Option<PathBuf>) -> Result<Dispatched, AppError> {
+    pub(crate) async fn show_lens(&self, image: laqta_domain::Bitmap, source: Option<PathBuf>) -> Result<Dispatched, AppError> {
         self.ports.tools.show_lens(image, source).map(|()| Dispatched::Done).map_err(AppError::from)
     }
 

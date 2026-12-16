@@ -293,6 +293,21 @@ fn the_annotated_crop_is_the_captured_image() {
 }
 
 #[test]
+fn lens_on_the_toolbar_opens_the_marked_selection_in_lens_and_captures_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), |s| s.defaults.capture.region.show_tools_after_select = true);
+    let mut events = h.app.events();
+    let annotated = Bitmap::new(3, 2, PixelFormat::Rgba8, vec![5u8; 24].into()).unwrap();
+
+    let out = select_then(&h, vec![RegionInput::Annotated(annotated), RegionInput::Command(RegionCommand::Finish(SelectionAction::Lens))]);
+
+    assert_eq!(out.unwrap(), Dispatched::Done);
+    assert_eq!(*h.tools.lens.lock().unwrap(), vec![(3, 2, None)], "the marked crop, with no file behind it");
+    assert!(steps_reported(&mut events).is_empty());
+    assert!(!tmp.path().join("2026-11").exists(), "nothing is saved");
+}
+
+#[test]
 fn region_cancel_is_cancelled() {
     let tmp = TempDir::new().unwrap();
     let h = harness(tmp.path(), |_| {});

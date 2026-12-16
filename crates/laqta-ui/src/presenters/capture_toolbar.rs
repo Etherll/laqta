@@ -20,6 +20,8 @@ pub enum Item {
     Redo,
     /// Read the text in the selection in place, to pick words from and copy.
     CopyText,
+    /// Open the selection in the Lens window.
+    Lens,
     Pin,
     /// Open the capture in the image editor.
     Edit,
@@ -40,7 +42,7 @@ pub fn groups() -> Vec<Vec<Item>> {
     vec![
         [Item::Pointer].into_iter().chain(TOOLS.iter().map(|t| Item::Tool(*t))).collect(),
         vec![Item::Undo, Item::Redo],
-        vec![Item::CopyText],
+        vec![Item::CopyText, Item::Lens],
         vec![Item::Pin, Item::Edit, Item::Upload, Item::Save, Item::Copy],
         vec![Item::Cancel, Item::Confirm],
     ]
@@ -54,6 +56,7 @@ pub fn label(item: Item) -> &'static str {
         Item::Undo => "Undo",
         Item::Redo => "Redo",
         Item::CopyText => "Select and copy text (OCR)",
+        Item::Lens => "Lens: search and look up this area",
         Item::Pin => "Pin to screen",
         Item::Edit => "Open in editor",
         Item::Upload => "Upload",
@@ -81,6 +84,7 @@ pub fn shortcut(item: Item) -> Option<&'static str> {
         Item::Undo => "Ctrl+Z",
         Item::Redo => "Ctrl+Y",
         Item::CopyText => "Shift+C",
+        Item::Lens => "Ctrl+L",
         Item::Pin => "Ctrl+T",
         Item::Edit => "Ctrl+E",
         Item::Upload => "Ctrl+U",
@@ -115,6 +119,7 @@ pub fn key_item(key: &str, mods: Mods) -> Option<Item> {
             "u" => Item::Upload,
             "s" => Item::Save,
             "c" => Item::Copy,
+            "l" => Item::Lens,
             _ => return None,
         });
     }
@@ -556,6 +561,7 @@ mod tests {
         assert_eq!(key_item("c", ctrl), Some(Item::Copy));
         assert_eq!(key_item("z", Mods { ctrl: true, shift: true, alt: false }), Some(Item::Redo));
         assert_eq!(key_item("c", Mods { shift: true, ..Mods::default() }), Some(Item::CopyText));
+        assert_eq!(key_item("l", ctrl), Some(Item::Lens));
         assert_eq!(key_item("enter", plain), None, "Enter stays with the region session");
         for item in groups().into_iter().flatten() {
             let Some(s) = shortcut(item) else { continue };
