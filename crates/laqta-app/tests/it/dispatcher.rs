@@ -18,6 +18,7 @@ struct Harness {
     hover: Arc<FakeHoverSource>,
     shell: Arc<FakeShell>,
     spawner: Arc<InlineSpawner>,
+    highlighter: Arc<laqta_ports::fakes::FakeHighlighter>,
 }
 
 fn harness(screenshots_dir: &Path, screen: FakeScreen) -> Harness {
@@ -25,6 +26,7 @@ fn harness(screenshots_dir: &Path, screen: FakeScreen) -> Harness {
     let hover = Arc::new(FakeHoverSource::new(Vec::new()));
     let shell = Arc::new(FakeShell::default());
     let spawner = Arc::new(InlineSpawner::default());
+    let highlighter = Arc::new(laqta_ports::fakes::FakeHighlighter::default());
     let ports = Ports {
         screen: screen.clone(),
         clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
@@ -40,7 +42,7 @@ fn harness(screenshots_dir: &Path, screen: FakeScreen) -> Harness {
         ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
         window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
         input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
+        highlighter: highlighter.clone(),
         background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
         analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
         inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
@@ -53,7 +55,7 @@ fn harness(screenshots_dir: &Path, screen: FakeScreen) -> Harness {
         codecs: laqta_imaging::Codecs::builtin(),
     };
     let settings = Settings { screenshots_dir: screenshots_dir.to_path_buf(), ..Settings::default_for(screenshots_dir.to_path_buf()) };
-    Harness { app: App::new(ports, settings), screen, hover, shell, spawner }
+    Harness { app: App::new(ports, settings), screen, hover, shell, spawner, highlighter }
 }
 
 fn frame(x: i32) -> Frame {
@@ -138,6 +140,18 @@ fn open_screenshots_folder_reports_io_error_and_opens_nothing() {
     let err = block_on(h.app.dispatch(Action::OpenScreenshotsFolder, None)).unwrap_err();
     assert!(matches!(err, AppError::Io(_)), "got {err:?}");
     assert!(h.shell.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exit_turns_the_mouse_highlighter_off() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), FakeScreen::new(Vec::new()));
+    block_on(h.app.dispatch(Action::MouseHighlighter, None)).unwrap();
+    assert!(*h.highlighter.0.lock().unwrap());
+
+    assert_eq!(block_on(h.app.dispatch(Action::ExitLaqta, None)).unwrap(), Dispatched::Exit);
+
+    assert!(!*h.highlighter.0.lock().unwrap(), "a KWin script would outlive Laqta");
 }
 
 #[test]

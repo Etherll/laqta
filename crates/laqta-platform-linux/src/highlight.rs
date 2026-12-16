@@ -4,7 +4,8 @@
 //! compositing manager can blend the translucent fill. Its input region is empty, so clicks pass
 //! through, and its bounding region clips it to the disc, so no square shows without a compositor.
 //! A thread polls the pointer on the root window each tick and moves the window while it is on.
-//! Wayland exposes no global pointer position to clients, so the highlighter refuses to start there.
+//! Wayland exposes no global pointer position to clients: on KDE Plasma a KWin script reports it
+//! (`wayland::highlight_kwin`), and on other Wayland desktops the highlighter refuses to start.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -28,9 +29,9 @@ use crate::session::Session;
 use crate::x11::fail;
 
 /// The disc's diameter in pixels. The window is a square this size.
-const DIAMETER: u16 = 48;
+pub(crate) const DIAMETER: u16 = 48;
 /// The ring's width in pixels, drawn centred on the disc's edge.
-const RING_WIDTH: u16 = 2;
+pub(crate) const RING_WIDTH: u16 = 2;
 /// The ring's centre line sits this far inside the window, so the whole stroke is visible.
 const INSET: u16 = RING_WIDTH / 2;
 /// The pointer is read this often while the highlighter is on.
@@ -38,9 +39,9 @@ const TICK: Duration = Duration::from_millis(16);
 /// How long `set_enabled(true)` waits for the window thread to report back.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The fill's alpha when a compositor blends it: 0.35 of 255, rounded.
-const FILL_ALPHA: u8 = 89;
-const FILL_RGB: (u8, u8, u8) = (255, 255, 0);
-const RING_RGB: (u8, u8, u8) = (255, 165, 0);
+pub(crate) const FILL_ALPHA: u8 = 89;
+pub(crate) const FILL_RGB: (u8, u8, u8) = (255, 255, 0);
+pub(crate) const RING_RGB: (u8, u8, u8) = (255, 165, 0);
 /// The channel masks of a 32-bit ARGB visual.
 const ARGB_MASKS: (u32, u32, u32) = (0xff_0000, 0xff_00, 0xff);
 /// The XFixes version to negotiate. `capture.rs` asks for the same.
@@ -93,10 +94,7 @@ impl PointerHighlighter for LinuxHighlighter {
         if !on {
             return Ok(());
         }
-        if self.session != Session::X11 {
-            return Err(PortError::Unsupported("the mouse highlighter needs X11 or Windows".into()));
-        }
-        *running = Some(Running::start()?);
+        *running = Some(Running::start(body_for(self.session, std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())?)?);
         Ok(())
     }
 
@@ -105,14 +103,26 @@ impl PointerHighlighter for LinuxHighlighter {
     }
 }
 
+/// What draws the disc and follows the pointer in this session.
+type Body = fn(Arc<AtomicBool>, mpsc::Sender<Result<(), PortError>>);
+
+/// The thread body for `session` on the desktop `XDG_CURRENT_DESKTOP` names.
+fn body_for(session: Session, desktop: Option<&str>) -> Result<Body, PortError> {
+    match session {
+        Session::X11 => Ok(run),
+        Session::Wayland if crate::wayland::hover_kwin::is_kde(desktop) => Ok(crate::wayland::highlight_kwin::run),
+        Session::Wayland => Err(PortError::Unsupported("the mouse highlighter needs X11, KDE Plasma or Windows".into())),
+    }
+}
+
 impl Running {
-    fn start() -> Result<Self, PortError> {
+    fn start(body: Body) -> Result<Self, PortError> {
         let flag = Arc::new(AtomicBool::new(false));
         let (ready, started) = mpsc::channel();
         let thread_flag = flag.clone();
         let thread = std::thread::Builder::new()
             .name("laqta-highlight".into())
-            .spawn(move || run(thread_flag, ready))
+            .spawn(move || body(thread_flag, ready))
             .map_err(|e| PortError::Failed(format!("highlight thread: {e}")))?;
         match started.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => Ok(Self { flag, thread }),
@@ -375,7 +385,7 @@ mod tests {
     use x11rb::protocol::xproto::{Depth, VisualClass, Visualtype};
 
     use super::{
-        ARGB_MASKS, FILL_RGB, LinuxHighlighter, RING_RGB, Session, argb_visual, disc_rects, opaque_pixel, pixel, premultiplied,
+        ARGB_MASKS, FILL_RGB, LinuxHighlighter, RING_RGB, Session, argb_visual, body_for, disc_rects, opaque_pixel, pixel, premultiplied,
         visual_masks, window_origin,
     };
 
@@ -457,11 +467,20 @@ mod tests {
     }
 
     #[test]
-    fn wayland_refuses_to_start_and_turning_off_is_a_no_op() {
+    fn wayland_outside_plasma_refuses_to_start() {
+        for desktop in [Some("sway"), Some("GNOME"), None] {
+            assert!(matches!(
+                body_for(Session::Wayland, desktop),
+                Err(PortError::Unsupported(msg)) if msg == "the mouse highlighter needs X11, KDE Plasma or Windows"
+            ));
+        }
+        assert!(body_for(Session::Wayland, Some("KDE")).is_ok());
+        assert!(body_for(Session::X11, Some("sway")).is_ok());
+    }
+
+    #[test]
+    fn turning_off_what_never_started_is_a_no_op() {
         let highlighter = LinuxHighlighter::new(Session::Wayland);
-        assert!(
-            matches!(highlighter.set_enabled(true), Err(PortError::Unsupported(msg)) if msg == "the mouse highlighter needs X11 or Windows")
-        );
         assert!(!highlighter.is_enabled());
         assert!(highlighter.set_enabled(false).is_ok());
     }

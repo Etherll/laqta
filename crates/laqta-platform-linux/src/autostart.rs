@@ -59,7 +59,7 @@ pub(crate) fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
 /// The path a desktop entry should start. Inside an AppImage, `executable` lives in a mount that
 /// changes on every run, so the entry starts the AppImage file (`$APPIMAGE`) instead. Otherwise it
 /// is the `PATH` entry that leads to `executable`, when one does.
-pub(crate) fn launcher(executable: &Path) -> PathBuf {
+pub fn launcher(executable: &Path) -> PathBuf {
     launcher_from(executable, env::var_os("APPIMAGE"), env::var_os("APPDIR"), env::var_os("PATH"))
 }
 

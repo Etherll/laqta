@@ -551,6 +551,11 @@ impl Render for HistoryWindow {
             };
             match image {
                 _ if row.missing => frame.child(widgets::icon(IconName::TriangleAlert, t.warning)),
+                // The grid's cards are big enough for the video mark; the list's small ones are not.
+                Some(image) if w.is_none() && row.glyph == crate::presenters::library::CardGlyph::Video => frame
+                    .relative()
+                    .child(img(image).size_full().rounded(r).object_fit(gpui::ObjectFit::Cover))
+                    .child(widgets::video_badge()),
                 Some(image) => frame.child(img(image).size_full().rounded(r).object_fit(gpui::ObjectFit::Cover)),
                 None => frame.child(widgets::icon(crate::main_window::glyph_icon(row.glyph), t.muted_foreground)),
             }

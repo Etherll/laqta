@@ -3,7 +3,7 @@ use std::sync::Arc;
 use laqta_domain::region::HoverTarget;
 use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -76,11 +76,18 @@ pub(crate) fn capture_frames(show_cursor: bool) -> Result<Vec<Frame>, PortError>
     let mut captured = Vec::with_capacity(monitors.len());
     for monitor in monitors {
         let r = monitor.rect;
-        let reply = conn
+        let reply = match conn
             .get_image(ImageFormat::Z_PIXMAP, root, r.x as i16, r.y as i16, r.width as u16, r.height as u16, !0)
             .map_err(fail)?
             .reply()
-            .map_err(fail)?;
+        {
+            Ok(reply) => reply,
+            // Xwayland's root window has no pixels: the Wayland compositor draws the screen.
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Match && is_xwayland(&conn) => {
+                return Err(PortError::Unsupported(XWAYLAND.into()));
+            }
+            Err(e) => return Err(fail(e)),
+        };
         let mut data = reply.data;
         if data.len() != (r.width * r.height * 4) as usize {
             return Err(fail(format!("unexpected image size {} for {}x{}", data.len(), r.width, r.height)));
@@ -102,6 +109,15 @@ pub(crate) fn capture_frames(show_cursor: bool) -> Result<Vec<Frame>, PortError>
             Ok(Frame { monitor, image })
         })
         .collect()
+}
+
+/// Why an X11 capture fails under Xwayland, for a session that started Laqta without
+/// `WAYLAND_DISPLAY` (a launcher or service that did not get the Wayland environment).
+const XWAYLAND: &str =
+    "Laqta is running as an X11 app in a Wayland session, where it can't read the screen. Start it with WAYLAND_DISPLAY set";
+
+fn is_xwayland(conn: &RustConnection) -> bool {
+    conn.extension_information("XWAYLAND").ok().flatten().is_some()
 }
 
 /// Captures one window's client area with `GetImage` on the window itself, so the frame is the

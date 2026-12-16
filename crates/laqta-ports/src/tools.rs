@@ -104,14 +104,15 @@ pub trait RemoteStorage: Send + Sync {
 
 /// The mouse highlighter: a click-through, always-on-top circle that follows the pointer.
 /// Windows: a layered `WS_EX_TRANSPARENT` window; X11: an override-redirect window with an empty
-/// input shape; Wayland returns `Unsupported` (no global pointer position).
+/// input shape; KDE Plasma: a layer-shell surface with no input region, moved by a KWin script that
+/// reports the pointer; the rest of Wayland returns `Unsupported` (no global pointer position).
 pub trait PointerHighlighter: Send + Sync {
     fn set_enabled(&self, on: bool) -> Result<(), PortError>;
     fn is_enabled(&self) -> bool;
 }
 
-/// Synthetic input for scrolling capture: Windows `SendInput`, X11 XTEST; Wayland returns
-/// `Unsupported` (no portal grants input injection without the RemoteDesktop portal).
+/// Synthetic input for scrolling capture: Windows `SendInput`, X11 XTEST, the wheel through a virtual
+/// pointer on wlroots compositors; the rest of Wayland returns `Unsupported` (it needs the RemoteDesktop portal).
 pub trait InputSynth: Send + Sync {
     /// Scrolls the window under the point (`x`, `y`) in physical desktop pixels down by `amount` steps.
     fn scroll(&self, x: i32, y: i32, method: laqta_domain::capture::ScrollMethod, amount: u32) -> Result<(), PortError>;

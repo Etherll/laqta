@@ -5102,6 +5102,8 @@ dependencies = [
  "png 0.18.1",
  "swayipc",
  "tracing",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "x11rb 0.14.0",
 ]
 

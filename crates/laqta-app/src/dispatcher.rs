@@ -670,7 +670,14 @@ impl App {
                 self.recording_abort();
                 Ok(Dispatched::Done)
             }
-            Action::ExitLaqta => Ok(self.may_exit().await),
+            Action::ExitLaqta => {
+                let exit = self.may_exit().await;
+                if matches!(exit, Dispatched::Exit) {
+                    // On KDE Plasma the highlighter is a KWin script, which would outlive Laqta.
+                    let _ = self.ports.highlighter.set_enabled(false);
+                }
+                Ok(exit)
+            }
             a if let Some(r) = self.guarded_tool_route(a, &ts, given.clone()).await => r,
             Action::ScrollingCapture => self.scrolling_capture(ts, workflow).await,
             Action::AutoCapture => self.auto_capture(None),

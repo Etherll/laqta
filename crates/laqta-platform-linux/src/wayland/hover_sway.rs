@@ -10,8 +10,8 @@ use swayipc::{Connection, Node, NodeType, Rect};
 
 use super::layout::{OutputLayout, max_scale, to_physical};
 
-/// A window as the walk reports it: logical rect, title, process.
-type View = (PhysRect, String, String);
+/// A window as the walk reports it: logical rect, title, process, sway container id.
+type View = (PhysRect, String, String, i64);
 
 #[derive(Debug, Default)]
 pub struct SwayHover;
@@ -67,8 +67,9 @@ fn sway_active() -> Result<Option<HoverTarget>, PortError> {
     Ok(focused_view(&tree, &proc_comm).map(|v| hover_target(v, s_max)))
 }
 
-fn hover_target((rect, title, process): View, s_max: f32) -> HoverTarget {
-    HoverTarget { handle: 0, rect: to_physical(rect, s_max), title, process, kind: TargetKind::Window }
+fn hover_target((rect, title, process, con): View, s_max: f32) -> HoverTarget {
+    let handle = u64::try_from(con).unwrap_or_default();
+    HoverTarget { handle, rect: to_physical(rect, s_max), title, process, kind: TargetKind::Window }
 }
 
 /// Every visible window, front to back. Per workspace the floating windows come first (sway lists
@@ -119,7 +120,7 @@ fn view(node: &Node, comm: &dyn Fn(i32) -> Option<String>) -> Option<View> {
     }
     let class = node.window_properties.as_ref().and_then(|p| p.class.as_deref());
     let process = process_name(node.app_id.as_deref(), class, || node.pid.and_then(comm));
-    Some((rect, node.name.clone().unwrap_or_default(), process))
+    Some((rect, node.name.clone().unwrap_or_default(), process, node.id))
 }
 
 /// `rect` leaves out the title bar, which sits directly above it. swayipc documents `deco_rect` as
@@ -166,6 +167,12 @@ mod tests {
         assert_eq!(with_title_bar(rect, PhysRect::default()), rect);
         let bar = PhysRect { x: 0, y: 0, width: 300, height: 25 };
         assert_eq!(with_title_bar(rect, bar), PhysRect { x: 10, y: 15, width: 300, height: 225 });
+    }
+
+    #[test]
+    fn a_target_carries_its_container_id() {
+        let rect = PhysRect { x: 0, y: 0, width: 10, height: 10 };
+        assert_eq!(hover_target((rect, "t".into(), "p".into(), 45), 1.0).handle, 45);
     }
 
     #[test]
