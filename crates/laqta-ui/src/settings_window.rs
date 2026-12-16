@@ -3613,7 +3613,7 @@ impl SettingsWindow {
             .iter()
             .map(|w| {
                 let bind = bind.as_ref().filter(|_| w.enabled && w.hotkey.is_some())?;
-                Some(crate::presenters::hotkeys::workflow_command(&bind.launcher, &w.name))
+                Some(crate::presenters::hotkeys::workflow_command(&bind.launcher, bind.portable, &w.name))
             })
             .collect();
         let sway_config: Option<Vec<String>> = bind.as_ref().filter(|b| b.sway).map(|_| {

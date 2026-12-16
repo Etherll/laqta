@@ -563,6 +563,8 @@ pub type EncoderWorks = Arc<dyn Fn(laqta_domain::record::VideoCodec) -> laqta_po
 pub struct BindCommand {
     /// The file to run: the AppImage itself when Laqta runs from one.
     pub launcher: String,
+    /// Laqta was started with `-portable`, so a command that starts it keeps that profile.
+    pub portable: bool,
     /// sway runs the desktop, so its config lines can be offered too.
     pub sway: bool,
 }

@@ -260,8 +260,9 @@ pub fn row_status(
 /// The shell command that runs workflow `name` in the Laqta started by `launcher`, for desktops
 /// where Laqta can't register global shortcuts and the user binds the keys in the desktop's own
 /// settings.
-pub fn workflow_command(launcher: &str, name: &str) -> String {
-    format!("{} -workflow {}", shell_word(launcher), shell_word(name))
+pub fn workflow_command(launcher: &str, portable: bool, name: &str) -> String {
+    let portable = if portable { " -portable" } else { "" };
+    format!("{}{portable} -workflow {}", shell_word(launcher), shell_word(name))
 }
 
 /// `text` as one shell word: as it is when it is plain, else in single quotes.
@@ -519,9 +520,11 @@ mod tests {
 
     #[test]
     fn a_workflow_command_quotes_only_what_needs_it() {
-        assert_eq!(workflow_command("/usr/bin/laqta", "Capture region"), "/usr/bin/laqta -workflow 'Capture region'");
-        assert_eq!(workflow_command("/home/u/My Apps/laqta.AppImage", "Ruler"), "'/home/u/My Apps/laqta.AppImage' -workflow Ruler");
-        assert_eq!(workflow_command("laqta", "Bob's"), r"laqta -workflow 'Bob'\''s'");
+        assert_eq!(workflow_command("/usr/bin/laqta", false, "Capture region"), "/usr/bin/laqta -workflow 'Capture region'");
+        assert_eq!(workflow_command("/home/u/My Apps/laqta.AppImage", false, "Ruler"), "'/home/u/My Apps/laqta.AppImage' -workflow Ruler");
+        assert_eq!(workflow_command("laqta", false, "Bob's"), r"laqta -workflow 'Bob'\''s'");
+        // Started again by the binding, a portable copy keeps its own profile.
+        assert_eq!(workflow_command("/media/usb/laqta", true, "Ruler"), "/media/usb/laqta -portable -workflow Ruler");
     }
 
     #[test]
@@ -547,13 +550,13 @@ mod tests {
     #[test]
     fn a_sway_binding_gets_quotes_dollars_and_backslashes_through_sway() {
         // Each line was pasted into a sway 1.12 config and run: the shell got the name back as written.
-        let line = |name| sway_binding(chord("F1"), &workflow_command("laqta", name)).unwrap();
+        let line = |name| sway_binding(chord("F1"), &workflow_command("laqta", false, name)).unwrap();
         assert_eq!(line(r#"a"b"#), r#"bindsym F1 exec "laqta -workflow 'a'\\\"'b'""#);
         assert_eq!(line("$mod"), r#"bindsym F1 exec "laqta -workflow ''\$'mod'""#);
         assert_eq!(line(r"a\b"), r#"bindsym F1 exec "laqta -workflow 'a\\b'""#);
         assert_eq!(line("Bob's"), r#"bindsym F1 exec "laqta -workflow 'Bob'\\''s'""#);
         // A newline would end the config line and start another command.
-        assert_eq!(sway_binding(chord("F1"), &workflow_command("laqta", "a\nb")), None);
+        assert_eq!(sway_binding(chord("F1"), &workflow_command("laqta", false, "a\nb")), None);
     }
 
     #[test]
