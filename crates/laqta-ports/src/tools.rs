@@ -104,7 +104,8 @@ pub trait RemoteStorage: Send + Sync {
 
 /// The mouse highlighter: a click-through, always-on-top circle that follows the pointer.
 /// Windows: a layered `WS_EX_TRANSPARENT` window; X11: an override-redirect window with an empty
-/// input shape; Wayland returns `Unsupported` (no global pointer position).
+/// input shape; KDE Plasma: a layer-shell surface with no input region, moved by a KWin script that
+/// reports the pointer; the rest of Wayland returns `Unsupported` (no global pointer position).
 pub trait PointerHighlighter: Send + Sync {
     fn set_enabled(&self, on: bool) -> Result<(), PortError>;
     fn is_enabled(&self) -> bool;
