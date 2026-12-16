@@ -138,6 +138,8 @@ fn bbox_from(value: &serde_json::Value, width: u32, height: u32) -> Option<[f32;
 impl App {
     /// Tells Lens that the file at `path` was written again: a history entry that names it is fingerprinted anew.
     pub fn forget_fingerprint(&self, path: &Path) {
+        // A file skipped as unreadable may read now.
+        self.lens_skipped.lock().unwrap_or_else(PoisonError::into_inner).retain(|(_, skipped)| skipped != path);
         if let Some(lookup) = self.history_lookup.get()
             && let Err(error) = lookup.forget_fingerprint(path)
         {

@@ -192,6 +192,25 @@ fn a_forgotten_fingerprint_is_read_again() {
     assert_eq!(lookup.entries.lock().unwrap()[0].2, None);
 }
 
+/// A capture skipped as unreadable and then saved over with a good image is fingerprinted again.
+#[test]
+fn a_skipped_file_written_again_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cap.png");
+    std::fs::write(&file, b"not a png").unwrap();
+    let lookup = Arc::new(FakeHistoryLookup { entries: Mutex::new(vec![(1, file.clone(), None)]) });
+    let app = App::new(Ports::fakes(), Settings::default());
+    app.attach_history_lookup(lookup.clone());
+    run_lens(&app, image(), None);
+    assert_eq!(lookup.entries.lock().unwrap()[0].2, None, "the broken file was skipped");
+
+    std::fs::write(&file, in_pool(|| laqta_imaging::encode_png(&image())).unwrap()).unwrap();
+    app.forget_fingerprint(&file);
+    run_lens(&app, image(), None);
+
+    assert!(lookup.entries.lock().unwrap()[0].2.is_some(), "the rewritten file was fingerprinted");
+}
+
 /// Deleted files nearer than a real match do not crowd it out of a short list.
 #[test]
 fn deleted_files_do_not_crowd_a_real_match_out_of_the_list() {
