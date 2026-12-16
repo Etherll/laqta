@@ -349,7 +349,6 @@ pub(crate) fn clickable_if(
     }
 }
 
-/// A round icon button that sits on a thumbnail: dark glass, white glyph.
 /// The mark on a video's card picture, so a frame of a recording does not pass for a screenshot.
 /// Its parent is `relative`; it sits in the bottom left corner, styled as the card's overlay buttons.
 pub(crate) fn video_badge() -> gpui::Div {
@@ -368,6 +367,7 @@ pub(crate) fn video_badge() -> gpui::Div {
         .child(icon(IconName::Video, gpui::white()).size(crate::theme::icon::SM))
 }
 
+/// A round icon button that sits on a thumbnail: dark glass, white glyph.
 pub(crate) fn overlay_button(
     group: &SharedString,
     id: SharedString,
