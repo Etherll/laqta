@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, RenderImage,
     SharedString, Styled as _, Window, WindowOptions, div, img, px,
@@ -270,6 +271,10 @@ pub(crate) fn open(kind: ToolKind, files: Vec<PathBuf>, cx: &mut App) {
     };
     if let Err(e) = cx.open_window(options, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
+        // A test colour has to fill the screen to show a dead or stuck pixel anywhere on it.
+        if kind == ToolKind::MonitorTest {
+            window.toggle_fullscreen();
+        }
         let view = cx.new(|cx| ToolsWindow::new(kind, files, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     }) {
@@ -792,8 +797,9 @@ impl Render for ToolsWindow {
 
         if self.kind == ToolKind::MonitorTest {
             let (colour, name) = TEST_COLOURS[self.colour_step % TEST_COLOURS.len()];
+            let fullscreen = window.is_fullscreen();
             return crate::chrome::rounded(widgets::page(cx), window)
-                .child(crate::chrome::TitleBar::new().title(title(self.kind)).flat())
+                .when(!fullscreen, |page| page.child(crate::chrome::TitleBar::new().title(title(self.kind)).flat()))
                 .child(
                     div()
                         .id("monitor-test")
@@ -808,7 +814,7 @@ impl Render for ToolsWindow {
                         } else {
                             gpui::white()
                         })
-                        .child(format!("{name} — click for the next color"))
+                        .child(format!("{name} — click for the next color · Esc closes"))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
