@@ -27,6 +27,15 @@ pub(crate) fn titlebar(title: impl Into<SharedString>) -> TitlebarOptions {
     TitlebarOptions { title: Some(title.into()), appears_transparent: true, traffic_light_position: Some(gpui::point(px(14.), px(11.))) }
 }
 
+/// The app id of a dialog (a prompt, the upload result). sway tiles a toplevel with no parent, and
+/// GPUI parents a dialog only to a Laqta window that has keyboard focus, so a prompt a hotkey opens
+/// over another app took half the screen. On sway a dialog takes a `laqta-` id, which the rule
+/// `laqta-platform-linux` adds there floats at the dialog's own size. Elsewhere it keeps Laqta's
+/// id, which taskbars use for the icon.
+pub(crate) fn dialog_app_id() -> String {
+    if std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty()) { "laqta-dialog".to_owned() } else { crate::APP_ID.to_owned() }
+}
+
 /// The fields every custom-chrome window sets, spread into its `WindowOptions`.
 pub(crate) fn decorations() -> Option<gpui::WindowDecorations> {
     Some(gpui::WindowDecorations::Client)

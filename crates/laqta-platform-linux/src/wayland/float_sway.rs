@@ -1,5 +1,6 @@
 //! sway tiles every toplevel window, and GPUI opens Laqta's pop-ups (pins, the actions toolbar, the
-//! tray menu) as toplevels with no parent and no fixed size, the two hints sway floats on. On sway,
+//! tray menu, and dialogs when no Laqta window has focus) as toplevels with no parent and no fixed
+//! size, the two hints sway floats on. On sway,
 //! Laqta adds a rule that floats this process's pop-ups. A rule, unlike a command run once a window
 //! is open, applies before sway sizes the window, so the pop-up keeps its own size. Other
 //! compositors are left to their own rules.

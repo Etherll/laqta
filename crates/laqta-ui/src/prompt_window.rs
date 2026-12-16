@@ -66,7 +66,7 @@ pub(crate) fn open(title: String, kind: PromptKind, reply: Reply, cx: &mut App) 
         app_owns_titlebar_drag: true,
         kind: WindowKind::Dialog,
         focus: true,
-        app_id: Some(crate::APP_ID.into()),
+        app_id: Some(crate::chrome::dialog_app_id()),
         ..Default::default()
     };
     let mut reply = Some(reply);
