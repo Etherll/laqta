@@ -712,7 +712,8 @@ fn feed_pcm(source: &mut dyn PcmSource, out: &mut dyn Write, stop: &AtomicBool) 
             }
             Err(err) => {
                 tracing::warn!(%err, "the PCM source failed");
-                return Some(err.to_string());
+                // Asked to stop (a pause or the end): what the source says then is no reason for a failure.
+                return (!stop.load(Ordering::SeqCst)).then(|| err.to_string());
             }
         }
     }
@@ -737,10 +738,12 @@ fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32, failure: Arc<Mutex<Opti
     thread::Builder::new()
         .name("laqta-ffmpeg-feed".to_owned())
         .spawn(move || {
-            let mut feed = feed;
-            if let Some(reason) = feed_stdin(&mut feed, stdin, &flag, fps) {
+            let (mut feed, mut stdin) = (feed, stdin);
+            if let Some(reason) = feed_stdin(&mut feed, &mut stdin, &flag, fps) {
                 failure.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(reason);
             }
+            // Closed only now, so FFmpeg cannot see the end of its input and exit before the reason is kept.
+            drop(stdin);
             if let Err(mpsc::SendError(mut feed)) = send.send(feed) {
                 // Nobody waits for the source any more, so stop it here.
                 feed.stop();
@@ -751,14 +754,14 @@ fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32, failure: Arc<Mutex<Opti
 }
 
 /// Why the source stopped, when it stopped on its own.
-fn feed_stdin(feed: &mut Feed, mut stdin: ChildStdin, stop: &AtomicBool, fps: u32) -> Option<String> {
+fn feed_stdin(feed: &mut Feed, stdin: &mut ChildStdin, stop: &AtomicBool, fps: u32) -> Option<String> {
     match feed {
-        Feed::Frames(source) => feed_frames(source.as_mut(), &mut stdin, stop, fps),
+        Feed::Frames(source) => feed_frames(source.as_mut(), stdin, stop, fps),
         Feed::Pcm(source) => {
             // The source kept capturing while no segment read it (a pause, and FFmpeg starting up).
             // That audio is stale, so it is dropped here, right before the first read.
             source.discard_pending();
-            feed_pcm(source.as_mut(), &mut stdin, stop)
+            feed_pcm(source.as_mut(), stdin, stop)
         }
     }
 }
@@ -780,7 +783,8 @@ fn feed_frames(source: &mut dyn FrameSource, stdin: &mut dyn Write, stop: &Atomi
             Ok(None) => return (!stop.load(Ordering::SeqCst)).then(|| "the screen stream ended".to_owned()),
             Err(err) => {
                 tracing::warn!(%err, "the frame source failed");
-                return Some(err.to_string());
+                // Asked to stop (a pause or the end): what the source says then is no reason for a failure.
+                return (!stop.load(Ordering::SeqCst)).then(|| err.to_string());
             }
         };
         let due = *next_due.get_or_insert_with(Instant::now);
@@ -1094,6 +1098,30 @@ mod tests {
             self.end.clone().map(|()| None).map_err(PortError::Failed)
         }
         fn stop(&mut self) {}
+    }
+
+    /// Fails as the feed is told to stop, as a source torn down by a pause does.
+    struct FailsWhenStopped(Arc<AtomicBool>);
+
+    impl FrameSource for FailsWhenStopped {
+        fn size(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn fps(&self) -> u32 {
+            30
+        }
+        fn next_frame(&mut self) -> Result<Option<Bitmap>, PortError> {
+            self.0.store(true, Ordering::SeqCst);
+            Err(PortError::Failed("the stream was torn down".into()))
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn an_error_after_the_feed_was_told_to_stop_is_no_reason() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = FailsWhenStopped(Arc::clone(&stop));
+        assert_eq!(feed_frames(&mut source, &mut Vec::new(), &stop, 1000), None);
     }
 
     #[test]
