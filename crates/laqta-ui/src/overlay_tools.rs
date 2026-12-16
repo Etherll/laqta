@@ -102,30 +102,34 @@ fn rgba(rgb: u32, alpha: f32) -> Hsla {
 /// action (Done, Capture N regions) is the brand green instead.
 pub(crate) const SELECTION: u32 = theme::INFO;
 
-fn icon(item: Item) -> IconName {
-    match item {
+/// Each glyph has its own outline at 17 px: Text (OCR) keeps the scan corners, Lens is the plain
+/// magnifier, and Open in editor is not a second pencil beside the pen tool.
+fn icon(item: Item) -> gpui_component::Icon {
+    let name = match item {
         Item::Pointer => IconName::MousePointer2,
-        Item::Tool(Tool::Rectangle) => IconName::Square,
-        Item::Tool(Tool::Ellipse) => IconName::Circle,
-        Item::Tool(Tool::Arrow) => IconName::MoveUpRight,
-        Item::Tool(Tool::Freehand) => IconName::PenLine,
-        Item::Tool(Tool::Highlight) => IconName::Highlighter,
-        Item::Tool(Tool::Text) => IconName::Type,
-        Item::Tool(Tool::Step) => IconName::ListOrdered,
-        Item::Tool(Tool::Blur) => IconName::Droplet,
-        Item::Tool(Tool::Pixelate) => IconName::Grid3x3,
-        Item::Tool(_) => IconName::Square,
+        Item::Tool(t) => return crate::editor_window::tool_icon(t),
         Item::Undo => IconName::Undo2,
         Item::Redo => IconName::Redo2,
         Item::CopyText => IconName::ScanText,
+        Item::Lens => IconName::Search,
         Item::Pin => IconName::Pin,
-        Item::Edit => IconName::SquarePen,
+        Item::Edit => IconName::SquareArrowOutUpRight,
         Item::Upload => IconName::CloudUpload,
         Item::Save => IconName::Save,
         Item::Copy => IconName::Copy,
         Item::Cancel => IconName::X,
         Item::Confirm => IconName::Check,
-    }
+    };
+    gpui_component::Icon::new(name)
+}
+
+/// What Done runs, from the After capture settings: "save to ~/Pictures/Laqta · copy to clipboard".
+fn done_steps(cx: &App) -> Option<String> {
+    let state = cx.try_global::<UiState>()?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut steps = crate::presenters::after_capture::summary(&state.services.app.settings(), home.as_deref());
+    steps[..1].make_ascii_lowercase();
+    Some(steps)
 }
 
 impl OverlayModel {
@@ -432,6 +436,7 @@ impl OverlayModel {
             Item::Undo => self.command(Command::Undo, cx),
             Item::Redo => self.command(Command::Redo, cx),
             Item::CopyText => self.read_text(),
+            Item::Lens => self.finish(SelectionAction::Lens, cx),
             Item::Pin => self.finish(SelectionAction::Pin, cx),
             Item::Edit => self.finish(SelectionAction::Edit, cx),
             Item::Upload => self.finish(SelectionAction::Upload, cx),
@@ -671,7 +676,8 @@ fn button(model: Entity<OverlayModel>, item: Item, active: bool, enabled: bool) 
     let (bg, fg, hover) = match item {
         Item::Confirm => (rgba(theme::PRIMARY, 1.0), rgba(theme::INK, 1.0), rgba(theme::PRIMARY, 0.85)),
         _ if active => (rgba(SELECTION, 0.9), rgba(0xffffff, 1.0), rgba(SELECTION, 0.8)),
-        Item::Cancel => (gpui::transparent_black(), rgba(0xff6b6b, 1.0), rgba(0xff6b6b, 0.16)),
+        // Cancel loses nothing that matters, so it stays as quiet as the rest and turns red on hover.
+        Item::Cancel => (gpui::transparent_black(), rgba(0xffffff, 0.88), rgba(0xff6b6b, 0.22)),
         _ => (gpui::transparent_black(), rgba(0xffffff, 0.88), rgba(0xffffff, 0.12)),
     };
     let keys = bar::shortcut(item).map(|k| crate::presenters::hotkeys::shortcut_text(k, crate::host_os()));
@@ -706,14 +712,21 @@ fn button(model: Entity<OverlayModel>, item: Item, active: bool, enabled: bool) 
         .bg(bg)
         .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
         .when(!enabled, |d| d.opacity(theme::DISABLED_OPACITY))
-        .child(gpui_component::Icon::new(icon(item)).size(px(17.)).text_color(fg))
+        .child(icon(item).size(px(17.)).text_color(fg))
         // Icon-only, so the name a screen reader announces comes from the tooltip's label.
         .role(Role::Button)
         .aria_label(bar::label(item))
         .when_some(keys, |d, keys| d.aria_keyshortcuts(keys))
         .when(is_tool, |d| d.aria_toggled(if active { Toggled::True } else { Toggled::False }))
         .when_some(reason, |d, r| d.aria_description(r))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            // Done names the steps it runs; they are read on hover, so a settings change shows at once.
+            let text = match (item, done_steps(cx)) {
+                (Item::Confirm, Some(steps)) => tip.replacen(bar::label(item), &format!("Done: {steps}"), 1),
+                _ => tip.clone(),
+            };
+            Tooltip::new(text).build(window, cx)
+        })
         .when(enabled, |d| {
             d.on_click(move |_, _, cx| {
                 model.update(cx, |m, cx| m.pick(item, cx));

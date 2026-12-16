@@ -127,6 +127,7 @@ pub(crate) fn action_icon(a: Action) -> IconName {
         Action::ScreenRecorderGif => IconName::Film,
         Action::ScrollingCapture => IconName::ScanLine,
         Action::Ocr => IconName::ScanText,
+        Action::Lens => IconName::Search,
         Action::ImageEditor => IconName::SquarePen,
         Action::ActiveWindow => IconName::AppWindow,
         Action::ScreenRecorder => IconName::Video,

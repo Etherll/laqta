@@ -96,6 +96,8 @@ pub enum SelectionAction {
     Edit,
     /// Recognise the text in the selection and copy it.
     CopyText,
+    /// Open the selection in the Lens window.
+    Lens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1819,6 +1821,7 @@ mod tests {
             SelectionAction::Upload,
             SelectionAction::Edit,
             SelectionAction::CopyText,
+            SelectionAction::Lens,
         ] {
             let mut state = selected_state();
             assert!(state.handle(RegionInput::Command(RegionCommand::Finish(action))));

@@ -26,7 +26,7 @@ adapter, leverage, locality) follow the deep-module design vocabulary and are no
 | **Selection** | What a Region session returns: rects, the target window (title, process), the image (the plain crop, or the crop the overlay annotated), the `annotate` flag from the Annotate button, and the **SelectionAction** the user chose |
 | **SelectionAction** | The toolbar button that ended a region session: `Default`, `Copy`, `Save`, `Pin`, `Upload`, `Edit` or `CopyText`. The dispatcher turns it into after-capture flags |
 | **Frame** | The selection as a rectangle over the desktop that can move and resize. Annotations stay over the same pixels when it moves (`Command::Reframe`, ADR 032). Not the `Frame` type of a frozen frame |
-| **Capture toolbar** | The bar beside a selected region on the overlay: the editor engine's drawing tools, undo and redo, copy text, and the output actions. Space shows or hides it. Controlled by the `show_tools_after_select` setting |
+| **Capture toolbar** | The bar beside a selected region on the overlay: the editor engine's drawing tools, undo and redo, copy text, Lens, and the output actions. Space shows or hides it. Controlled by the `show_tools_after_select` setting |
 | **Hover target** | A window or UI element the overlay can snap to |
 | **HoverSource** | The port that supplies hover targets, loaded in the background |
 | **Overlay** | The fullscreen surface that shows frozen frames and the selection UI. It forwards input and paints state |

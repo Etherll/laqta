@@ -99,7 +99,6 @@ gpui_kit_assets::icon_assets!(
         Scaling,
         Scan,
         ScanLine,
-        ScanSearch,
         ScanText,
         Scissors,
         Search,
@@ -110,6 +109,7 @@ gpui_kit_assets::icon_assets!(
         Sparkles,
         Square,
         SquareDashed,
+        SquareArrowOutUpRight,
         SquareDashedMousePointer,
         SquarePen,
         Stamp,
@@ -135,12 +135,19 @@ gpui_kit_assets::icon_assets!(
 /// The app icon, for the titlebar wordmark. 64 px, drawn at 18 so it stays sharp at 2× and up.
 pub(crate) const BRAND_MARK: &str = "brand/laqta-64.png";
 
+/// Tool glyphs Lucide has no good match for: a numbered step marker and a pixel mosaic.
+pub(crate) const STEP_ICON: &str = "laqta-icons/step.svg";
+pub(crate) const PIXELATE_ICON: &str = "laqta-icons/pixelate.svg";
+
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == BRAND_MARK {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../../../assets/icon/laqta-64.png"))));
+        match path {
+            BRAND_MARK => return Ok(Some(Cow::Borrowed(include_bytes!("../../../assets/icon/laqta-64.png")))),
+            STEP_ICON => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/step.svg")))),
+            PIXELATE_ICON => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/pixelate.svg")))),
+            _ => {}
         }
         match ViewIcons.load(path)? {
             Some(bytes) => Ok(Some(bytes)),
