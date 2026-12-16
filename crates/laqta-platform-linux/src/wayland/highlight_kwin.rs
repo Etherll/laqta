@@ -88,7 +88,14 @@ pub(crate) fn run(flag: Arc<AtomicBool>, ready: mpsc::Sender<Result<(), PortErro
                 let _ = ready.send(Err(e));
             }
         }
-        let _ = bus.call_method(Some(KWIN), "/Scripting", Some("org.kde.kwin.Scripting"), "unloadScript", &plugin).await;
+        // Bounded: quitting Laqta waits for this thread, and a KWin that stopped answering must not hold it up.
+        let unload = async {
+            bus.call_method(Some(KWIN), "/Scripting", Some("org.kde.kwin.Scripting"), "unloadScript", &plugin)
+                .await
+                .map(|_| ())
+                .map_err(fail)
+        };
+        let _ = within(BUDGET, unload).await;
         let _ = std::fs::remove_file(&path);
     });
 }
@@ -204,7 +211,11 @@ impl Disc {
 
     /// Puts the disc's centre at (`x`, `y`) on the output named `screen`, in logical pixels.
     fn show(&mut self, screen: &str, x: i32, y: i32) -> Result<(), PortError> {
-        let Some(output) = self.state.output(screen) else { return Ok(()) };
+        let Some(output) = self.state.output(screen) else {
+            // An output this connection cannot name: hide the disc rather than leave it where the pointer was.
+            self.hide();
+            return self.queue.flush().map_err(|e| PortError::Failed(format!("wayland: {e}")));
+        };
         if self.shown.as_ref().is_none_or(|shown| shown.output != output) {
             self.hide();
             self.shown = Some(self.make(output)?);

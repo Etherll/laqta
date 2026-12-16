@@ -1627,9 +1627,12 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         }));
     }
 
+    // On KDE Plasma the highlighter is a KWin script, which would outlive Laqta.
+    let highlighter = platform.highlighter.clone();
     if std::env::var_os("LAQTA_NO_GPUI").is_some_and(|v| v == "1") {
         drop(ui_rx);
         let _ = quit_rx.recv();
+        let _ = highlighter.set_enabled(false);
         crate::name_counter::save(&app, &name_counter);
     } else {
         // Quit from any source (tray, IPC, hotkey) reaches the GPUI loop.
@@ -1641,6 +1644,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             .spawn(move || {
                 let _ = quit_rx.recv();
                 wait_for_recording(&finishing, &quit_rx);
+                let _ = highlighter.set_enabled(false);
                 // The last capture's number may not be written yet.
                 crate::name_counter::save(&finishing, &counter);
                 ui_quit.quit();
