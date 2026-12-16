@@ -360,7 +360,6 @@ pub(crate) fn open(image: Bitmap, source: Option<PathBuf>, cx: &mut App) {
                 preview,
                 state: LensState::new(settings.identify_objects),
                 default_engine: settings.default_engine,
-                upload: settings.upload,
                 searching: None,
                 notice: None,
                 hosted: None,
@@ -387,7 +386,6 @@ struct LensWindow {
     preview: Option<Arc<RenderImage>>,
     state: LensState,
     default_engine: SearchEngine,
-    upload: SearchUpload,
     /// The engine an upload is on its way to.
     searching: Option<SearchEngine>,
     /// The last thing a button did, for the footer.
@@ -861,7 +859,9 @@ impl LensWindow {
                 others = others.child(chip.flex_grow(1.).flex_basis(relative(0.3)).border_color(ring).bg(fg.opacity(0.04)));
             }
         }
-        let note = match self.upload {
+        // Read now, not when the window opened: a search reads the setting when it starts, and the note has to match.
+        let upload = cx.global::<UiState>().services.app.settings().lens.upload;
+        let note = match upload {
             SearchUpload::Direct => "TinEye gets a link to this image on your image host. The other sites are sent the image itself.",
             SearchUpload::ViaDestination => "Uploads this image to your image host, then opens the site you pick with its link.",
         };
