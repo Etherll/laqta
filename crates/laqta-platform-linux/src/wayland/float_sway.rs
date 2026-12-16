@@ -27,15 +27,20 @@ pub fn start() {
 
 fn follow(rule: &str) -> Result<(), swayipc::Error> {
     let mut commands = Connection::new()?;
-    commands.run_command(rule)?;
+    add(&mut commands, rule)?;
     for event in Connection::new()?.subscribe([EventType::Workspace])? {
         if let Event::Workspace(workspace) = event?
             && workspace.change == WorkspaceChange::Reload
         {
-            commands.run_command(rule)?;
+            add(&mut commands, rule)?;
         }
     }
     Ok(())
+}
+
+/// Runs `rule`, failing when sway refuses it as well as when the connection does.
+fn add(commands: &mut Connection, rule: &str) -> Result<(), swayipc::Error> {
+    commands.run_command(rule)?.into_iter().collect()
 }
 
 /// The rule for process `pid`. The pid keeps a rule left by an earlier run of Laqta from matching
