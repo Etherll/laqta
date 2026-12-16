@@ -718,6 +718,8 @@ pub struct FakeMedia {
     pub crash: Mutex<bool>,
     /// What the crashed handle's `failure` reports.
     pub crash_reason: Mutex<Option<String>>,
+    /// The file a single-frame `transcode` writes to its output; without it none is written.
+    pub frame: Mutex<Option<Vec<u8>>>,
     /// When true, `start` returns `Pending` once before it completes, so a test can act while the encoder starts.
     pub slow_start: Mutex<bool>,
     /// The hardware encoders that work; `pick_encoder` answers from it. `None` fails every question.
@@ -784,9 +786,13 @@ impl crate::Media for FakeMedia {
             Ok(h)
         })
     }
-    fn transcode(&self, input: &Path, output: &Path, _spec: crate::TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
+    fn transcode(&self, input: &Path, output: &Path, spec: crate::TranscodeSpec) -> BoxFuture<'_, Result<(), PortError>> {
         self.calls.lock().unwrap().push(format!("transcode {} {}", input.display(), output.display()));
-        Box::pin(async { Ok(()) })
+        let written = match self.frame.lock().unwrap().as_ref() {
+            Some(frame) if spec.single_frame => std::fs::write(output, frame).map_err(|e| PortError::Failed(e.to_string())),
+            _ => Ok(()),
+        };
+        Box::pin(async move { written })
     }
     fn probe(&self, _input: &Path) -> BoxFuture<'_, Result<crate::MediaInfo, PortError>> {
         Box::pin(async {

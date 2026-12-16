@@ -158,10 +158,7 @@ pub fn glyph(item: &HistoryItem) -> CardGlyph {
 
 /// A recording or another video, told by its extension.
 pub(crate) fn is_video(name: &str) -> bool {
-    std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ["mp4", "webm", "mkv", "mov", "avi", "m4v"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+    laqta_domain::history::is_video_name(name)
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

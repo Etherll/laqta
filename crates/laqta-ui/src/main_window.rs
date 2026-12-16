@@ -624,6 +624,7 @@ impl MainWindow {
         for c in &self.library {
             let group = SharedString::from(format!("lib-{}", c.id));
             let image = c.thumbnail.as_deref().and_then(|p| thumbnails::get(p, cx));
+            let shows_frame = image.is_some() && !c.missing;
             let thumb = div()
                 .relative()
                 .w_full()
@@ -648,6 +649,7 @@ impl MainWindow {
                         .into_any_element(),
                     _ => widgets::icon(glyph_icon(c.glyph), t.muted_foreground).size(px(28.)).into_any_element(),
                 })
+                .when(shows_frame && c.glyph == CardGlyph::Video, |d| d.child(widgets::video_badge()))
                 .child(self.overlay_actions(c, &group, false, cx));
             let mut card = div()
                 .id(SharedString::from(format!("lib-card-{}", c.id)))
