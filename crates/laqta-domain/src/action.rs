@@ -66,6 +66,7 @@ pub enum Action {
     GifMaker,
     GifTrimmer,
     AnalyzeImage,
+    Lens,
     RemoveBackground,
     Ocr,
     QrCode,
@@ -169,6 +170,7 @@ impl Action {
             Action::GifMaker => "GIF maker",
             Action::GifTrimmer => "GIF trimmer",
             Action::AnalyzeImage => "Analyze image",
+            Action::Lens => "Lens",
             Action::RemoveBackground => "Remove background",
             Action::Ocr => "Text capture (OCR)",
             Action::QrCode => "QR code",
@@ -260,6 +262,7 @@ impl Action {
         Self::GifMaker,
         Self::GifTrimmer,
         Self::AnalyzeImage,
+        Self::Lens,
         Self::RemoveBackground,
         Self::Ocr,
         Self::QrCode,
@@ -351,6 +354,7 @@ impl Action {
             | Self::GifMaker
             | Self::GifTrimmer
             | Self::AnalyzeImage
+            | Self::Lens
             | Self::RemoveBackground
             | Self::Ocr
             | Self::QrCode
@@ -388,7 +392,7 @@ mod tests {
     use std::collections::HashSet;
 
     /// The number of variants in the enum above. Update it together with the enum and `ALL`.
-    const VARIANT_COUNT: usize = 86;
+    const VARIANT_COUNT: usize = 87;
 
     #[test]
     fn all_lists_every_variant_once() {

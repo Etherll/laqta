@@ -95,6 +95,21 @@ pub(crate) async fn save_atomic(spawner: &dyn Spawner, path: PathBuf, bytes: Vec
     .await
 }
 
+/// Writes `bytes` to `path` for this user alone: mode 0600 on Unix, through a `.part` file created fresh and renamed
+/// into place. For a file in a folder other users share, such as the temp folder on Linux: a `.part` already there
+/// is never written through, since in a shared folder it could be another user's link.
+pub(crate) async fn save_private(spawner: &dyn Spawner, path: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
+    blocking(spawner, move || {
+        let part = part_path(&path);
+        let result = write_private_then_rename(&path, &part, &bytes);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        result
+    })
+    .await
+}
+
 pub(crate) async fn remove(spawner: &dyn Spawner, path: PathBuf) -> io::Result<()> {
     blocking(spawner, move || std::fs::remove_file(&path)).await
 }
@@ -316,6 +331,24 @@ fn write_then_rename(path: &Path, part: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(part, path)
 }
 
+fn write_private_then_rename(path: &Path, part: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    // A part file a crash left is ours to clear. One another user owns can't be removed from a shared temp folder,
+    // and the create below then fails rather than write through it.
+    let _ = std::fs::remove_file(part);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(part)?;
+    file.write_all(bytes)?;
+    drop(file);
+    std::fs::rename(part, path)
+}
+
 /// The most names `move_into` tries before it gives up.
 const MAX_FREE_NAMES: u32 = 10_000;
 
@@ -406,6 +439,24 @@ mod tests {
 
         assert!(block_on(save_atomic(&spawner, target.clone(), vec![1, 2, 3])).is_err());
         assert!(!part_path(&target).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_private_is_for_this_user_only_and_never_writes_through_a_part_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("page.html");
+        let target = dir.path().join("someone-elses");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, part_path(&path)).unwrap();
+
+        block_on(save_private(&InlineSpawner::default(), path.clone(), b"page".to_vec())).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"page");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(!part_path(&path).exists());
     }
 
     #[test]

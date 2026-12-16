@@ -8,6 +8,7 @@ mod codecs;
 mod compose;
 pub mod effects;
 pub mod layout;
+pub mod lens;
 mod ops;
 pub mod png;
 pub mod qr;

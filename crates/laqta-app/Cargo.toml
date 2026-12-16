@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Every port as a fake, for `Ports::fakes()` (test crates and the `fakes` feature only).
+fakes = ["laqta-ports/fakes"]
+
 [dependencies]
 laqta-domain.workspace = true
 laqta-imaging.workspace = true
@@ -31,6 +35,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 laqta-ports = { workspace = true, features = ["fakes"] }
+laqta-app = { path = ".", features = ["fakes"] }
 tempfile.workspace = true
 png.workspace = true
 rayon.workspace = true

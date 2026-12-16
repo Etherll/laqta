@@ -124,6 +124,8 @@ impl App {
             },
             Action::PhotoEditor => self.ports.tools.open(ToolWindow::PhotoEditor(given)).map(|()| Dispatched::Done).map_err(AppError::from),
             Action::AnalyzeImage => self.analyze_region(ts).await,
+            Action::Lens if let Some(path) = given => self.lens_file(path).await,
+            Action::Lens => self.lens_region(ts).await,
             Action::RemoveBackground => self.remove_background_region(ts).await,
             Action::MouseHighlighter => {
                 let on = !self.ports.highlighter.is_enabled();
@@ -258,6 +260,23 @@ impl App {
         let sel = self.select_on_screen(ts).await?;
         let found = crate::tools::qr_decode_image(&self.ports, sel.image).await?;
         self.show_codes(found)
+    }
+
+    /// Lens on an image file: the Lens window opens on it.
+    async fn lens_file(&self, path: PathBuf) -> Result<Dispatched, AppError> {
+        let image = self.read_image(path.clone()).await?;
+        self.show_lens(image, Some(path)).await
+    }
+
+    /// Lens on a region picked on the screen.
+    async fn lens_region(&self, ts: &TaskSettings) -> Result<Dispatched, AppError> {
+        let sel = self.select_on_screen(ts).await?;
+        self.show_lens(sel.image, None).await
+    }
+
+    /// Opens the Lens window on `image`. A host without one answers `Unsupported`, which is the route's error.
+    async fn show_lens(&self, image: laqta_domain::Bitmap, source: Option<PathBuf>) -> Result<Dispatched, AppError> {
+        self.ports.tools.show_lens(image, source).map(|()| Dispatched::Done).map_err(AppError::from)
     }
 
     fn show_codes(&self, found: Vec<String>) -> Result<Dispatched, AppError> {

@@ -4866,6 +4866,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -4879,6 +4880,7 @@ dependencies = [
  "futures-channel",
  "futures-lite",
  "jiff",
+ "laqta-app",
  "laqta-domain",
  "laqta-imaging",
  "laqta-ports",

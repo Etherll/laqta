@@ -14,3 +14,4 @@ mod support_oauth;
 mod sxcu_destination;
 mod sxcu_model;
 mod sxcu_syntax;
+mod visual_search;

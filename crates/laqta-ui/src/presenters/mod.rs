@@ -13,6 +13,7 @@ pub mod effect_params;
 pub mod history;
 pub mod hotkeys;
 pub mod ink;
+pub mod lens;
 pub mod library;
 pub mod mark_pointer;
 pub mod monitor_placement;

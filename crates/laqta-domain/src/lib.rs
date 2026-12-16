@@ -10,6 +10,7 @@ pub mod history;
 pub mod hosts;
 pub mod hotkey;
 pub mod image;
+pub mod lens;
 pub mod naming;
 pub mod record;
 pub mod region;

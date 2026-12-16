@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use laqta_domain::{Action, Bitmap, Frame, KeyChord};
 
+use laqta_domain::lens::SearchEngine;
 use laqta_domain::region::{HoverTarget, RegionInput};
 
 use crate::{
-    ActionCallback, BoxFuture, CaptureRequest, Clipboard, Clock, HotkeyCallback, HotkeyRegistrar, HoverSource, InputCallback, Notifier,
-    Overlay, PortError, RegionView, Rng, ScreenSource, Shell, Spawner, Toast, Tray, TrayMenu,
+    ActionCallback, BoxFuture, CaptureRequest, Clipboard, Clock, HistoryLookup, HotkeyCallback, HotkeyRegistrar, HoverSource,
+    InputCallback, Notifier, Overlay, PortError, RegionView, Rng, ScreenSource, Shell, SimilarEntry, Spawner, Toast, Tray, TrayMenu,
+    VisualSearch,
 };
 
 /// Returns the configured frames (or error) on every call. `capture_window` returns `window_image`
@@ -426,6 +428,8 @@ pub struct FakeToolHost {
     pub texts: Mutex<Vec<(String, String)>>,
     /// Each `show_ocr`: the image's size and the result. It is not also recorded in `texts`.
     pub ocr: Mutex<Vec<((u32, u32), crate::OcrResult)>>,
+    /// Each `show_lens`: the image's size and the file it was read from.
+    pub lens: Mutex<Vec<(u32, u32, Option<PathBuf>)>>,
 }
 
 impl crate::ToolHost for FakeToolHost {
@@ -451,6 +455,10 @@ impl crate::ToolHost for FakeToolHost {
     }
     fn show_ocr(&self, image: Bitmap, result: crate::OcrResult) -> Result<(), PortError> {
         self.ocr.lock().unwrap().push(((image.width(), image.height()), result));
+        Ok(())
+    }
+    fn show_lens(&self, image: Bitmap, source: Option<PathBuf>) -> Result<(), PortError> {
+        self.lens.lock().unwrap().push((image.width(), image.height(), source));
         Ok(())
     }
 }
@@ -982,11 +990,18 @@ impl crate::BackgroundRemover for FakeBackgroundRemover {
     }
 }
 
-/// Answers with `answer` and records each prompt.
-#[derive(Debug, Default)]
+/// Answers with `answer` and records each prompt. `configured` is what `configured` reports: true by default.
+#[derive(Debug)]
 pub struct FakeAnalyzer {
     pub answer: Mutex<String>,
     pub prompts: Mutex<Vec<String>>,
+    pub configured: Mutex<bool>,
+}
+
+impl Default for FakeAnalyzer {
+    fn default() -> Self {
+        FakeAnalyzer { answer: Mutex::new(String::new()), prompts: Mutex::new(Vec::new()), configured: Mutex::new(true) }
+    }
 }
 
 impl crate::ImageAnalyzer for FakeAnalyzer {
@@ -994,6 +1009,37 @@ impl crate::ImageAnalyzer for FakeAnalyzer {
         self.prompts.lock().unwrap().push(prompt);
         let answer = self.answer.lock().unwrap().clone();
         Box::pin(async move { Ok(answer) })
+    }
+    fn configured(&self) -> bool {
+        *self.configured.lock().unwrap()
+    }
+}
+
+/// Records each search. It answers `https://search.test/<engine id>` for the engines with a direct upload and
+/// `Unsupported` for TinEye, the one without; `fail` makes every search return that error instead.
+#[derive(Debug, Default)]
+pub struct FakeVisualSearch {
+    /// `(engine, PNG length)` per call.
+    pub calls: Mutex<Vec<(SearchEngine, usize)>>,
+    pub fail: Mutex<Option<PortError>>,
+    /// When set, every engine with a direct upload answers with this form page instead of a URL.
+    pub form: Mutex<Option<String>>,
+}
+
+impl VisualSearch for FakeVisualSearch {
+    fn search(&self, engine: SearchEngine, png: Vec<u8>) -> BoxFuture<'_, Result<crate::SearchPage, PortError>> {
+        self.calls.lock().unwrap().push((engine, png.len()));
+        let failure = self.fail.lock().unwrap().clone();
+        let form = self.form.lock().unwrap().clone();
+        let result = match (failure, engine) {
+            (Some(error), _) => Err(error),
+            (None, SearchEngine::TinEye) => Err(PortError::Unsupported(format!("{} has no direct upload", engine.label()))),
+            (None, _) => Ok(match form {
+                Some(html) => crate::SearchPage::Form(html),
+                None => crate::SearchPage::Url(format!("https://search.test/{}", engine.id())),
+            }),
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -1092,5 +1138,73 @@ impl crate::HistoryEdit for FakeHistoryEdit {
         self.refused()?;
         self.deleted.lock().unwrap().push(id);
         Ok(())
+    }
+}
+
+/// An in-memory history for Lens: `(id, path, fingerprint)` per image entry, with no fingerprint until one is set.
+/// Ids stand in for age: a larger id is newer.
+#[derive(Debug, Default)]
+pub struct FakeHistoryLookup {
+    pub entries: Mutex<Vec<(i64, PathBuf, Option<u64>)>>,
+}
+
+impl HistoryLookup for FakeHistoryLookup {
+    fn unfingerprinted(&self, limit: usize) -> Result<Vec<(i64, PathBuf)>, PortError> {
+        let mut found: Vec<(i64, PathBuf)> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, fingerprint)| fingerprint.is_none())
+            .map(|(id, path, _)| (*id, path.clone()))
+            .collect();
+        found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        found.truncate(limit);
+        Ok(found)
+    }
+    fn set_fingerprint(&self, id: i64, path: &std::path::Path, phash: u64) -> Result<(), PortError> {
+        if let Some(entry) = self.entries.lock().unwrap().iter_mut().find(|entry| entry.0 == id && entry.1 == path) {
+            entry.2 = Some(phash);
+        }
+        Ok(())
+    }
+    fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, PortError> {
+        let mut found: Vec<SimilarEntry> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, path, fingerprint)| {
+                let distance = ((*fingerprint)? ^ phash).count_ones();
+                (distance <= max_distance).then(|| SimilarEntry { id: *id, path: path.clone(), distance })
+            })
+            .collect();
+        found.sort_by(|a, b| a.distance.cmp(&b.distance).then(b.id.cmp(&a.id)));
+        found.truncate(limit);
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similar_applies_the_threshold_orders_nearest_then_newest_and_limits() {
+        let lookup = FakeHistoryLookup::default();
+        {
+            let mut entries = lookup.entries.lock().unwrap();
+            entries.push((1, PathBuf::from("far.png"), Some(0b1111_0000)));
+            entries.push((2, PathBuf::from("near-old.png"), Some(0b0001)));
+            entries.push((3, PathBuf::from("near-new.png"), Some(0b0010)));
+            entries.push((4, PathBuf::from("unhashed.png"), None));
+            entries.push((5, PathBuf::from("out.png"), Some(0xFFFF)));
+        }
+        let ids = |found: Vec<SimilarEntry>| found.iter().map(|e| (e.id, e.distance)).collect::<Vec<_>>();
+
+        assert_eq!(ids(lookup.similar(0, 4, 10).unwrap()), vec![(3, 1), (2, 1), (1, 4)]);
+        assert_eq!(ids(lookup.similar(0, 3, 10).unwrap()), vec![(3, 1), (2, 1)]);
+        assert_eq!(ids(lookup.similar(0, 4, 2).unwrap()), vec![(3, 1), (2, 1)]);
+        assert_eq!(lookup.unfingerprinted(10).unwrap(), vec![(4, PathBuf::from("unhashed.png"))]);
     }
 }

@@ -16,8 +16,8 @@ use laqta_domain::region::{Button, RegionCommand, RegionInput, SelectionAction};
 use laqta_domain::workflow::{AfterCaptureTasks, AfterUploadTasks, ExternalAction, FileExistsAction};
 use laqta_domain::{Action, Bitmap, Frame, ImageFormat, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
 use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeDestination, FakeEditorHost, FakeHoverSource, FakeNotifier, FakeOverlay,
-    FakePrompt, FakeScreen, FakeShell, FakeShortener, FakeUploaders, InlineSpawner, ManualClock,
+    ClipboardBehaviour, FakeClipboard, FakeDestination, FakeEditorHost, FakeNotifier, FakeOverlay, FakePrompt, FakeScreen, FakeShell,
+    FakeShortener, FakeUploaders, InlineSpawner, ManualClock,
 };
 use laqta_ports::{
     AppError, BoxFuture, ClipboardContent, Clock, PortError, Spawner, TaskEvent, TaskId, UploadData, UploadError, UploadKind, UploadResult,
@@ -89,22 +89,12 @@ fn build(behaviour: ClipboardBehaviour, spawner: Arc<dyn Spawner>, settings: Set
         tools: tools.clone(),
         prompt: prompt.clone(),
         editor: editor.clone(),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
         ocr: ocr.clone(),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
         background: background.clone(),
         analyzer: analyzer.clone(),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
         uploaders: uploaders.clone(),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
         notifier: notifier.clone(),
-        rng: Arc::new(CountingRng::default()),
-        host: laqta_ports::HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     Rig {
         app: App::new(ports, settings),

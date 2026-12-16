@@ -10,11 +10,8 @@ use async_broadcast::Receiver;
 use futures_lite::future::block_on;
 use laqta_app::{ActionInput, App, Dispatched, Ports};
 use laqta_domain::{Action, Bitmap, PixelFormat, Settings};
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeDestination, FakeHoverSource, FakeNotifier, FakeOverlay, FakePrompt, FakeScreen,
-    FakeShell, FakeShortener, FakeToolHost, FakeUploaders, InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, ClipboardContent, HostInfo, PortError, TaskEvent, TaskId, UploadData, UploadError, UploadKind, UploadResult};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeDestination, FakePrompt, FakeShortener, FakeUploaders, InlineSpawner};
+use laqta_ports::{AppError, ClipboardContent, PortError, TaskEvent, TaskId, UploadData, UploadError, UploadKind, UploadResult};
 use tempfile::TempDir;
 
 struct H {
@@ -36,31 +33,11 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings)) -> H {
     let uploaders = Arc::new(FakeUploaders::default());
     let spawner = Arc::new(InlineSpawner::default());
     let ports = Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
         clipboard: clipboard.clone(),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
         spawner: spawner.clone(),
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(FakeToolHost::default()),
         prompt: prompt.clone(),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
         uploaders: uploaders.clone(),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let mut settings = Settings { screenshots_dir: dir.to_path_buf(), ..Settings::default_for(dir.to_path_buf()) };
     // An Imgur account with a client id: without one an upload to `imgur` is refused before any request.

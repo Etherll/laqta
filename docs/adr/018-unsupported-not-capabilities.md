@@ -1,6 +1,6 @@
 # ADR 018: Ports return Unsupported; settings and history are not ports
 
-Status: accepted (2026-11-07)
+Status: accepted (2026-11-07), amended by ADR 035 (the application also reads history, only through the narrow `HistoryLookup` port, for Lens).
 
 **Context.**
 - A capabilities struct that every caller checks spreads platform branching everywhere.

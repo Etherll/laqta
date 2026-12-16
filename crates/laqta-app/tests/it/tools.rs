@@ -23,11 +23,8 @@ use laqta_domain::{Bitmap, Frame, ImageFormat, Monitor, PixelFormat};
 use laqta_imaging::tools::combine::{Align, Orientation};
 use laqta_imaging::tools::icon::decode_ico;
 use laqta_imaging::{Codecs, encode_png, sniff};
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeEditorHost, FakeHoverSource, FakeNotifier, FakeOcr, FakeOverlay, FakePrompt,
-    FakeScreen, FakeScreenStream, FakeShell, FakeToolHost, FakeUploaders, FakeWindowOps, InlineSpawner, ManualClock,
-};
-use laqta_ports::{BoxFuture, HostInfo, Media, MediaInfo, OcrLine, PortError, RecordingHandle, RecordingInput, TranscodeSpec};
+use laqta_ports::fakes::{FakeHoverSource, FakeOcr, FakeScreen, FakeWindowOps};
+use laqta_ports::{BoxFuture, Media, MediaInfo, OcrLine, PortError, RecordingHandle, RecordingInput, TranscodeSpec};
 use tempfile::TempDir;
 
 /// Runs `body` on a rayon pool thread, where the compute pool's work runs.
@@ -101,30 +98,11 @@ fn harness(frames: Vec<Frame>) -> Harness {
     let ocr = Arc::new(FakeOcr::default());
     let ports = Ports {
         screen: Arc::new(FakeScreen::new(frames)),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner: Arc::new(InlineSpawner::default()),
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(FakePrompt::default()),
-        editor: Arc::new(FakeEditorHost::default()),
         media: media.clone(),
-        stream: Arc::new(FakeScreenStream::default()),
         ocr: ocr.clone(),
         window_ops: window_ops.clone(),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
         hover: hover.clone(),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: Codecs::builtin(),
+        ..Ports::fakes()
     };
     Harness { ports, media, hover, window_ops, ocr }
 }

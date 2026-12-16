@@ -129,11 +129,13 @@ an outer crate and passed in. The CI guard enforces this with allow-lists (§3, 
 | `color` | Colours as data (`Rgba`) |
 | `hosts` | Native upload host accounts as data (kinds and their fields). `main` turns them into `laqta-upload` hosts |
 | `record` | Recording as data: codecs, quality, audio devices, camera overlay and the `RecordSpec` |
+| `lens` | Lens as data (ADR 035): `Entity`, `EntityKind` and `extract_entities`; `SearchEngine` and `TextEngine` with their URL templates; `percent_encode`; `SearchUpload`; `Swatch`; `LensObject`; `LensSettings` (in `Settings.lens`). Pure: no I/O |
 
 **`laqta-imaging`**: pure pixel work. Effect kernels, resize, combine, split, scrolling-capture
 stitching, the beautifier, QR encode and decode, and the image codecs (PNG, JPEG, GIF, BMP, TIFF
-and lossless WebP). Codecs are pure computation, so they are a library here, not a port. Hashing
-is not here: it lives in `laqta-app`'s `tools`.
+and lossless WebP). Codecs are pure computation, so they are a library here, not a port. The
+hash checker is not here: it lives in `laqta-app`'s `tools`. Lens's perceptual fingerprint
+(`phash`) and colour `palette` are in the `lens` module (ADR 035).
 - **Codec set.** `laqta-imaging` defines a codec-extension trait and a `Codecs` value listing
   the codecs available. `main` builds that value and passes it to whoever encodes or decodes.
   There is no global registry. The extension trait has no production implementation: the optional
@@ -174,9 +176,10 @@ module beside the Editor engine.
 
 An Action dispatcher and four deep modules (Task, Region session, Recording session, Watch
 folders), with smaller modules beside them: auto capture and scrolling capture (both driven from
-the dispatcher), the tool routes and `tools`, the AI use cases and history edits that open
-windows call (`ai`, `history`), and image-file helpers (`images`). Nothing here depends on GPUI,
-Tokio or OS crates. It depends on `laqta-ports` for every interface it calls, and on the pure core.
+the dispatcher), the tool routes and `tools`, the AI use cases, history edits and Lens that open
+windows call (`ai`, `history`, `lens`), and image-file helpers (`images`). Nothing here depends
+on GPUI, Tokio or OS crates. It depends on `laqta-ports` for every interface it calls, and on the
+pure core.
 
 File access goes through one private `files` module (ADR 024). It uses `std::fs`, because the
 file system is substitutable locally and tests use a temporary directory, so no port is needed.
@@ -212,6 +215,11 @@ window calls methods on `App`, which take plain data and return a future.
   do with the answer (ADR 029).
 - `history.rs` has `history_set_tags`, `history_delete` and `attach_history`. A window edits a
   history entry through the narrow `HistoryEdit` port, which runs on the blocking pool (ADR 018).
+- `lens.rs` has the Lens use case. `lens` runs the five sections at once and sends each
+  `LensUpdate` as it is ready; `lens_search` reverse-searches an image (through `VisualSearch`,
+  or through the user's image host) and `lens_text_search` opens a web search for some text.
+  Similar captures read history only through `HistoryLookup`, which `attach_history_lookup`
+  attaches (ADR 035).
 
 **Task.** Owns a task from input to result, because the steps share ordering and cleanup rules
 (ADR 011).
@@ -319,19 +327,21 @@ instead of checking flags (ADR 018).
 | `EditorHost` (opens the annotation editor after capture) | GPUI | Task tests | Task |
 | `Media` (get the recorder ready, record a stream, transcode a file) | FFmpeg (`laqta-media`), the native Windows recorder (Windows.Graphics.Capture, in `laqta-platform-windows`) | Recording session tests | Recording session, windowed tools |
 | `Destination`, `Shortener`, `Sharer` | one per host in `laqta-upload` | Task tests (`Sharer` has none yet) | Task |
-| `Uploaders` (look up hosts by id, download a URL) | `laqta-upload` | Task tests | Task, dispatcher |
+| `Uploaders` (look up hosts by id, download a URL) | `laqta-upload` | Task tests | Task, dispatcher, `App::lens_search` |
 | `Prompt` (ask for text, choose from a list, show text, confirm; also the file and folder pickers, the after-capture and before-upload windows, and the save dialog) | GPUI | Task tests | Task, `laqta-upload` |
-| `ToolHost` (opens windowed tools, shows text and OCR results) | GPUI | dispatcher tests | dispatcher |
+| `ToolHost` (opens windowed tools, shows text and OCR results, opens the Lens window) | GPUI | dispatcher tests | dispatcher |
 | `Clipboard` | Windows; Linux (one `arboard` adapter for Wayland and X11) | Task tests | Task, tools |
 | `Notifier` | GPUI toasts (`UiHandle`, and `AppNotifier` in `main`) | Task tests | Task |
-| `Shell` (open a file or URL, reveal, print, run a program) | Windows, Linux | Task tests | Task, `laqta-upload` (opens the browser for OAuth) |
+| `Shell` (open a file or URL, reveal, print, run a program) | Windows, Linux | Task tests | Task, `laqta-upload` (opens the browser for OAuth), `App::lens_search`, `App::lens_text_search` |
 | `HotkeyRegistrar` | `RegisterHotKey`, GlobalShortcuts portal, `XGrabKey` | none (a fake exists) | main |
 | `Tray`, `Autostart` | Windows, Linux | none (`Tray` has a fake) | main |
 | `SecretStore` | Credential Manager, Secret Service. `main` wraps either in `SessionSecrets`, which keeps what a keyring refuses in memory for the session (`MemorySecrets` under `--sandbox`) | upload tests | `laqta-upload` |
 | `HistoryEdit` (replace tags, delete an entry) | `laqta-library`'s `History` | dispatcher tests | `App::history_set_tags`, `App::history_delete` |
-| `Ocr` | `laqta-ml` (the PP-OCR families), Windows.Media.Ocr | Task tests | Task, tools, `App::recognize_text` |
+| `HistoryLookup` (perceptual fingerprints of history images; nearest matches for Lens, as `SimilarEntry`) | `laqta-library`'s `History` | Lens tests | `App::lens`, attached through `App::attach_history_lookup` (not a `Ports` field; ADR 035) |
+| `VisualSearch` (reverse image search without an image host: a result URL, or a form page the browser submits; `Unsupported` for engines without one) | `laqta-upload`'s `VisualSearcher` (Google Lens, Bing, Yandex) | Lens tests | `App::lens_search` |
+| `Ocr` | `laqta-ml` (the PP-OCR families), Windows.Media.Ocr | Task tests | Task, tools, `App::recognize_text`, `App::lens` |
 | `BackgroundRemover` | `laqta-ml` (the matting family: BiRefNet, BEN2 and U²-Net-p entries), `laqta-cloud` (remove.bg) | tool tests | tools, `App::remove_background` |
-| `ImageAnalyzer` | `laqta-cloud`: one OpenAI-compatible client; provider, base URL and model name are configuration (OpenAI, OpenRouter, Gemini, Ollama, LM Studio) | Task tests | Task, tools, `App::analyze` |
+| `ImageAnalyzer` | `laqta-cloud`: one OpenAI-compatible client; provider, base URL and model name are configuration (OpenAI, OpenRouter, Gemini, Ollama, LM Studio) | Task tests | Task, tools, `App::analyze`, `App::lens` (objects, only when `configured()` is true; ADR 035) |
 | `Inpainter` | `laqta-ml` (the LaMa family). One production adapter so far | none needed yet | photo editor, `App::erase` |
 | `WindowOps` (borderless, top-most, window properties) | Windows, Linux | tool tests | tools |
 | `Processes` (alive, list with command lines, interrupt) | Linux (`/proc`), macOS (`libproc`); none on Windows, where `main` uses one that says `Unsupported` | recovery tests | `main` (recovering the recordings a crash left) |
@@ -358,9 +368,10 @@ information only, and no rule branches on it.
 **Settings and history are not ports.** The application receives settings as a value from `main`,
 and a new value whenever the user changes something. New history entries are written by a
 task-event subscriber in `laqta-library`. A window edits an existing entry (tags, delete) through
-`App`, which runs the narrow `HistoryEdit` port on the blocking pool; the application never reads
-history. `laqta-ui` reads history through `laqta-library`'s query functions, which return
-`laqta-domain` types only. Presenters receive those values and may not import `laqta-library`.
+`App`, which runs the narrow `HistoryEdit` port on the blocking pool; the application reads
+history only through `HistoryLookup`, for Lens's similar captures (ADR 035). `laqta-ui` reads
+history through `laqta-library`'s query functions, which return `laqta-domain` types only.
+Presenters receive those values and may not import `laqta-library`.
 
 **Platform state** that an adapter must keep between runs, such as the ScreenCast restore token,
 is passed in by `main` when the adapter is built, and handed back through a callback that `main`
@@ -370,14 +381,14 @@ saves (the token goes to `<data>/screencast-token`). Platform crates never touch
 
 | Crate | Role |
 | - | - |
-| `laqta-upload` | The **Upload module**: every host behind `Destination`, `Shortener` and `Sharer` (ADR 014). It holds the custom-uploader (`.sxcu`) engine and the bundled catalog (ADR 004). It also holds the hosts written in Rust (see `src/hosts/`: OAuth2 and OAuth1, S3 SigV4 and GCS, Azure, B2, FTP, FTPS, SFTP, SMTP, shared folder and others; MEGA was dropped, ADR 010), the OAuth flow with PKCE and token refresh, and the remote-storage browser. `Prompt`, `Rng`, `Shell` and `SecretStore` are injected; OAuth, the custom uploaders' date tokens and the path prefixes take the current time as a closure, not a `Clock`; `main` also passes in the sentence the browser shows after a sign-in, so it follows the language setting. Nine hosts sit behind a `host-*` cargo feature (Imgur, Dropbox, Google Drive, OneDrive, S3, FTP, SFTP, shared folder, Bitly); the others compile unconditionally |
+| `laqta-upload` | The **Upload module**: every host behind `Destination`, `Shortener` and `Sharer` (ADR 014). It holds the custom-uploader (`.sxcu`) engine and the bundled catalog (ADR 004). It also holds the hosts written in Rust (see `src/hosts/`: OAuth2 and OAuth1, S3 SigV4 and GCS, Azure, B2, FTP, FTPS, SFTP, SMTP, shared folder and others; MEGA was dropped, ADR 010), the OAuth flow with PKCE and token refresh, and the remote-storage browser. `Prompt`, `Rng`, `Shell` and `SecretStore` are injected; OAuth, the custom uploaders' date tokens and the path prefixes take the current time as a closure, not a `Clock`; `main` also passes in the sentence the browser shows after a sign-in, so it follows the language setting. Nine hosts sit behind a `host-*` cargo feature (Imgur, Dropbox, Google Drive, OneDrive, S3, FTP, SFTP, shared folder, Bitly); the others compile unconditionally. It also holds `VisualSearcher` (with its `Endpoints`), the direct uploads to Google Lens, Bing and Yandex for Lens (ADR 035) |
 | `laqta-http` | A library, not a port. It runs a Tokio runtime on one thread, started on the first request and stopped after 60 s with no job, with one shared `reqwest` client (rustls on Linux, SChannel through `native-tls` on Windows; ADR 025), the OAuth loopback listener and the SFTP client (ADR 007). It also holds **verified fetch**: download to a file with a pinned SHA-256, progress and cancellation, used for FFmpeg, onnxruntime, models and updates. Used by `laqta-upload`, `laqta-cloud`, `laqta-ml`, `laqta-media`, `laqta-update` and `apps/laqta` |
 | `laqta-cloud` | Cloud ML adapters: `ImageAnalyzer` (one OpenAI-compatible client) and the remove.bg `BackgroundRemover`. API keys come from `SecretStore` |
 | `laqta-update` | Update checks and installs: GitHub Releases through `laqta-http`'s verified fetch (the expected hash comes from the release's own `SHA256SUMS` asset), applied by Velopack on Windows, and by replacing the AppImage or the Mac app bundle in place (`install`, ADR 033); a notice for copies a package manager owns |
 | `laqta-media` | The `Media` adapter: FFmpeg with hardware or software encoders, GIF through FFmpeg's `palettegen` / `paletteuse`, audio mux (piping Windows loopback PCM to FFmpeg as a second input), cursor overlay. It consumes a `ScreenStream` and never calls platform code. It alone maps Laqta's screen targets and audio inputs to FFmpeg inputs (`ddagrab`, `x11grab`, `dshow`, `pulse`, raw frames and PCM on pipes). It records into a container that survives a crash (fragmented MP4 or MKV), then remuxes on stop |
-| `laqta-library` | Settings (versioned JSON, migrations, atomic writes, rotating and weekly backups, export and import archives, portable mode) and history (SQLite with WAL, the task-event subscriber that records saved files, the `HistoryEdit` adapter, and release of the connection after 60 s idle). It also holds the `notify` adapter for `FileWatcher` and the reader of ShareX's history files (`legacy.rs`). It has no thumbnail cache: `laqta-ui` keeps decoded thumbnails in memory |
+| `laqta-library` | Settings (versioned JSON, migrations, atomic writes, rotating and weekly backups, export and import archives, portable mode) and history (SQLite with WAL, the task-event subscriber that records saved files, the `HistoryEdit` and `HistoryLookup` adapters (the latter reads `history_fingerprints`, ADR 035), and release of the connection after 60 s idle). It also holds the `notify` adapter for `FileWatcher` and the reader of ShareX's history files (`legacy.rs`). It has no thumbnail cache: `laqta-ui` keeps decoded thumbnails in memory |
 | `laqta-import` | Reads ShareX config, history, `.sxcu`, `.sxie` (it owns the package format) and backup archives into Laqta values. Secrets encrypted with DPAPI decrypt only on Windows; elsewhere the user re-enters them |
-| `laqta-ui` | GPUI views: main window, settings, history, editor window (paints Editor engine output), overlay (`Overlay`, with the capture toolbar and the Editor engine hosted on the selection, ADR 029, and the selection's text read in place, ADR 031), prompts (`Prompt`), tool windows (`ToolHost`, including the text window for analysis results and for OCR text the user wants to edit), recording bar, toasts, pin windows, a GPUI tray menu. Its `presenters` module holds GPUI-free logic (task-list rows, history paging, settings shown as differences from defaults, the tray menu model, the capture toolbar's layout and keys, the words, selection and motion of text read in place, the editor toolbar, and the editor and photo **Editor interaction**: input, render gating and snapshot renders, with compute injected as a function). The CI guard keeps that module free of `gpui` and `laqta_library` imports (ADR 017). It receives the `Fonts` handle from `main` |
+| `laqta-ui` | GPUI views: main window, settings, history, editor window (paints Editor engine output), overlay (`Overlay`, with the capture toolbar and the Editor engine hosted on the selection, ADR 029, and the selection's text read in place, ADR 031), prompts (`Prompt`), tool windows (`ToolHost`, including the Lens window (ADR 035) and the text window for analysis results and for OCR text the user wants to edit), recording bar, toasts, pin windows, a GPUI tray menu. Its `presenters` module holds GPUI-free logic (task-list rows, history paging, settings shown as differences from defaults, the tray menu model, the capture toolbar's layout and keys, the words, selection and motion of text read in place, the editor toolbar, the Lens window's state, and the editor and photo **Editor interaction**: input, render gating and snapshot renders, with compute injected as a function). The CI guard keeps that module free of `gpui` and `laqta_library` imports (ADR 017). It receives the `Fonts` handle from `main` |
 | `laqta-ml` | The **model runtime** (ADR 023):<br>• the model catalog (`catalog/models.toml`) and the user's custom models;<br>• downloads through `laqta-http`'s verified fetch;<br>• `ort` sessions (loaded lazily, at most one per task) and the execution-provider setting (Auto, CPU, GPU; no GPU provider is built in yet);<br>• the model families, one file each (a parametric matting family for models that differ only in numbers, the two PP-OCR families together in `o1.rs`, and LaMa for inpainting);<br>• validation of custom models.<br>Internal modules (catalog, runtime and sessions, families, validation) each have their own tests. Implements `Ocr`, `BackgroundRemover` and `Inpainter` |
 | `laqta-ipc` | Single-instance lock and forwarding of commands between instances, over a named pipe (Windows) or a Unix socket (Linux). It owns the text names of actions used by the CLI and the IPC protocol |
 | `laqta-platform-windows` | Stills through DXGI duplication with a GDI fallback (HDR via DXGI 1.6). Transparent windows are captured twice, over white and over black pop-ups, and the alpha comes from the difference. Hover targets from `EnumWindows` + UI Automation. Hotkeys and the tray on a dedicated message-loop thread. Credential Manager, the Run-key autostart, shell verbs and Send To. The native recorder (a `Media` adapter on Windows.Graphics.Capture, with WASAPI loopback). It has no toast code: notifications are GPUI toasts |
@@ -398,7 +409,8 @@ concrete adapters are named in `wiring.rs`, `cloud.rs`, `media.rs`, `local_model
    10 s idle), and a `rayon` compute pool built on first use and released by its timer. None of
    these depend on GPUI (ADR 020).
 4. Subscribes `laqta-library`'s history writer to task events, lets the history release its
-   connection when idle, and attaches it to the application for tag and delete edits.
+   connection when idle, and attaches it to the application for tag and delete edits, and for
+   Lens's similar captures (ADR 035).
 5. Starts the tray, hotkeys and IPC listener on their own threads, all calling `dispatch`.
 6. Runs GPUI's application loop on the main thread. A start without `-silent` or `-autoclose`
    opens the main window.
@@ -687,6 +699,7 @@ Full records are in [`adr/`](adr/).
 | [030](adr/030-macos.md) | macOS through one adapter crate on `objc2`, ScreenCaptureKit and Carbon hotkeys, proven in CI | a Finder Sync extension; macOS 13; a Swift helper |
 | [031](adr/031-text-read-in-place.md) | The Region session reads the selection's text and the overlay shows it on the frozen screen: words light up, a drag picks them, a bar copies them; the text window stays for editing | the overlay calling the recogniser or the clipboard; a window over a live screen; locking the selection; selecting by character |
 | [034](adr/034-recording-encoders.md) | The recorder proves an encoder, the Recording session chooses it; fit to size is a session step | capability lists; a stored format and hardware pair |
+| [035](adr/035-lens.md) | Lens: one use case of five sections; reverse search by direct upload or through the user's image host; objects only from the configured analyzer; history read through `HistoryLookup` | a local detection model; a search adapter for every engine; the history lookup as a `Ports` field |
 
 ---
 

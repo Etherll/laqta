@@ -11,6 +11,8 @@ mod status;
 mod tests;
 mod upload;
 
+pub(crate) use upload::imgur_needs_account;
+
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};

@@ -20,7 +20,7 @@ pub use desktop::{
     Permission, RejectedCallback, Rejection, RestoredCallback, Shell, Tray, TrayItem, TrayMenu,
 };
 pub use error::PortError;
-pub use history::HistoryEdit;
+pub use history::{HistoryEdit, HistoryLookup, SimilarEntry};
 pub use notify::{HostInfo, Notifier, Rng, Sound, Toast};
 pub use overlay::{EditorHost, HoverSource, InputCallback, Overlay, RegionView, TextLayer, ToolHost, ToolKind, ToolWindow};
 pub use recording::{
@@ -32,7 +32,7 @@ pub use screen::{CaptureRequest, ScreenSource};
 pub use task::{AppError, TaskEvent, TaskId, TaskStatus};
 pub use tools::{
     Autostart, BackgroundRemover, FileWatcher, ImageAnalyzer, Inpainter, InputSynth, Ocr, OcrLine, OcrResult, OcrWord, PointerHighlighter,
-    RemoteEntry, RemoteStorage, ShellIntegration, WatchCallback, WatchHandle, WindowOps,
+    RemoteEntry, RemoteStorage, SearchPage, ShellIntegration, VisualSearch, WatchCallback, WatchHandle, WindowOps,
 };
 pub use upload::{
     Destination, ProgressCallback, Prompt, SecretStore, Sharer, Shortener, UploadData, UploadError, UploadKind, UploadRequest,

@@ -270,6 +270,14 @@ pub trait ToolHost: Send + Sync {
         let text = result.text();
         self.show_text("Recognised text", if text.is_empty() { "No text found." } else { &text })
     }
+
+    /// Shows the Lens window on an image: the image with what Laqta learns about it. `source` is the file it was
+    /// read from, when there is one. A host without a Lens window answers `Unsupported`, which the Lens route returns
+    /// as its error.
+    fn show_lens(&self, image: laqta_domain::Bitmap, source: Option<std::path::PathBuf>) -> Result<(), PortError> {
+        let _ = (image, source);
+        Err(PortError::Unsupported("lens".into()))
+    }
 }
 
 /// The annotation editor window (`AfterCaptureTasks::ANNOTATE_IMAGE`): returns the edited image when

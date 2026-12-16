@@ -178,7 +178,7 @@ impl Job {
             UploadKind::Text => &settings.text_destination,
             UploadKind::File => &settings.file_destination,
         };
-        if destination_id == IMGUR && !self.has_imgur_client_id() {
+        if imgur_needs_account(destination_id, &self.cx.settings.get()) {
             // The bundled Imgur client id is a placeholder that Imgur rejects: no request is worth sending.
             return Err(Ended::Failed(AppError::Auth("Add an Imgur account in Settings → Uploads".to_owned())));
         }
@@ -221,17 +221,6 @@ impl Job {
                 Err(error) => return Err(Ended::Failed(AppError::from(error))),
             }
         }
-    }
-
-    /// Whether the Imgur account uploads use (the first one saved, as the uploader picks it) has a client
-    /// id. Without one Imgur uploads use a placeholder id.
-    fn has_imgur_client_id(&self) -> bool {
-        let settings = self.cx.settings.get();
-        settings
-            .hosts
-            .iter()
-            .find(|account| account.kind == HostKind::Imgur)
-            .is_some_and(|account| !account.get("client_id").trim().is_empty())
     }
 
     /// The progress callback for one attempt. Reports go through `progress_due`, so a busy adapter does not
@@ -434,6 +423,17 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// Whether an upload to `destination_id` would go to Imgur with the bundled placeholder client id, which Imgur rejects:
+/// the Imgur account uploads use (the first one saved, as the uploader picks it) has no client id.
+pub(crate) fn imgur_needs_account(destination_id: &str, settings: &laqta_domain::Settings) -> bool {
+    destination_id == IMGUR
+        && !settings
+            .hosts
+            .iter()
+            .find(|account| account.kind == HostKind::Imgur)
+            .is_some_and(|account| !account.get("client_id").trim().is_empty())
 }
 
 #[cfg(test)]

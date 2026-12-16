@@ -20,11 +20,11 @@ use laqta_domain::region::{Button, HoverTarget, RegionInput, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettingsPatch, Workflow, WorkflowId};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
 use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeHoverSource, FakeMedia, FakeNotifier, FakeOverlay, FakeScreen, FakeScreenStream,
-    FakeShell, FakeToolHost, InlineSpawner, ManualClock,
+    ClipboardBehaviour, FakeClipboard, FakeHoverSource, FakeMedia, FakeNotifier, FakeOverlay, FakeScreen, FakeScreenStream, FakeShell,
+    InlineSpawner,
 };
 use laqta_ports::{
-    AppError, BoxFuture, HostInfo, Media, MediaInfo, Notifier, PortError, RecordingHandle, RecordingInput, ScreenStream, TaskEvent, TaskId,
+    AppError, BoxFuture, Media, MediaInfo, Notifier, PortError, RecordingHandle, RecordingInput, ScreenStream, TaskEvent, TaskId,
     TaskStatus, Toast, TranscodeSpec,
 };
 use tempfile::TempDir;
@@ -104,28 +104,14 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
         screen: Arc::new(FakeScreen::new(vec![frame(0, 10), frame(8, 200)])),
         clipboard: clipboard.clone(),
         shell: shell.clone(),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
         spawner: spawner.clone(),
         overlay: overlay.clone(),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
         media: swap.media.unwrap_or_else(|| media.clone()),
         stream: swap.stream.unwrap_or_else(|| stream.clone()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
         highlighter: highlighter.clone(),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
         hover: hover.clone(),
         notifier: swap.notifier.unwrap_or_else(|| notifier.clone()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let mut settings = Settings::default_for(dir.to_path_buf());
     settings.screenshots_dir = dir.to_path_buf();

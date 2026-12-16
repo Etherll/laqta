@@ -40,5 +40,6 @@ laqta-imaging.workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 laqta-ports = { workspace = true, features = ["fakes"] }
+laqta-app = { workspace = true, features = ["fakes"] }
 rayon.workspace = true
 tempfile.workspace = true
