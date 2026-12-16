@@ -125,6 +125,9 @@ pub(crate) struct Extra {
     pub warning: Hsla,
     /// Done or healthy. A dot or icon beside a word, never the only signal.
     pub success: Hsla,
+    /// A recording is running: the bar's dot and the marks around the recorded area. The same red as
+    /// `danger` today, but its own role, so a change to the destructive colour leaves it alone.
+    pub recording: Hsla,
     /// The window Close button's hover.
     pub close_hover: Hsla,
 }
@@ -144,6 +147,7 @@ pub(crate) fn extra(cx: &App) -> Extra {
         info: hex(INFO),
         warning: hex(0xEAB308),
         success: hex(0x16A34A),
+        recording: t.danger,
         close_hover: hex(0xC42B1C),
     }
 }

@@ -33,7 +33,8 @@ scope.
 | Hardware encoding: H.264, H.265 and AV1 per vendor, automatic choice of one that works, software fallback (ADR 034) | Recording | done |
 | Quality levels, resolution limit, skipped unchanged frames, effort, fit to a target size, container, sound quality | Recording | done |
 | Audio: system loopback, microphone, gain, mix | Recording | done |
-| Pause, stop, abort, start delay, fixed duration, timer, recording bar, border | Recording | done |
+| Pause, stop, discard (asks twice), start delay, fixed duration, timer, recording bar, corner marks | Recording | done |
+| Mute the microphone or system sound while recording (bar switches, hotkey actions) | Recording | done |
 | Custom FFmpeg args, custom command line, FFmpeg path override and download | Recording | done |
 | Camera overlay (shape, position, size) | Remaining features | done |
 | Native GPU path (WGC + Media Foundation) | Remaining features | done |

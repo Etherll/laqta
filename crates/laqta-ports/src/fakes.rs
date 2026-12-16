@@ -737,6 +737,8 @@ pub struct FakeMedia {
     pub slow_start: Mutex<bool>,
     /// The hardware encoders that work; `pick_encoder` answers from it. `None` fails every question.
     pub encoders: Mutex<Option<Vec<laqta_domain::record::VideoCodec>>>,
+    /// The sound sources a started handle can mute. None by default, as for a recorder that cannot.
+    pub audio_sources: Mutex<Vec<laqta_domain::record::AudioSource>>,
 }
 
 #[derive(Debug)]
@@ -745,6 +747,7 @@ struct FakeHandle {
     output: PathBuf,
     crashed: bool,
     reason: Option<String>,
+    sources: Vec<laqta_domain::record::AudioSource>,
 }
 
 impl crate::RecordingHandle for FakeHandle {
@@ -771,6 +774,13 @@ impl crate::RecordingHandle for FakeHandle {
     fn failure(&mut self) -> Option<String> {
         self.reason.clone()
     }
+    fn audio_sources(&self) -> Vec<laqta_domain::record::AudioSource> {
+        self.sources.clone()
+    }
+    fn set_muted(&mut self, source: laqta_domain::record::AudioSource, muted: bool) -> BoxFuture<'_, Result<(), PortError>> {
+        self.calls.lock().unwrap().push(format!("mute {source:?} {muted}"));
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl crate::Media for FakeMedia {
@@ -790,6 +800,7 @@ impl crate::Media for FakeMedia {
             output,
             crashed: *self.crash.lock().unwrap(),
             reason: self.crash_reason.lock().unwrap().clone(),
+            sources: self.audio_sources.lock().unwrap().clone(),
         });
         let slow = *self.slow_start.lock().unwrap();
         Box::pin(async move {

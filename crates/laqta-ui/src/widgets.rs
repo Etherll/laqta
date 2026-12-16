@@ -425,6 +425,8 @@ pub(crate) enum Pill {
     Dark,
     /// No fill until hovered.
     Ghost,
+    /// Danger fill: an action that destroys something, armed and waiting for its confirmation.
+    Danger,
 }
 
 /// A one-line pill button (36px, or 28px when `small`).
@@ -486,6 +488,7 @@ fn pill_inner(
         Pill::Primary => (t.primary, t.primary_foreground, t.primary_hover),
         Pill::Dark => (x.action, t.background, x.action.opacity(0.85)),
         Pill::Ghost => (gpui::transparent_black(), t.foreground, x.wash),
+        Pill::Danger => (t.danger, t.danger_foreground, t.danger_hover),
     };
     // Light mode: the grey fill sits almost at the page's own tone, so a hairline gives the
     // button its edge. The focus ring still replaces this border.

@@ -418,6 +418,21 @@ pub struct AudioDevice {
     pub loopback: bool,
 }
 
+impl AudioDevice {
+    /// The kind of sound it gives a recording.
+    pub fn source(&self) -> AudioSource {
+        if self.loopback { AudioSource::System } else { AudioSource::Microphone }
+    }
+}
+
+/// Where a recording's sound comes from: what a mute while recording names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum AudioSource {
+    Microphone,
+    /// What the computer plays (a loopback or monitor device).
+    System,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RecordingSettings {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_lite::{StreamExt, future};
+use laqta_domain::record::AudioSource;
 use laqta_ports::{AppError, TaskEvent, TaskId};
 
 use super::{Control, Live, SECOND};
@@ -37,6 +38,22 @@ pub(super) async fn run(app: Arc<App>, id: TaskId, live: Live) {
 async fn drive(app: &Arc<App>, id: TaskId, mut live: Live) {
     let mut elapsed = 0u32;
     let mut paused = false;
+    // The sources the recording can mute, and the muted ones. The bar shows a switch for each source.
+    let sources = live.handle.audio_sources();
+    let mut muted: Vec<AudioSource> = Vec::new();
+    // A source muted during the countdown is muted now.
+    for source in std::mem::take(&mut live.muted) {
+        if !sources.contains(&source) {
+            continue;
+        }
+        match live.handle.set_muted(source, true).await {
+            Ok(()) => muted.push(source),
+            Err(error) => tracing::warn!(?source, "could not mute: {error}"),
+        }
+    }
+    if !sources.is_empty() {
+        app.emit(TaskEvent::RecordingSound { id, sources: sources.clone(), muted: muted.clone() });
+    }
     loop {
         let next = if paused {
             Next::Command(live.commands.next().await)
@@ -50,13 +67,31 @@ async fn drive(app: &Arc<App>, id: TaskId, mut live: Live) {
         match next {
             Next::Command(None | Some(Control::Abort)) => return abort_recording(app, id, live).await,
             Next::Command(Some(Control::Stop)) => return stop_recording(app, id, live).await,
+            Next::Command(Some(Control::ToggleMute(source))) => {
+                if !sources.contains(&source) {
+                    continue;
+                }
+                let mute = !muted.contains(&source);
+                // A mute that did not apply leaves the recording as it was. Had it ended the encoder, the next
+                // second's check reports that.
+                if let Err(error) = live.handle.set_muted(source, mute).await {
+                    tracing::warn!(?source, "could not change the mute: {error}");
+                    continue;
+                }
+                if mute {
+                    muted.push(source);
+                } else {
+                    muted.retain(|s| *s != source);
+                }
+                app.emit(TaskEvent::RecordingSound { id, sources: sources.clone(), muted: muted.clone() });
+            }
             Next::Command(Some(control)) => {
                 let want_pause = match control {
                     Control::Pause => true,
                     Control::Resume => false,
                     Control::TogglePause => !paused,
-                    // Stop and abort are handled above. Nothing changes for them here.
-                    Control::Stop | Control::Abort => paused,
+                    // Stop, abort and mutes are handled above. Nothing changes for them here.
+                    Control::Stop | Control::Abort | Control::ToggleMute(_) => paused,
                 };
                 if want_pause == paused {
                     continue;

@@ -1,5 +1,5 @@
-//! The recording bar: elapsed time, pause/resume, stop, abort, and a border around the
-//! recorded area. Shown on `RecordingStarted`, closed on `RecordingStopped`/`RecordingFailed`.
+//! The recording bar: elapsed time, mute switches for the sound, pause/resume, stop, discard and settings, and
+//! marks at the corners of the recorded area. Shown on `RecordingStarted`, closed on `RecordingStopped`/`RecordingFailed`.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -8,10 +8,11 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, Root};
 
+use crate::assets::IconName;
 use crate::theme::{radius, text};
 use crate::widgets::{self, Pill};
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::VideoCodec;
+use laqta_domain::record::{AudioSource, VideoCodec};
 use laqta_ports::TaskEvent;
 
 use crate::runtime::UiState;
@@ -57,7 +58,27 @@ struct Bar {
     wanted_y: Option<gpui::Pixels>,
     /// What it records to: an animation names its format where a video says REC.
     codec: VideoCodec,
+    /// Discard was pressed once, at this moment: a second press within [DISCARD_CONFIRM] throws the
+    /// recording away.
+    discard_armed: Option<std::time::Instant>,
+    /// The microphone and the system sound: `None` where the recording has no such sound or cannot mute it, else
+    /// whether it is muted. Each source the recording can mute gets a switch on the bar.
+    microphone: Option<bool>,
+    system_sound: Option<bool>,
 }
+
+impl Bar {
+    /// The bar's width: room for its fixed controls, a mute switch per source and the settings button.
+    fn width(&self) -> f32 {
+        let switches = usize::from(self.microphone.is_some()) + usize::from(self.system_sound.is_some());
+        BAR_SIZE.0 + ICON_SLOT * (switches + 1) as f32
+    }
+}
+
+/// How long Discard waits for its confirming press, and how soon that press may come (a
+/// double-click is not a confirmation).
+const DISCARD_CONFIRM: std::time::Duration = std::time::Duration::from_secs(3);
+const DISCARD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
 struct Countdown {
     seconds: u32,
@@ -170,7 +191,11 @@ fn layer_kind(_: Place) -> WindowKind {
 
 /// Space between the bar and the screen bottom or the area.
 const BAR_MARGIN: f32 = 48.0;
-const BAR_SIZE: (f32, f32) = (360.0, 44.0);
+/// The bar without its icon buttons: room for "Paused", a ten-hour clock, Resume, Stop and Discard.
+const BAR_SIZE: (f32, f32) = (380.0, 44.0);
+/// One icon button on the bar and the gap before it.
+const ICON_SLOT: f32 = 34.0;
+const ICON_BUTTON: f32 = 28.0;
 /// What the window frame adds on each side of the bar on a Wayland compositor without server-side
 /// decorations (gpui-component's `SHADOW_SIZE`). Known only once the bar has been drawn.
 const WAYLAND_FRAME: f32 = 20.0;
@@ -199,6 +224,7 @@ pub(crate) fn on_event(event: &TaskEvent, cx: &mut App) {
         TaskEvent::RecordingTick { elapsed_secs, .. } => update(cx, |b| b.elapsed = *elapsed_secs),
         TaskEvent::RecordingPaused { .. } => update(cx, |b| b.paused = true),
         TaskEvent::RecordingResumed { .. } => update(cx, |b| b.paused = false),
+        TaskEvent::RecordingSound { sources, muted, .. } => sound(sources, muted, cx),
         TaskEvent::RecordingStopped { .. } | TaskEvent::RecordingFailed { .. } => close_all(cx),
         _ => {}
     }
@@ -236,6 +262,20 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
         cx.new(|_| Countdown { seconds })
     }) {
         cx.global_mut::<UiState>().recording.countdown = Some(handle.into());
+    }
+}
+
+/// The recording's sound changed: a switch was pressed, or the encoder started and says what it can mute. A new
+/// switch makes the bar wider, so it opens again at its new size.
+fn sound(sources: &[AudioSource], muted: &[AudioSource], cx: &mut App) {
+    let state = |source| sources.contains(&source).then(|| muted.contains(&source));
+    let (microphone, system_sound) = (state(AudioSource::Microphone), state(AudioSource::System));
+    let Some(bar) = current_bar(cx) else { return };
+    let resized = bar.microphone.is_some() != microphone.is_some() || bar.system_sound.is_some() != system_sound.is_some();
+    if resized {
+        open_bar(Bar { microphone, system_sound, ..bar }, cx);
+    } else {
+        update(cx, |b| (b.microphone, b.system_sound) = (microphone, system_sound));
     }
 }
 
@@ -291,6 +331,9 @@ fn start(area: PhysRect, border: bool, hide_in_video: bool, codec: VideoCodec, c
         excluded: (cx.global::<UiState>().services.excludes_from_capture)(),
         wanted_y: None,
         codec,
+        discard_armed: None,
+        microphone: None,
+        system_sound: None,
     };
     open_bar(bar, cx);
 }
@@ -316,7 +359,7 @@ enum Spot {
 
 /// The bar's place off the recorded area. `scale` as in `bar_bounds`; on Wayland the compositor's own
 /// layout is used instead, as GPUI's displays are off where an output is scaled.
-fn outside(area: PhysRect, scale: f32, cx: &App) -> Spot {
+fn outside(area: PhysRect, width: f32, scale: f32, cx: &App) -> Spot {
     use crate::presenters::monitor_placement::{Rect, bar_outside, home_screen, wayland_scale};
     let as_rect = |b: Bounds<gpui::Pixels>| Rect {
         x: f32::from(b.origin.x),
@@ -343,7 +386,7 @@ fn outside(area: PhysRect, scale: f32, cx: &App) -> Spot {
     let free: Vec<Rect> = others.iter().map(|i| screens[*i].2).collect();
     // Room for the frame too: the bar then is off the area whether or not it gets one.
     let (frame, gap) = if is_wayland() { (2.0 * WAYLAND_FRAME, 4.0) } else { (0.0, 8.0) };
-    let bar = (BAR_SIZE.0 + frame, BAR_SIZE.1 + frame);
+    let bar = (width + frame, BAR_SIZE.1 + frame);
     let Some((other, spot)) = bar_outside(a, bar, gap, BAR_MARGIN, screens[home].2, &free) else { return Spot::NoRoom { scale } };
     let (display, bounds, _) = screens[other.map_or(home, |i| others[i])];
     // A layer surface is placed from its display's origin.
@@ -356,8 +399,10 @@ fn open_bar(mut state: Bar, cx: &mut App) {
     if let Some(old) = cx.global_mut::<UiState>().recording.bar.take() {
         let _ = old.update(cx, |_, window, _| window.remove_window());
     }
-    let bar = size(px(BAR_SIZE.0), px(BAR_SIZE.1));
-    let spot = if state.excluded { Spot::Unknown } else { outside(state.area, state.placed_scale, cx) };
+    // A new bar starts with Discard unarmed: the timer that would disarm it belonged to the old one.
+    state.discard_armed = None;
+    let bar = size(px(state.width()), px(BAR_SIZE.1));
+    let spot = if state.excluded { Spot::Unknown } else { outside(state.area, state.width(), state.placed_scale, cx) };
     // Elsewhere than on Wayland the scale is only known from the bar's first render, which checks this.
     if is_wayland()
         && state.hide_in_video
@@ -426,109 +471,99 @@ fn bar_bounds(area: PhysRect, scale: f32, bar: gpui::Size<gpui::Pixels>, cx: &Ap
     Bounds { origin: point(a.origin.x.clamp(left, right), y), size: bar }
 }
 
-/// Windows can't make a window shorter than a title bar. There the top and bottom strips are this
-/// tall and transparent, and paint only the edge next to the area.
-const TALL_STRIP: f32 = 40.0;
+/// The recording frame's look: L-shaped marks at the area's corners, a gap clear of it.
+const FRAME_THICKNESS: f32 = 3.0;
+const FRAME_GAP: f32 = 2.0;
+const FRAME_ARM: f32 = 20.0;
 
-/// The part of its window a border strip paints.
-#[derive(Clone, Copy)]
-enum Paint {
-    All,
-    /// A line as thick as the border, this far below the window's top.
-    Line(f32),
-}
-
-/// Four thin windows just outside the area, so the border never appears in the recording. Any
-/// border from an earlier placement is closed first. `bar` is the bar's state at `scale`.
+/// Corner marks just outside the area, so the frame never appears in the recording. Each arm of a
+/// mark is its own thin window. Any frame from an earlier placement is closed first. `bar` is the
+/// bar's state at `scale`.
 fn place_border(bar: Bar, scale: f32, cx: &mut App) {
     for h in std::mem::take(&mut cx.global_mut::<UiState>().recording.border) {
         let _ = h.update(cx, |_, window, _| window.remove_window());
     }
-    use crate::presenters::monitor_placement::{Rect, Side, recording_border};
-    let a = logical(bar.area, scale, cx);
-    let center = point(a.origin.x + a.size.width / 2.0, a.origin.y + a.size.height / 2.0);
+    use crate::presenters::monitor_placement::{Rect, Side, home_screen, recording_corners, wayland_scale};
     let as_rect = |b: Bounds<gpui::Pixels>| Rect {
         x: f32::from(b.origin.x),
         y: f32::from(b.origin.y),
         w: f32::from(b.size.width),
         h: f32::from(b.size.height),
     };
-    // On Wayland a strip is placed on the display holding the area, relative to its origin, and
-    // cannot reach another display. Elsewhere strips are in desktop coordinates (negative on a
-    // monitor left of or above the primary one), and each goes on the display it lies on.
-    let (origin, screens, wayland_display) = if is_wayland() {
-        let display = cx.displays().into_iter().find(|d| d.bounds().contains(&center));
-        let screen = display.as_ref().map(|d| as_rect(d.bounds()));
-        let origin = screen.map_or((0.0, 0.0), |s| (s.x, s.y));
-        let local = screen.map_or(Rect { x: 0.0, y: 0.0, w: f32::MAX / 4.0, h: f32::MAX / 4.0 }, |s| Rect { x: 0.0, y: 0.0, ..s });
-        (origin, vec![local], display.map(|d| d.id()))
+    // On Wayland the area and screens come from the compositor's own layout, as for the bar: GPUI's
+    // displays are off where an output is scaled. A mark is placed on the output holding the area,
+    // relative to its origin, and cannot reach another output. Elsewhere marks are in desktop
+    // coordinates (negative on a monitor left of or above the primary one), each on the display it
+    // lies on.
+    let (area, origin, screens, wayland_display) = if is_wayland() {
+        let displays = cx.displays();
+        let outputs = cx.global::<UiState>().services.wayland_outputs.as_ref().map(|read| read()).unwrap_or_default();
+        let area = as_rect(logical_from(bar.area, wayland_scale(&outputs), None));
+        let bounds: Vec<Rect> = outputs.iter().map(|o| o.bounds()).collect();
+        let Some(home) = home_screen(area, &bounds) else { return };
+        let display = displays.iter().find(|d| d.uuid().is_ok_and(|u| u.as_u128() == outputs[home].display)).map(|d| d.id());
+        let screen = bounds[home];
+        (area, (screen.x, screen.y), vec![screen], display)
     } else {
-        ((0.0, 0.0), cx.displays().iter().map(|d| as_rect(d.bounds())).collect(), None)
+        let screens = cx.displays().iter().map(|d| as_rect(d.bounds())).collect();
+        (as_rect(logical(bar.area, scale, cx)), (0.0, 0.0), screens, None)
     };
-    let t = 3.0;
-    let area = Rect { x: f32::from(a.origin.x) - origin.0, y: f32::from(a.origin.y) - origin.1, ..as_rect(a) };
-    // Windows also rounds a narrow window up by a pixel, so the left strip starts one pixel out.
+    let t = FRAME_THICKNESS;
+    // Windows makes no window shorter than a title bar and rounds a narrow one up by a pixel.
     let (tall, slack) = if cfg!(windows) { (TALL_STRIP - t, 1.0) } else { (0.0, 0.0) };
     let mut strips = Vec::new();
-    for strip in recording_border(area, t, tall, slack, &screens) {
+    for strip in recording_corners(area, t, FRAME_GAP, FRAME_ARM, tall, slack, &screens) {
         let r = strip.rect;
-        // A tall strip paints only its line next to the area: the top one at its bottom (which is
-        // nearer its top when it was cut at the screen's edge), the bottom one at its top.
-        let (paint, edge) = match strip.side {
-            Side::Top if cfg!(windows) => (Paint::Line(area.y - t - r.y), Edge::Top),
-            Side::Bottom if cfg!(windows) => (Paint::Line(0.0), Edge::Bottom),
-            Side::Top => (Paint::All, Edge::Top),
-            Side::Bottom => (Paint::All, Edge::Bottom),
-            Side::Left | Side::Right => (Paint::All, Edge::Side),
-        };
-        let b = Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) };
-        // `popup_on` finds the display a strip lies on where none is given.
+        let b = Bounds { origin: point(px(r.x - origin.0), px(r.y - origin.1)), size: size(px(r.w), px(r.h)) };
+        let view = MarkArm { corner: strip.corner, across: matches!(strip.side, Side::Top | Side::Bottom), line: strip.line, thickness: t };
+        // `popup_on` finds the display a mark lies on where none is given.
         if let Ok(handle) = crate::popup::open(popup_on(Place::At(b), b.size, wayland_display, cx), cx, |window, cx| {
             if bar.excluded {
                 exclude_from_capture(window, cx);
             }
-            cx.new(|_| BorderStrip { paint, edge, thickness: t })
+            cx.new(|_| view)
         }) {
             strips.push(handle.into());
         }
     }
     cx.global_mut::<UiState>().recording.border = strips;
-    // The transparent part of the bottom strip covers the bar and would take its clicks, so the
-    // bar is opened again, above the strips. Not a hidden bar.
+    // The transparent part of a tall bottom arm can cover the bar and take its clicks, so the bar is
+    // opened again, above the marks. Not a hidden bar.
     if cfg!(windows) && cx.global::<UiState>().recording.bar.is_some() {
         open_bar(bar, cx);
     }
 }
 
-/// Which side of the area a strip runs along; the top and bottom ones round their outer corners.
-#[derive(Clone, Copy)]
-enum Edge {
-    Top,
-    Bottom,
-    Side,
-}
+/// Windows can't make a window shorter than a title bar. There the top and bottom arms are this
+/// tall and transparent, and paint only the line next to the area.
+const TALL_STRIP: f32 = 40.0;
 
-struct BorderStrip {
-    paint: Paint,
-    edge: Edge,
+/// One arm of a corner mark: a line `thickness` thick, across (top or bottom) or down (a side).
+struct MarkArm {
+    corner: crate::presenters::monitor_placement::Corner,
+    across: bool,
+    /// How far below the window's top the line starts.
+    line: f32,
     thickness: f32,
 }
 
-impl Render for BorderStrip {
+impl Render for MarkArm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let r = px(self.thickness);
-        let round = |d: gpui::Div| match self.edge {
-            Edge::Top => d.rounded_t(r),
-            Edge::Bottom => d.rounded_b(r),
-            Edge::Side => d,
+        use crate::presenters::monitor_placement::Corner;
+        let (outer, end) = (px(self.thickness), px(self.thickness / 2.0));
+        // The across arm rounds the mark's outer corner and its own free end; the down arm, which
+        // starts under it, rounds only its free end.
+        let line = div().absolute().left_0().top(px(self.line)).bg(crate::theme::extra(cx).recording);
+        let line = match (self.across, self.corner) {
+            (true, Corner::TopLeft) => line.rounded_tl(outer).rounded_tr(end).rounded_br(end),
+            (true, Corner::TopRight) => line.rounded_tr(outer).rounded_tl(end).rounded_bl(end),
+            (true, Corner::BottomLeft) => line.rounded_bl(outer).rounded_tr(end).rounded_br(end),
+            (true, Corner::BottomRight) => line.rounded_br(outer).rounded_tl(end).rounded_bl(end),
+            (false, Corner::TopLeft | Corner::TopRight) => line.rounded_b(end),
+            (false, Corner::BottomLeft | Corner::BottomRight) => line.rounded_t(end),
         };
-        match self.paint {
-            Paint::All => round(div().size_full().bg(cx.theme().danger)),
-            Paint::Line(offset) => div()
-                .size_full()
-                .relative()
-                .child(round(div().absolute().left_0().top(px(offset)).w_full().h(px(self.thickness)).bg(cx.theme().danger))),
-        }
+        let line = if self.across { line.w_full().h(px(self.thickness)) } else { line.size_full() };
+        div().size_full().relative().child(line)
     }
 }
 
@@ -565,7 +600,11 @@ impl Render for Bar {
                     open_bar(again, cx);
                 }
             });
-        } else if self.hide_in_video && !is_wayland() && !self.excluded && matches!(outside(self.area, scale, cx), Spot::NoRoom { .. }) {
+        } else if self.hide_in_video
+            && !is_wayland()
+            && !self.excluded
+            && matches!(outside(self.area, self.width(), scale, cx), Spot::NoRoom { .. })
+        {
             let (bar, handle) = (*self, window.window_handle());
             // Only this bar, if it is still the one: another may have replaced it by then.
             cx.defer(move |cx| {
@@ -599,9 +638,26 @@ impl Render for Bar {
         } else if paused {
             (x.warning, "Paused")
         } else {
-            (t.danger, crate::presenters::task_list::animation_name(self.codec).unwrap_or("REC"))
+            (x.recording, crate::presenters::task_list::animation_name(self.codec).unwrap_or("REC"))
         };
         let saving = self.saving;
+        let armed = self.discard_armed.is_some();
+        let (microphone, system_sound) = (self.microphone, self.system_sound);
+        let dispatch = cx.global::<UiState>().services.dispatch.clone();
+        // A mute switch: the crossed-out icon and a filled button while muted, so colour is never the only cue.
+        let switch = |source: AudioSource, muted: bool, cx: &App| {
+            let (id, glyph, tip) = match (source, muted) {
+                (AudioSource::Microphone, false) => ("mute-mic", IconName::Mic, "Mute microphone"),
+                (AudioSource::Microphone, true) => ("mute-mic", IconName::MicOff, "Unmute microphone"),
+                (AudioSource::System, false) => ("mute-system", IconName::Volume2, "Mute system sound"),
+                (AudioSource::System, true) => ("mute-system", IconName::VolumeX, "Unmute system sound"),
+            };
+            let app = app.clone();
+            widgets::icon_button(id, glyph, tip, muted, move |_, _, _| app.recording_toggle_mute(source), cx)
+                .size(px(ICON_BUTTON))
+                .rounded(radius::PILL)
+        };
+        let bar = cx.entity().downgrade();
         div()
             .size_full()
             .flex()
@@ -618,7 +674,19 @@ impl Render for Bar {
             .text_color(t.foreground)
             .child(div().size(px(8.)).rounded(radius::PILL).bg(dot))
             .child(div().text_size(text::CAPTION).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(state))
-            .child(div().min_w(px(48.)).text_size(text::LABEL).font_weight(gpui::FontWeight::MEDIUM).child(time))
+            // Equal-width digits, so the clock does not jiggle as it ticks.
+            .child(
+                div()
+                    .min_w(px(48.))
+                    .text_size(text::LABEL)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+                    .child(time),
+            )
+            .when(!saving, |d| {
+                d.when_some(microphone, |d, muted| d.child(switch(AudioSource::Microphone, muted, cx)))
+                    .when_some(system_sound, |d, muted| d.child(switch(AudioSource::System, muted, cx)))
+            })
             // Once stopped, the file is still being written: nothing left to press.
             .when(saving, |d| {
                 d.child(div().min_w_0().truncate().text_size(text::CAPTION).text_color(t.muted_foreground).child("This can take a moment"))
@@ -635,7 +703,53 @@ impl Render for Bar {
                         cx,
                     ))
                     .child(widgets::pill("stop", "Stop", Pill::Dark, true, move |_, _, _| a2.recording_stop(), cx))
-                    .child(widgets::pill("abort", "Abort", Pill::Ghost, true, move |_, _, _| a3.recording_abort(), cx))
+                    // Throws the recording away, so it takes a second press, in the danger colour.
+                    .child(
+                        widgets::pill(
+                            "discard",
+                            if armed { "Discard?" } else { "Discard" },
+                            if armed { Pill::Danger } else { Pill::Ghost },
+                            true,
+                            move |_, _, cx| {
+                                let _ = bar.update(cx, |bar, cx| {
+                                    // A press after the confirmation window is a first press again.
+                                    if let Some(at) = bar.discard_armed.filter(|at| at.elapsed() < DISCARD_CONFIRM) {
+                                        if at.elapsed() >= DISCARD_DEBOUNCE {
+                                            a3.recording_abort();
+                                        }
+                                        return;
+                                    }
+                                    let at = std::time::Instant::now();
+                                    bar.discard_armed = Some(at);
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(DISCARD_CONFIRM).await;
+                                        let _ = this.update(cx, |bar, cx| {
+                                            if bar.discard_armed == Some(at) {
+                                                bar.discard_armed = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                });
+                            },
+                            cx,
+                        )
+                        .min_w(px(80.)),
+                    )
+                    .child(
+                        widgets::icon_button(
+                            "settings",
+                            IconName::Settings,
+                            "Open settings",
+                            false,
+                            move |_, _, _| dispatch(laqta_domain::Action::OpenSettings),
+                            cx,
+                        )
+                        .size(px(ICON_BUTTON))
+                        .rounded(radius::PILL),
+                    )
             })
     }
 }

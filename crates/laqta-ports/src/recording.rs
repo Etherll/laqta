@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use laqta_domain::Bitmap;
 use laqta_domain::geometry::PhysRect;
-use laqta_domain::record::{AudioDevice, FitPlan, Quality, RecordSpec, VideoCodec};
+use laqta_domain::record::{AudioDevice, AudioSource, FitPlan, Quality, RecordSpec, VideoCodec};
 
 use crate::{BoxFuture, PortError};
 
@@ -69,6 +69,7 @@ pub enum VideoSource {
 
 pub enum AudioInput {
     Device(AudioDevice),
+    /// Sound Laqta captures itself. Every such source is system sound (`AudioSource::System`).
     Pcm(Box<dyn PcmSource>),
 }
 
@@ -127,6 +128,17 @@ pub trait RecordingHandle: Send {
     /// picture or sound source's error, such as the screen share ending.
     fn failure(&mut self) -> Option<String> {
         None
+    }
+    /// The sound sources this recording takes and can mute while it runs. None where it records no
+    /// sound or its encoder cannot mute.
+    fn audio_sources(&self) -> Vec<AudioSource> {
+        Vec::new()
+    }
+    /// Mutes or unmutes `source` from now on: a muted stretch is silence. A recorder that must restart its encoder
+    /// for it loses the moment of the restart, as a pause and a resume would. It may be called while paused, and then
+    /// applies from the resume.
+    fn set_muted(&mut self, _source: AudioSource, _muted: bool) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("this recorder cannot mute while it records".into())) })
     }
 }
 
