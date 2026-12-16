@@ -3617,12 +3617,8 @@ impl SettingsWindow {
             })
             .collect();
         let sway_config: Option<Vec<String>> = bind.as_ref().filter(|b| b.sway).map(|_| {
-            self.draft
-                .workflows
-                .iter()
-                .zip(&commands)
-                .filter_map(|(w, command)| Some(crate::presenters::hotkeys::sway_binding(w.hotkey?, command.as_ref()?)))
-                .collect()
+            let rows = self.draft.workflows.iter().zip(&commands).filter_map(|(w, command)| Some((w.hotkey?, command.as_deref()?)));
+            crate::presenters::hotkeys::sway_config(rows)
         });
 
         // Whether shortcuts can work here at all, in one line, with the switch beside it.

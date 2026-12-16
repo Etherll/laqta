@@ -270,9 +270,16 @@ fn shell_word(text: &str) -> String {
     if plain { text.to_owned() } else { format!("'{}'", text.replace('\'', r"'\''")) }
 }
 
-/// sway's `bindsym` line that runs `command` on `chord`. sway takes the quotes off each argument
-/// of a binding, so the command goes in one pair of double quotes, which keeps its own quotes.
-pub fn sway_binding(chord: KeyChord, command: &str) -> String {
+/// sway's `bindsym` line that runs `command`, one that `workflow_command` made, on `chord`. The
+/// command goes in one pair of double quotes. sway reads it twice: loading the config unescapes `\\`
+/// and `\"`, running the binding takes the quotes off, and both expand `$name` unless a backslash
+/// comes first. So a backslash doubles, and a `"` or `$` (always inside the command's single quotes)
+/// steps out of them as `\\\"` or `\$`, which the shell reads as the character. `None` when the
+/// command holds a control character other than tab: a config line cannot carry a newline.
+pub fn sway_binding(chord: KeyChord, command: &str) -> Option<String> {
+    if command.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
     use laqta_domain::hotkey::Modifiers;
     let mut keys = String::new();
     for (modifier, name) in [(Modifiers::CTRL, "Ctrl"), (Modifiers::ALT, "Alt"), (Modifiers::SHIFT, "Shift"), (Modifiers::SUPER, "Mod4")] {
@@ -282,7 +289,31 @@ pub fn sway_binding(chord: KeyChord, command: &str) -> String {
         }
     }
     keys.push_str(&xkb_name(chord.key));
-    format!("bindsym {keys} exec \"{}\"", command.replace('\\', r"\\").replace('"', "\\\""))
+    let mut escaped = String::with_capacity(command.len());
+    for c in command.chars() {
+        match c {
+            '\\' => escaped.push_str(r"\\"),
+            '"' => escaped.push_str(r#"'\\\"'"#),
+            '$' => escaped.push_str(r"'\$'"),
+            c => escaped.push(c),
+        }
+    }
+    Some(format!("bindsym {keys} exec \"{escaped}\""))
+}
+
+/// The `bindsym` lines for `(chord, command)` rows, in order. Where rows share a chord, only the
+/// first gets a line: it is the one Laqta runs (`row_status`), while sway would run the last.
+pub fn sway_config<'a>(rows: impl IntoIterator<Item = (KeyChord, &'a str)>) -> Vec<String> {
+    let mut bound = Vec::new();
+    rows.into_iter()
+        .filter_map(|(chord, command)| {
+            if bound.contains(&chord) {
+                return None;
+            }
+            bound.push(chord);
+            sway_binding(chord, command)
+        })
+        .collect()
 }
 
 /// The xkb keysym name of `key`, which sway's bindings use.
@@ -493,13 +524,30 @@ mod tests {
 
     #[test]
     fn a_sway_binding_names_keys_as_xkb_does() {
-        assert_eq!(sway_binding(chord("PrintScreen"), "laqta -workflow 'A b'"), r#"bindsym Print exec "laqta -workflow 'A b'""#);
-        assert_eq!(sway_binding(chord("Ctrl+Shift+PrintScreen"), "x"), r#"bindsym Ctrl+Shift+Print exec "x""#);
-        assert_eq!(sway_binding(chord("Alt+B"), "x"), r#"bindsym Alt+b exec "x""#);
-        assert_eq!(sway_binding(chord("Super+F5"), "x"), r#"bindsym Mod4+F5 exec "x""#);
-        assert_eq!(sway_binding(chord("Ctrl+Numpad7"), "x"), r#"bindsym Ctrl+KP_7 exec "x""#);
-        assert_eq!(sway_binding(chord("Shift+PageDown"), "x"), r#"bindsym Shift+Next exec "x""#);
-        assert_eq!(sway_binding(chord("Ctrl+3"), "x"), r#"bindsym Ctrl+3 exec "x""#);
-        assert_eq!(sway_binding(chord("F1"), r#"say "hi""#), r#"bindsym F1 exec "say \"hi\"""#);
+        assert_eq!(sway_binding(chord("PrintScreen"), "laqta -workflow 'A b'").unwrap(), r#"bindsym Print exec "laqta -workflow 'A b'""#);
+        assert_eq!(sway_binding(chord("Ctrl+Shift+PrintScreen"), "x").unwrap(), r#"bindsym Ctrl+Shift+Print exec "x""#);
+        assert_eq!(sway_binding(chord("Alt+B"), "x").unwrap(), r#"bindsym Alt+b exec "x""#);
+        assert_eq!(sway_binding(chord("Super+F5"), "x").unwrap(), r#"bindsym Mod4+F5 exec "x""#);
+        assert_eq!(sway_binding(chord("Ctrl+Numpad7"), "x").unwrap(), r#"bindsym Ctrl+KP_7 exec "x""#);
+        assert_eq!(sway_binding(chord("Shift+PageDown"), "x").unwrap(), r#"bindsym Shift+Next exec "x""#);
+        assert_eq!(sway_binding(chord("Ctrl+3"), "x").unwrap(), r#"bindsym Ctrl+3 exec "x""#);
+    }
+
+    #[test]
+    fn a_sway_binding_gets_quotes_dollars_and_backslashes_through_sway() {
+        // Each line was pasted into a sway 1.12 config and run: the shell got the name back as written.
+        let line = |name| sway_binding(chord("F1"), &workflow_command("laqta", name)).unwrap();
+        assert_eq!(line(r#"a"b"#), r#"bindsym F1 exec "laqta -workflow 'a'\\\"'b'""#);
+        assert_eq!(line("$mod"), r#"bindsym F1 exec "laqta -workflow ''\$'mod'""#);
+        assert_eq!(line(r"a\b"), r#"bindsym F1 exec "laqta -workflow 'a\\b'""#);
+        assert_eq!(line("Bob's"), r#"bindsym F1 exec "laqta -workflow 'Bob'\\''s'""#);
+        // A newline would end the config line and start another command.
+        assert_eq!(sway_binding(chord("F1"), &workflow_command("laqta", "a\nb")), None);
+    }
+
+    #[test]
+    fn sway_config_binds_a_shared_key_to_the_first_row_only() {
+        let lines = sway_config([(chord("F1"), "a"), (chord("F2"), "b"), (chord("F1"), "c")]);
+        assert_eq!(lines, [r#"bindsym F1 exec "a""#, r#"bindsym F2 exec "b""#]);
     }
 }
