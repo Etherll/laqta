@@ -16,7 +16,7 @@ use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -268,14 +268,25 @@ impl Drop for Disc {
 }
 
 /// Every output, at version 4 when the compositor has it, which sends the name KWin's script reports.
-fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<(WlOutput, Option<String>)> {
+fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Output> {
     globals
         .contents()
         .clone_list()
         .into_iter()
         .filter(|global| global.interface == WlOutput::interface().name)
-        .map(|global| (globals.registry().bind::<WlOutput, _, _>(global.name, global.version.min(4), qh, ()), None))
+        .map(|global| bind_output(globals.registry(), global.name, global.version, qh))
         .collect()
+}
+
+fn bind_output(registry: &WlRegistry, id: u32, version: u32, qh: &QueueHandle<State>) -> Output {
+    Output { id, output: registry.bind::<WlOutput, _, _>(id, version.min(4), qh, ()), name: None }
+}
+
+/// An output and the name it sent, kept by its registry id so it can go when the monitor does.
+struct Output {
+    id: u32,
+    output: WlOutput,
+    name: Option<String>,
 }
 
 /// The disc's pixels in a shared-memory buffer. The file is removed at once; the pool keeps it.
@@ -325,29 +336,44 @@ fn disc_pixels(side: u32) -> Vec<u8> {
 }
 
 struct State {
-    outputs: Vec<(WlOutput, Option<String>)>,
+    outputs: Vec<Output>,
 }
 
 impl State {
     /// The output KWin calls `name`; the only one when the compositor sends no names.
     fn output(&self, name: &str) -> Option<WlOutput> {
-        let named = self.outputs.iter().find(|(_, n)| n.as_deref() == Some(name));
+        let named = self.outputs.iter().find(|o| o.name.as_deref() == Some(name));
         let only = || (self.outputs.len() == 1).then(|| &self.outputs[0]);
-        named.or_else(only).map(|(output, _)| output.clone())
+        named.or_else(only).map(|o| o.output.clone())
     }
 }
 
+/// Monitors plugged in or out while the highlighter runs.
 impl Dispatch<WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } if interface == WlOutput::interface().name => {
+                state.outputs.push(bind_output(registry, name, version, qh));
+            }
+            wl_registry::Event::GlobalRemove { name } => state.outputs.retain(|o| o.id != name),
+            _ => {}
+        }
     }
 }
 
 impl Dispatch<WlOutput, ()> for State {
     fn event(state: &mut Self, output: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let wl_output::Event::Name { name } = event
-            && let Some(entry) = state.outputs.iter_mut().find(|(o, _)| o == output)
+            && let Some(entry) = state.outputs.iter_mut().find(|o| &o.output == output)
         {
-            entry.1 = Some(name);
+            entry.name = Some(name);
         }
     }
 }
@@ -371,6 +397,30 @@ wayland_client::delegate_noop!(State: ZwlrLayerShellV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a sway session (layer shell and output names, as KWin has):
+    /// `cargo test -p laqta-platform-linux -- --ignored a_monitor_plugged_in`.
+    #[test]
+    #[ignore = "needs a running sway"]
+    fn a_monitor_plugged_in_while_the_disc_runs_can_show_it() {
+        let swaymsg = |command: &str| {
+            let done = std::process::Command::new("swaymsg").arg(command).status().expect("swaymsg");
+            assert!(done.success(), "swaymsg {command}");
+        };
+        let names = |disc: &Disc| disc.state.outputs.iter().filter_map(|o| o.name.clone()).collect::<Vec<_>>();
+        let mut disc = Disc::open().expect("the disc opens");
+        let before = names(&disc);
+        swaymsg("create_output");
+        // The new output's global, then its name.
+        disc.sync().expect("sync");
+        disc.sync().expect("sync");
+        let added = names(&disc).into_iter().find(|name| !before.contains(name)).expect("the new monitor is known");
+        disc.show(&added, 20, 20).expect("shown");
+        assert!(disc.shown.as_ref().is_some_and(|shown| disc.state.output(&added).as_ref() == Some(&shown.output)));
+        swaymsg(&format!("output {added} unplug"));
+        disc.sync().expect("sync");
+        assert_eq!(names(&disc), before, "the unplugged monitor is gone");
+    }
 
     fn at(pixels: &[u8], side: u32, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * side + x) * 4) as usize;
