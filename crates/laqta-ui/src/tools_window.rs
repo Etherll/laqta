@@ -205,7 +205,7 @@ fn spec(kind: ToolKind) -> Spec {
             &[("Window title contains", "")],
             &["Borderless", "Restore border"],
             Some("Apply"),
-            "X11 and Windows; Wayland compositors don't allow it.",
+            "X11, Windows and sway; other Wayland compositors don't allow it.",
         ),
         ToolKind::MonitorTest => s(
             Pick::Nothing,

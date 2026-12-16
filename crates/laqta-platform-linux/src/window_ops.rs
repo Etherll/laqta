@@ -1,6 +1,6 @@
 //! Window tools on X11: borderless through `_MOTIF_WM_HINTS`, top-most through a
 //! `_NET_WM_STATE` client message to the root window, and the inspector's properties. Wayland has
-//! no client-side window control, so every call there is `Unsupported`.
+//! no client-side window control, so there only sway, through its IPC, has them.
 
 use laqta_domain::region::HoverTarget;
 use laqta_ports::{PortError, WindowOps};
@@ -10,6 +10,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::session::Session;
+use crate::wayland::window_ops_sway::SwayWindowOps;
 use crate::x11::fail;
 use crate::x11::windows::parse_wm_class;
 
@@ -27,16 +28,23 @@ const LONG_LEN: u32 = 1 << 20;
 #[derive(Debug)]
 pub struct LinuxWindowOps {
     session: Session,
+    /// Set in a Wayland session where sway exports its IPC socket.
+    sway: Option<SwayWindowOps>,
 }
 
 impl LinuxWindowOps {
     pub fn new(session: Session) -> Self {
-        Self { session }
+        let sway =
+            (session == Session::Wayland && std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty())).then(SwayWindowOps::default);
+        Self { session, sway }
     }
 }
 
 impl WindowOps for LinuxWindowOps {
     fn set_borderless(&self, window: &HoverTarget, borderless: bool) -> Result<(), PortError> {
+        if let Some(sway) = &self.sway {
+            return sway.set_borderless(sway_con(window)?, borderless);
+        }
         let win = x11_window(self.session, window)?;
         let link = Link::open()?;
         let decorations = if borderless { 0 } else { 1 };
@@ -46,6 +54,9 @@ impl WindowOps for LinuxWindowOps {
     }
 
     fn set_topmost(&self, window: &HoverTarget, topmost: bool) -> Result<(), PortError> {
+        if self.sway.is_some() {
+            return Err(PortError::Unsupported("sway has no always-on-top".into()));
+        }
         let win = x11_window(self.session, window)?;
         let link = Link::open()?;
         let event = ClientMessageEvent::new(32, win, link.net_wm_state, state_message(topmost, link.above));
@@ -55,6 +66,9 @@ impl WindowOps for LinuxWindowOps {
     }
 
     fn inspect(&self, window: &HoverTarget) -> Result<Vec<(String, String)>, PortError> {
+        if let Some(sway) = &self.sway {
+            return sway.inspect(sway_con(window)?);
+        }
         let win = x11_window(self.session, window)?;
         let link = Link::open()?;
         let (instance, class) = parse_wm_class(&link.bytes(win, AtomEnum::WM_CLASS, AtomEnum::ANY)?.unwrap_or_default());
@@ -81,12 +95,20 @@ impl WindowOps for LinuxWindowOps {
 /// under XWayland. A zero or out-of-range handle names no window.
 fn x11_window(session: Session, target: &HoverTarget) -> Result<Window, PortError> {
     if session != Session::X11 {
-        return Err(PortError::Unsupported("window tools need an X11 session".into()));
+        return Err(PortError::Unsupported("window tools need an X11 session or sway".into()));
     }
     u32::try_from(target.handle)
         .ok()
         .filter(|id| *id != 0)
         .ok_or_else(|| PortError::Failed(format!("not an X11 window id: {}", target.handle)))
+}
+
+/// The sway container a hover target names.
+fn sway_con(target: &HoverTarget) -> Result<i64, PortError> {
+    i64::try_from(target.handle)
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| PortError::Failed(format!("not a sway container id: {}", target.handle)))
 }
 
 /// The `_MOTIF_WM_HINTS` value: `flags, functions, decorations, input_mode, status`.

@@ -18,6 +18,7 @@ The overlay, hotkeys and the 120 ms budget all depend on these features.
 | Overlay | `WindowKind::LayerShell` on the Overlay layer, anchored to all edges, with exclusive keyboard focus, where `wlr-layer-shell` exists (wlroots compositors, KWin, Hyprland, niri, COSMIC). When the compositor refuses the layer surface (GNOME), `laqta-ui`'s overlay opens a pop-up window sized to each monitor instead |
 | Hotkeys | GlobalShortcuts portal (KDE, GNOME 48+, Hyprland). Elsewhere, a command forwarded to the running instance over IPC and bound by the user in the compositor's settings. The Shortcuts page shows each shortcut's command (`<launcher> -workflow '<name>'`, where the launcher is the AppImage when Laqta runs from one) with a copy button, and on sway a button that copies the `bindsym` lines for all of them |
 | Hover targets | One compositor's IPC in M1; others on request. GPL-3.0 IPC crates (`hyprland`, `niri-ipc`) are licence-compatible since ADR 022. Elsewhere `HoverSource` returns `Unsupported`, and the overlay offers only free-form selection |
+| Window tools | sway's IPC, on the container id its hover targets carry: borderless is `border none` (the old border comes back), and the inspector reads the window from the tree. sway has no always-on-top. Elsewhere `Unsupported` |
 
 Window kinds on the other platforms:
 - **Windows:** a borderless, topmost pop-up window per monitor.

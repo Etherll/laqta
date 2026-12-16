@@ -7,6 +7,7 @@ pub mod hover_kwin;
 pub mod hover_sway;
 pub mod layout;
 pub mod shortcuts_portal;
+pub mod window_ops_sway;
 
 use laqta_domain::Frame;
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};
