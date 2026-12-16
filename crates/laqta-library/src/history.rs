@@ -216,6 +216,11 @@ impl History {
 
         self.with(|conn| {
             let tx = conn.transaction()?;
+            // A new entry for a path is a file written again (a save that overwrites): an older entry's fingerprint is
+            // of the old pixels, so Lens reads the file anew.
+            if let Some(path) = &path {
+                tx.execute("DELETE FROM history_fingerprints WHERE history_id IN (SELECT id FROM history WHERE path = ?1)", [path])?;
+            }
             tx.execute(
                 "INSERT INTO history (time, kind, file_name, path, url, thumbnail_url, deletion_url, host, width, \
              height, size_bytes, thumbnail_path, short_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",

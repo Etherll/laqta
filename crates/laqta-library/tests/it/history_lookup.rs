@@ -99,6 +99,23 @@ fn a_file_written_again_is_fingerprinted_anew() {
 }
 
 #[test]
+fn a_new_entry_for_a_path_drops_the_old_fingerprint_of_that_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = History::open(&path).unwrap();
+    let port: &dyn HistoryLookup = &db;
+    let old = db.add(&item(date(2026, 11, 1).at(9, 0, 0, 0), HistoryKind::Image, Some("/shots/a.png"))).unwrap();
+    let other = db.add(&item(date(2026, 11, 1).at(10, 0, 0, 0), HistoryKind::Image, Some("/shots/b.png"))).unwrap();
+    port.set_fingerprint(old, Path::new("/shots/a.png"), 7).unwrap();
+    port.set_fingerprint(other, Path::new("/shots/b.png"), 9).unwrap();
+
+    db.add(&item(date(2026, 11, 2).at(9, 0, 0, 0), HistoryKind::Image, Some("/shots/a.png"))).unwrap();
+
+    assert_eq!(fingerprint_rows(&path, old), 0, "the file was written again");
+    assert_eq!(fingerprint_rows(&path, other), 1);
+}
+
+#[test]
 fn a_version_2_database_upgrades_with_its_rows_intact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.db");
