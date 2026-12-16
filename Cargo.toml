@@ -113,6 +113,9 @@ arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 windows = "0.62.2"
 x11rb = { version = "0.14.0", features = ["shm", "randr", "xfixes", "xtest", "allow-unsafe-code"] }
 libwayshot = "0.10.0"
+# The versions libwayshot uses; the virtual pointer for scrolling capture on wlroots.
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "screenshot", "screencast", "global_shortcuts"] }
 # macOS bindings (ADR 030): pure-Rust, so the adapter type-checks from any host.
 objc2 = "0.6.5"
