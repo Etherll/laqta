@@ -1126,15 +1126,19 @@ mod tests {
 
     #[test]
     fn a_frame_source_that_stops_on_its_own_says_why() {
+        // The frames written: both, or more where a slow timer made the feed repeat one to keep pace.
         let run = |end, stopped: bool| {
             let mut source = Scripted { frames: 2, end };
             let mut out = Vec::new();
             let reason = feed_frames(&mut source, &mut out, &AtomicBool::new(stopped), 1000);
-            (reason, out.len())
+            (reason, out.len() / 4)
         };
-        let failed = run(Err("the screen share stopped (target not found)".into()), false);
-        assert_eq!(failed, (Some("the screen share stopped (target not found)".to_owned()), 8));
-        assert_eq!(run(Ok(()), false), (Some("the screen stream ended".to_owned()), 8));
+        let (failed, written) = run(Err("the screen share stopped (target not found)".into()), false);
+        assert_eq!(failed.as_deref(), Some("the screen share stopped (target not found)"));
+        assert!(written >= 2, "both frames went out before the reason ({written})");
+        let (ended, written) = run(Ok(()), false);
+        assert_eq!(ended.as_deref(), Some("the screen stream ended"));
+        assert!(written >= 2, "both frames went out before the reason ({written})");
         assert_eq!(run(Ok(()), true), (None, 0), "asked to stop: no reason");
     }
 }
