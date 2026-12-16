@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div};
 use gpui_component::input::Input;
 use laqta_domain::Settings;
+use laqta_domain::lens::{LensSettings, SearchEngine, SearchUpload};
 use laqta_domain::settings::{BackgroundProvider, OcrEngine};
 
 use super::SettingsWindow;
@@ -417,6 +418,7 @@ impl SettingsWindow {
             .child(self.background_section(cx))
             .child(self.inpaint_section(cx))
             .child(self.describe_section(cx))
+            .child(self.lens_section(cx))
             .child(self.storage_section(cx))
     }
 
@@ -750,6 +752,92 @@ impl SettingsWindow {
             .child(self.input_row("cloud-2-reset", "Prompt", None::<&str>, Slot::Field, &self.cloud[2], |d| &d.cloud[2], cx))
             .child(widgets::row_with("Connection", result.as_ref().map(|(_, note)| note.clone()), Slot::Hug, test, cx));
         section.child(picks)
+    }
+
+    fn lens_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+        // A hand-edited settings file can hold any number; the steppers work within the allowed ranges.
+        let lens = self.draft.lens.clamped();
+        let engines: Vec<widgets::Choice> = SearchEngine::ALL
+            .into_iter()
+            .map(|engine| {
+                widgets::Choice::new(
+                    engine.label(),
+                    lens.default_engine == engine,
+                    cx.listener(move |this, _, _, cx| this.apply_now(move |s| s.lens.default_engine = engine, cx)),
+                )
+            })
+            .collect();
+        let uploads = [(SearchUpload::Direct, "Straight to the site"), (SearchUpload::ViaDestination, "Through my image host")]
+            .into_iter()
+            .map(|(mode, label)| {
+                widgets::Choice::new(
+                    label,
+                    lens.upload == mode,
+                    cx.listener(move |this, _, _, cx| this.apply_now(move |s| s.lens.upload = mode, cx)),
+                )
+            })
+            .collect();
+        widgets::section("Lens", cx)
+            .child(
+                widgets::muted(
+                    "Lens reads the text, codes and colours of a capture on this computer. An image leaves it only when you press a search button, or with object identification on.",
+                    cx,
+                )
+                .pb(space::S2),
+            )
+            .child(widgets::switch_row(
+                "lens-objects",
+                "Identify objects",
+                Some("Asks the image analyzer above to name and outline the objects. Needs an API key, or a service on this computer."),
+                lens.identify_objects,
+                None,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.apply_now(move |s| s.lens.identify_objects = on, cx);
+                }),
+                cx,
+            ))
+            .child(widgets::row_with("Search with", None::<&str>, Slot::Field, widgets::choice("lens-engine", engines, cx), cx))
+            .child(widgets::row_with(
+                "Similar captures",
+                Some("How alike a capture must be (0 is the same picture, 32 is loose) and how many to show."),
+                Slot::Hug,
+                div()
+                    .flex()
+                    .gap(space::S2)
+                    .child(Self::lens_stepper("lens-distance", "Distance", lens.similar_max_distance as usize, *LensSettings::MAX_DISTANCE.start() as usize, *LensSettings::MAX_DISTANCE.end() as usize, |s, v| s.lens.similar_max_distance = v as u32, cx))
+                    .child(Self::lens_stepper("lens-limit", "Show", lens.similar_limit, *LensSettings::LIMIT.start(), *LensSettings::LIMIT.end(), |s, v| s.lens.similar_limit = v, cx)),
+                cx,
+            ))
+            .child(widgets::row_with(
+                "Send images",
+                Some("Straight to the site covers every engine but TinEye, which always goes through your image host. A site that refuses the image shows an error; Lens doesn't fall back to your image host."),
+                Slot::Field,
+                widgets::choice("lens-upload", uploads, cx),
+                cx,
+            ))
+    }
+
+    /// A stepper for one of Lens's numbers, kept within `min..=max` and saved on each click.
+    fn lens_stepper(
+        id: &'static str,
+        label: &'static str,
+        value: usize,
+        min: usize,
+        max: usize,
+        set: fn(&mut Settings, usize),
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (less, more) = (value.saturating_sub(1).max(min), value.saturating_add(1).min(max));
+        widgets::stepper(
+            id,
+            label,
+            label,
+            value.to_string(),
+            cx.listener(move |this, _, _, cx| this.apply_now(move |s| set(s, less), cx)),
+            cx.listener(move |this, _, _, cx| this.apply_now(move |s| set(s, more), cx)),
+            cx,
+        )
     }
 
     fn test_service(&mut self, cx: &mut Context<Self>) {

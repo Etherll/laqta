@@ -93,4 +93,78 @@ impl ImageAnalyzer for Analyzer {
         };
         Box::pin(async move { client.analyze(image, prompt).await })
     }
+
+    /// Set up on purpose: a model, and either a stored key or a service on this computer. The default address is
+    /// OpenAI's and the client sends images without a key, so the address alone does not count.
+    fn configured(&self) -> bool {
+        let a = self.options.read().map(|o| o.analyzer.clone()).unwrap_or_default();
+        if a.base_url.trim().is_empty() || a.model.trim().is_empty() {
+            return false;
+        }
+        let has_key = self.secrets.get(laqta_cloud::ANALYZER_KEY).ok().flatten().is_some_and(|k| !k.trim().is_empty());
+        has_key || is_loopback(&a.base_url)
+    }
+}
+
+/// Whether `url` names this computer: `localhost`, `127.0.0.1` or `::1`. Read with the parser the request itself uses
+/// (`laqta-http` parses with `url`), so a host this check passes is the host the image goes to. An address with no
+/// scheme is read here as `http`; the request refuses such an address, so nothing is sent to it either way.
+fn is_loopback(url: &str) -> bool {
+    let url = url.trim();
+    let Some(parsed) = url::Url::parse(url).ok().filter(|u| u.has_host()).or_else(|| url::Url::parse(&format!("http://{url}")).ok()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, RwLock};
+
+    use laqta_domain::settings::CloudOptions;
+    use laqta_ports::ImageAnalyzer;
+    use laqta_ports::fakes::{FakeSecretStore, InlineSpawner};
+
+    use super::{Analyzer, is_loopback};
+
+    fn analyzer(base_url: &str, model: &str, key: Option<&str>) -> Analyzer {
+        let mut options = CloudOptions::default();
+        options.analyzer.base_url = base_url.into();
+        options.analyzer.model = model.into();
+        let secrets = FakeSecretStore::default();
+        if let Some(key) = key {
+            laqta_ports::SecretStore::set(&secrets, laqta_cloud::ANALYZER_KEY, key).expect("the fake store keeps it");
+        }
+        Analyzer { options: Arc::new(RwLock::new(options)), secrets: Arc::new(secrets), spawner: Arc::new(InlineSpawner::default()) }
+    }
+
+    #[test]
+    fn images_go_out_only_to_a_keyed_service_or_this_computer() {
+        let defaults = CloudOptions::default().analyzer;
+        assert!(!analyzer(&defaults.base_url, &defaults.model, None).configured(), "the default OpenAI address with no key");
+        assert!(!analyzer(&defaults.base_url, &defaults.model, Some("   ")).configured(), "a blank key is no key");
+        assert!(analyzer(&defaults.base_url, &defaults.model, Some("sk-1")).configured());
+        assert!(!analyzer(&defaults.base_url, "", Some("sk-1")).configured(), "no model");
+        assert!(!analyzer("", "llava", Some("sk-1")).configured(), "no address");
+        assert!(analyzer("http://localhost:11434/v1", "llava", None).configured(), "a local service needs no key");
+    }
+
+    #[test]
+    fn only_this_computer_counts_as_loopback() {
+        assert!(is_loopback("http://localhost:11434/v1"));
+        assert!(is_loopback("http://127.0.0.1:1234/v1"));
+        assert!(is_loopback("http://[::1]:8080/v1"));
+        assert!(is_loopback("LOCALHOST"));
+        assert!(!is_loopback("https://api.openai.com/v1"));
+        assert!(!is_loopback("https://localhost.example.com/v1"));
+        assert!(!is_loopback("http://user@evil.test/localhost"));
+        // The request's own parser reads a backslash as a slash: the host here is evil.test.
+        assert!(!is_loopback("http://evil.test\\@localhost/v1"));
+        assert!(!is_loopback(""));
+    }
 }

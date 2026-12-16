@@ -11,11 +11,8 @@ use futures_lite::future::block_on;
 use laqta_app::{App, Dispatched, Ports};
 use laqta_domain::{Action, Bitmap, ImageFormat, PixelFormat, Settings};
 use laqta_imaging::{Codecs, EncodeOptions};
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeEditorHost, FakeHoverSource, FakeNotifier, FakeOverlay, FakePrompt, FakeScreen,
-    FakeShell, FakeToolHost, FakeUploaders, InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, HostInfo, PortError, TaskId, ToolWindow};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakePrompt, FakeToolHost, InlineSpawner};
+use laqta_ports::{AppError, PortError, TaskId, ToolWindow};
 use tempfile::TempDir;
 
 struct H {
@@ -31,33 +28,8 @@ fn harness(dir: &Path) -> H {
     let prompt = Arc::new(FakePrompt::default());
     let tools = Arc::new(FakeToolHost::default());
     let spawner = Arc::new(InlineSpawner::default());
-    let ports = Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: clipboard.clone(),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner: spawner.clone(),
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: tools.clone(),
-        prompt: prompt.clone(),
-        editor: Arc::new(FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: Codecs::builtin(),
-    };
+    let ports =
+        Ports { clipboard: clipboard.clone(), spawner: spawner.clone(), tools: tools.clone(), prompt: prompt.clone(), ..Ports::fakes() };
     let settings = Settings { screenshots_dir: dir.to_path_buf(), ..Settings::default_for(dir.to_path_buf()) };
     H { app: App::new(ports, settings), clipboard, prompt, tools, spawner }
 }

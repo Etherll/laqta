@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::Duration;
 
 use laqta_domain::history::{HistoryItem, HistoryKind, HistoryQuery, HistoryStats, NewHistoryItem, kind_for_path};
-use laqta_ports::{Clock, HistoryEdit, PortError, Spawner, TaskEvent, TaskId};
+use laqta_ports::{Clock, HistoryEdit, HistoryLookup, PortError, SimilarEntry, Spawner, TaskEvent, TaskId};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 
 use crate::LibraryError;
 
 /// `MIGRATIONS[i]` moves `PRAGMA user_version` from `i` to `i + 1`. Never edit a shipped entry.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
 CREATE TABLE history (
     id             INTEGER PRIMARY KEY,
@@ -58,6 +58,12 @@ END;
 ",
     "
 ALTER TABLE history ADD COLUMN short_url TEXT;
+",
+    "
+CREATE TABLE history_fingerprints (
+    history_id INTEGER PRIMARY KEY REFERENCES history (id) ON DELETE CASCADE,
+    phash      INTEGER NOT NULL
+);
 ",
 ];
 
@@ -210,6 +216,11 @@ impl History {
 
         self.with(|conn| {
             let tx = conn.transaction()?;
+            // A new entry for a path is a file written again (a save that overwrites): an older entry's fingerprint is
+            // of the old pixels, so Lens reads the file anew.
+            if let Some(path) = &path {
+                tx.execute("DELETE FROM history_fingerprints WHERE history_id IN (SELECT id FROM history WHERE path = ?1)", [path])?;
+            }
             tx.execute(
                 "INSERT INTO history (time, kind, file_name, path, url, thumbnail_url, deletion_url, host, width, \
              height, size_bytes, thumbnail_path, short_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -301,10 +312,15 @@ impl History {
         })
     }
 
-    /// Deletes an entry and its tags. An unknown id is not an error.
+    /// Deletes an entry with its tags and fingerprint. An unknown id is not an error.
     pub fn delete(&self, id: i64) -> Result<(), LibraryError> {
         self.with(|conn| {
-            conn.execute("DELETE FROM history WHERE id = ?1", [id])?;
+            // Explicit, so a delete never depends on the connection's `foreign_keys` setting; `trim` leans on the
+            // cascade, which `configure` turns on for every connection.
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM history_fingerprints WHERE history_id = ?1", [id])?;
+            tx.execute("DELETE FROM history WHERE id = ?1", [id])?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -408,6 +424,73 @@ impl History {
         })?;
         Ok(deleted as u64)
     }
+
+    /// Image entries that have a file and no fingerprint yet, newest first, at most `limit`.
+    pub fn unfingerprinted(&self, limit: usize) -> Result<Vec<(i64, PathBuf)>, LibraryError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT h.id, h.path FROM history AS h \
+                 WHERE h.kind = ?1 AND h.path IS NOT NULL AND h.path <> '' \
+                 AND NOT EXISTS (SELECT 1 FROM history_fingerprints AS f WHERE f.history_id = h.id) \
+                 ORDER BY h.time DESC, h.id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![kind_text(HistoryKind::Image), limit], |row| {
+                Ok((row.get::<_, i64>(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+            })?;
+            let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(items)
+        })
+    }
+
+    /// Stores the perceptual fingerprint of entry `id`, worked out from the file at `path`, replacing any earlier one. An
+    /// unknown id is not an error, and nothing is stored when the entry no longer names `path`: SQLite reuses the id of
+    /// a deleted newest entry, and the new entry must not take the old file's fingerprint.
+    pub fn set_fingerprint(&self, id: i64, path: &Path, phash: u64) -> Result<(), LibraryError> {
+        self.with(|conn| {
+            // The 64 bits are stored as the signed integer with the same pattern; `similar` reads them back.
+            conn.execute(
+                "INSERT OR REPLACE INTO history_fingerprints (history_id, phash) SELECT id, ?2 FROM history WHERE id = ?1 AND path = ?3",
+                rusqlite::params![id, phash as i64, path.to_string_lossy()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drops the fingerprint of every entry that names `path`, whose file was written again, so the next Lens reads it.
+    pub fn forget_fingerprint(&self, path: &Path) -> Result<(), LibraryError> {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM history_fingerprints WHERE history_id IN (SELECT id FROM history WHERE path = ?1)",
+                [path.to_string_lossy()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Fingerprinted entries within `max_distance` bits of `phash`: nearest first, then newest first, at most `limit`.
+    pub fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, LibraryError> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT h.id, h.path, f.phash FROM history_fingerprints AS f \
+                 JOIN history AS h ON h.id = f.history_id \
+                 WHERE h.path IS NOT NULL ORDER BY h.time DESC, h.id DESC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)))?;
+            let mut found = Vec::new();
+            for row in rows {
+                let (id, path, stored) = row?;
+                let distance = (phash ^ (stored as u64)).count_ones();
+                if distance <= max_distance {
+                    found.push(SimilarEntry { id, path: PathBuf::from(path), distance });
+                }
+            }
+            // A stable sort keeps the newest-first order within each distance.
+            found.sort_by_key(|entry| entry.distance);
+            found.truncate(limit);
+            Ok(found)
+        })
+    }
 }
 
 /// The port the application edits history through (`laqta-ports`). Both calls are the inherent ones above.
@@ -418,6 +501,25 @@ impl HistoryEdit for History {
 
     fn delete(&self, id: i64) -> Result<(), PortError> {
         History::delete(self, id).map_err(|error| PortError::Failed(error.to_string()))
+    }
+}
+
+/// The lookups Lens makes for similar captures (`laqta-ports`). Each is the inherent call above.
+impl HistoryLookup for History {
+    fn unfingerprinted(&self, limit: usize) -> Result<Vec<(i64, PathBuf)>, PortError> {
+        History::unfingerprinted(self, limit).map_err(|error| PortError::Failed(error.to_string()))
+    }
+
+    fn set_fingerprint(&self, id: i64, path: &Path, phash: u64) -> Result<(), PortError> {
+        History::set_fingerprint(self, id, path, phash).map_err(|error| PortError::Failed(error.to_string()))
+    }
+
+    fn forget_fingerprint(&self, path: &Path) -> Result<(), PortError> {
+        History::forget_fingerprint(self, path).map_err(|error| PortError::Failed(error.to_string()))
+    }
+
+    fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, PortError> {
+        History::similar(self, phash, max_distance, limit).map_err(|error| PortError::Failed(error.to_string()))
     }
 }
 

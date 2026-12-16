@@ -7,15 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
-use laqta_domain::region::{Button, HoverTarget, KeyMods, RegionCommand, RegionInput, RegionKey, TextCommand};
+use laqta_domain::region::{Button, KeyMods, RegionCommand, RegionInput, RegionKey, TextCommand};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
 use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeAnalyzer, FakeBackgroundRemover, FakeClipboard, FakeHoverSource, FakeNotifier, FakeOcr,
-    FakeOverlay, FakeScreen, FakeShell, FakeToolHost, InlineSpawner, ManualClock,
+    ClipboardBehaviour, FakeAnalyzer, FakeBackgroundRemover, FakeClipboard, FakeOcr, FakeOverlay, FakeScreen, FakeToolHost, InlineSpawner,
+    ManualClock,
 };
 use laqta_ports::{
-    AppError, BackgroundRemover, BoxFuture, HostInfo, ImageAnalyzer, Inpainter, Ocr, OcrLine, OcrResult, PortError, TextLayer, ToolHost,
-    ToolWindow,
+    AppError, BackgroundRemover, BoxFuture, ImageAnalyzer, Inpainter, Ocr, OcrLine, OcrResult, PortError, TextLayer, ToolHost, ToolWindow,
 };
 
 /// Fails every call with `error`.
@@ -108,29 +107,15 @@ fn harness_with(failing: Option<Arc<Failing>>) -> H {
     let ports = Ports {
         screen: Arc::new(FakeScreen::new(vec![frame()])),
         clipboard: clipboard.clone(),
-        shell: Arc::new(FakeShell::default()),
         clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 9).at(10, 0, 0, 0))),
         spawner: spawner.clone(),
         overlay: overlay.clone(),
         tools: tools.clone(),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
         ocr: failing.clone().map_or_else(|| ocr.clone() as Arc<dyn Ocr>, |f| f as Arc<dyn Ocr>),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
         background: failing.clone().map_or_else(|| background.clone() as Arc<dyn BackgroundRemover>, |f| f as Arc<dyn BackgroundRemover>),
         analyzer: failing.clone().map_or_else(|| analyzer.clone() as Arc<dyn ImageAnalyzer>, |f| f as Arc<dyn ImageAnalyzer>),
         inpainter: failing.map_or_else(|| inpainter.clone() as Arc<dyn Inpainter>, |f| f as Arc<dyn Inpainter>),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::<HoverTarget>::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let dir = std::env::temp_dir();
     let app = App::new(ports, Settings::default_for(dir));
@@ -518,4 +503,26 @@ fn a_windowed_tool_opens_on_a_given_file() {
     assert_eq!(dispatch_file(&h, Action::Metadata, &path).unwrap(), Dispatched::Done);
 
     assert_eq!(h.tools.opened.lock().unwrap().as_slice(), &[ToolWindow::Tool(laqta_ports::ToolKind::Metadata, vec![path])]);
+}
+
+/// Lens on a region: the area dragged on the overlay opens the Lens window, with no file behind it.
+#[test]
+fn the_lens_route_opens_the_lens_window_on_the_area_picked() {
+    let h = harness();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let ended = pool.install(|| {
+        block_on(async {
+            let mut fut = h.app.dispatch(Action::Lens, None);
+            while !h.overlay.is_open() {
+                assert!(poll_once(&mut fut).await.is_none());
+            }
+            h.overlay.send(RegionInput::PointerDown { x: 0, y: 0, button: Button::Left });
+            h.overlay.send(RegionInput::PointerMove { x: 7, y: 3 });
+            h.overlay.send(RegionInput::PointerUp { x: 7, y: 3, button: Button::Left });
+            h.overlay.send(RegionInput::Key { key: RegionKey::Enter, mods: KeyMods::default() });
+            fut.await
+        })
+    });
+    assert!(matches!(ended, Ok(Dispatched::Done)), "{ended:?}");
+    assert_eq!(h.tools.lens.lock().unwrap().as_slice(), [(8, 4, None)]);
 }

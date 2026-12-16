@@ -9,6 +9,7 @@ mod effects;
 mod files;
 mod history;
 mod images;
+pub mod lens;
 mod recording;
 mod region;
 mod scrolling;

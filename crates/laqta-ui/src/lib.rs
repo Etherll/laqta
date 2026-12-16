@@ -21,6 +21,7 @@ mod effects_window;
 mod flash;
 mod gpu_image;
 mod history_window;
+mod lens_window;
 mod main_window;
 mod mark_chrome;
 mod overlay;

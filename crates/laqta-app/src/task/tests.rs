@@ -11,12 +11,8 @@ use async_broadcast::Receiver;
 use futures_lite::future::{block_on, poll_once, yield_now};
 use laqta_domain::workflow::AfterCaptureTasks;
 use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
-use laqta_imaging::Codecs;
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeHoverSource, FakeNotifier, FakeOverlay, FakeScreen, FakeShell, InlineSpawner,
-    ManualClock,
-};
-use laqta_ports::{AppError, BoxFuture, HostInfo, Spawner, TaskEvent, TaskId};
+use laqta_ports::fakes::{FakeScreen, InlineSpawner};
+use laqta_ports::{AppError, BoxFuture, Spawner, TaskEvent, TaskId};
 use tempfile::TempDir;
 
 use super::{CaptureImage, CaptureInfo, Task, TaskJob, UploadSource};
@@ -45,33 +41,7 @@ fn two_frames() -> Vec<Frame> {
 }
 
 fn ports(spawner: Arc<dyn Spawner>) -> Arc<Ports> {
-    Arc::new(Ports {
-        screen: Arc::new(FakeScreen::new(two_frames())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner,
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(laqta_ports::fakes::FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: Codecs::builtin(),
-    })
+    Arc::new(Ports { screen: Arc::new(FakeScreen::new(two_frames())), spawner, ..Ports::fakes() })
 }
 
 /// A Task whose events are read through the returned receiver.

@@ -10,11 +10,8 @@ use std::time::Duration;
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeFileWatcher, FakeHoverSource, FakeNotifier, FakeOverlay, FakeScreen, FakeShell,
-    FakeToolHost, FakeUploaders, InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, BoxFuture, Clock, HostInfo, PortError};
+use laqta_ports::fakes::{FakeNotifier, FakeOverlay, FakeScreen, InlineSpawner, ManualClock};
+use laqta_ports::{AppError, BoxFuture, Clock, PortError};
 use tempfile::TempDir;
 
 /// A manual clock that can dispatch a stop during its `stop_on.0`th wait, the wait after a run.
@@ -87,30 +84,11 @@ fn harness(dir: &Path, screen: FakeScreen, edit: impl FnOnce(&mut Settings)) -> 
     let overlay = Arc::new(FakeOverlay::default());
     let ports = Ports {
         screen: screen.clone(),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
         clock: clock.clone(),
         spawner: spawner.clone(),
         overlay: overlay.clone(),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
         notifier: notifier.clone(),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let mut settings = Settings { screenshots_dir: dir.to_path_buf(), ..Settings::default_for(dir.to_path_buf()) };
     edit(&mut settings);

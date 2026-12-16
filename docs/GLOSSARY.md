@@ -38,6 +38,8 @@ adapter, leverage, locality) follow the deep-module design vocabulary and are no
 | **Media port** | The port that records a ScreenStream to a file and transcodes files. Its first adapter is FFmpeg |
 | **Editor engine** | The module behind every annotation surface: document, tools, undo, effect cache and rendering. The image editor window and the region overlay both host it |
 | **AI use cases** | `App::recognize_text`, `remove_background`, `erase` and `analyze`: one port call each, with the error mapped to `AppError`. The editors and the library call them instead of the ports |
+| **Lens** | One image and what Laqta can tell about it: text and entities, codes, palette, similar captures from history, objects and reverse image search. The Lens window shows the answers; `App::lens` makes them, one `LensUpdate` at a time (ADR 035) |
+| **Fingerprint** | A perceptual hash of an image (`phash` in `laqta-imaging`). Images that look alike have hashes a few bits apart. Lens stores one per history image to find similar captures |
 | **Chrome description** | What the Editor engine reports for the UI to paint around the image: handles, selection outline, active tool, toolbar state (`Chrome` in code). Unrelated to the `chrome` module in `laqta-ui`, which draws the window titlebar |
 | **Destination** | Anywhere a Task can upload to: an image, text or file host. URL shorteners and sharing services are `Shortener` and `Sharer` |
 | **Upload module** | The module that implements every Destination, Shortener and Sharer, including the custom-uploader engine |

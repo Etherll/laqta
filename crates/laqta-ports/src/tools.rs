@@ -2,6 +2,7 @@
 
 use laqta_domain::Bitmap;
 use laqta_domain::geometry::PhysRect;
+use laqta_domain::lens::SearchEngine;
 use laqta_domain::region::HoverTarget;
 
 use crate::{BoxFuture, PortError};
@@ -71,6 +72,30 @@ pub trait BackgroundRemover: Send + Sync {
 pub trait ImageAnalyzer: Send + Sync {
     /// The model's answer to `prompt` about `image`.
     fn analyze(&self, image: Bitmap, prompt: String) -> BoxFuture<'_, Result<String, PortError>>;
+
+    /// Whether `analyze` may send images now: the model is set and the endpoint has a stored key or is
+    /// local. Lens identifies objects only when this is true, so no pixels leave the machine unkeyed. False unless an
+    /// adapter says otherwise: an adapter that forgets it never sends.
+    fn configured(&self) -> bool {
+        false
+    }
+}
+
+/// Reverse image search with a direct upload: `laqta-upload`'s `VisualSearcher`, for the engines that take
+/// one. An engine without one answers `Unsupported`, and the application uploads through the user's image host.
+pub trait VisualSearch: Send + Sync {
+    /// The way to the result page of the PNG on `engine`.
+    fn search(&self, engine: SearchEngine, png: Vec<u8>) -> BoxFuture<'_, Result<SearchPage, PortError>>;
+}
+
+/// How the browser reaches a reverse search's result page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchPage {
+    /// A result page any browser can open: the image was uploaded already.
+    Url(String),
+    /// An HTML page that uploads the image from the browser when opened. Google Lens and Bing tie their result page
+    /// to the session that uploaded (a cookie), so the upload has to come from the user's own browser (ADR 035).
+    Form(String),
 }
 
 /// Inpainting for the photo editor: the `lama` family in `laqta-ml`.

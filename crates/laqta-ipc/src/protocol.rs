@@ -71,6 +71,7 @@ pub fn action_name(action: Action) -> &'static str {
         Action::GifMaker => "gif-maker",
         Action::GifTrimmer => "gif-trimmer",
         Action::AnalyzeImage => "analyze-image",
+        Action::Lens => "lens",
         Action::RemoveBackground => "remove-background",
         Action::Ocr => "ocr",
         Action::QrCode => "qr-code",

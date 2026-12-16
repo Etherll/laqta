@@ -10,5 +10,6 @@ pub mod sharers;
 pub mod sxcu;
 pub mod sxcu_destination;
 pub mod uploaders;
+pub mod visual_search;
 
 pub use remote::remote_storages;

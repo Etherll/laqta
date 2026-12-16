@@ -11,12 +11,7 @@ use futures_lite::FutureExt;
 use futures_lite::future::block_on;
 use laqta_app::{App, Ports};
 use laqta_domain::{Action, Settings};
-use laqta_imaging::Codecs;
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeEditorHost, FakeHoverSource, FakeNotifier, FakeOcr, FakeOverlay, FakePrompt,
-    FakeScreen, FakeScreenStream, FakeShell, FakeToolHost, FakeUploaders, FakeWindowOps, InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, HostInfo, PointerHighlighter, PortError};
+use laqta_ports::{AppError, PointerHighlighter, PortError};
 
 #[derive(Debug)]
 struct PanickingHighlighter;
@@ -31,33 +26,7 @@ impl PointerHighlighter for PanickingHighlighter {
 }
 
 fn ports() -> Ports {
-    Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner: Arc::new(InlineSpawner::default()),
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(FakePrompt::default()),
-        editor: Arc::new(FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(FakeScreenStream::default()),
-        ocr: Arc::new(FakeOcr::default()),
-        window_ops: Arc::new(FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(PanickingHighlighter),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: Codecs::builtin(),
-    }
+    Ports { highlighter: Arc::new(PanickingHighlighter), ..Ports::fakes() }
 }
 
 #[test]

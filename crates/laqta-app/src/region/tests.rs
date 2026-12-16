@@ -15,12 +15,8 @@ use laqta_domain::region::{
     TextCommand,
 };
 use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
-use laqta_imaging::Codecs;
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeHoverSource, FakeNotifier, FakeOverlay, FakeScreen, FakeShell, InlineSpawner,
-    ManualClock,
-};
-use laqta_ports::{AppError, BoxFuture, HostInfo, HoverSource, Ocr, OcrLine, OcrResult, PortError, RegionView, TextLayer};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeHoverSource, FakeOverlay, InlineSpawner};
+use laqta_ports::{AppError, BoxFuture, HoverSource, Ocr, OcrLine, OcrResult, PortError, RegionView, TextLayer};
 
 use super::{Selection, crop_frames, pick, pick_color, pick_to_record, pixel_at, pixel_in_frames, read_text, select, view};
 use crate::dispatcher::Ports;
@@ -74,33 +70,7 @@ fn options() -> RegionCaptureOptions {
 }
 
 fn test_ports(overlay: Arc<FakeOverlay>, hover: Arc<dyn HoverSource>) -> Ports {
-    Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner: Arc::new(InlineSpawner::default()),
-        overlay,
-        tools: Arc::new(laqta_ports::fakes::FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
-        hover,
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: Codecs::builtin(),
-    }
+    Ports { overlay, hover, ..Ports::fakes() }
 }
 
 /// Polls the session once. Returns its result if it finished.

@@ -13,10 +13,7 @@ use laqta_domain::region::{HoverTarget, TargetKind};
 use laqta_domain::workflow::AfterCaptureTasks;
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
 use laqta_ports::TaskEvent;
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeEditorHost, FakeHoverSource, FakeNotifier, FakeOverlay, FakePrompt, FakeScreen,
-    FakeShell, FakeUploaders, InlineSpawner, ManualClock,
-};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeEditorHost, FakeHoverSource, FakeScreen, FakeShell, InlineSpawner};
 use tempfile::TempDir;
 
 fn in_compute_pool<R: Send>(body: impl FnOnce() -> R + Send) -> R {
@@ -58,28 +55,10 @@ fn rig_with(dir: &Path, flags: AfterCaptureTasks, targets: Vec<HoverTarget>, twe
         screen: Arc::new(FakeScreen::new(vec![frame(0), frame(4)])),
         clipboard: clipboard.clone(),
         shell: shell.clone(),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
         spawner: spawner.clone(),
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(laqta_ports::fakes::FakeToolHost::default()),
-        prompt: Arc::new(FakePrompt::default()),
         editor: editor.clone(),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
         hover: Arc::new(FakeHoverSource::new(targets)),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: laqta_ports::HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let mut settings = Settings { screenshots_dir: dir.to_path_buf(), ..Settings::default_for(dir.to_path_buf()) };
     settings.defaults.after_capture = flags;

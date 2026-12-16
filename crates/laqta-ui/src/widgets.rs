@@ -449,6 +449,36 @@ pub(crate) fn pill_with(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Stateful<Div> {
+    pill_inner(id, None, label, kind, small, enabled, on_click, cx)
+}
+
+/// A [`pill_with`] with an icon or a spinner before its label. The lead takes the label's colour
+/// unless it sets its own.
+#[allow(clippy::too_many_arguments)] // pill_with's arguments, plus the lead
+pub(crate) fn pill_lead(
+    id: impl Into<ElementId>,
+    lead: impl IntoElement,
+    label: impl Into<SharedString>,
+    kind: Pill,
+    small: bool,
+    enabled: Enabled,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    pill_inner(id, Some(lead.into_any_element()), label, kind, small, enabled, on_click, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_inner(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    kind: Pill,
+    small: bool,
+    enabled: Enabled,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
     let t = cx.theme();
     let x = theme::extra(cx);
     let (bg, fg, hover) = match kind {
@@ -477,6 +507,7 @@ pub(crate) fn pill_with(
         .text_size(if small { text::SMALL } else { text::LABEL })
         .font_weight(FontWeight::MEDIUM)
         .when(enabled.is_ok(), move |d| d.hover(move |s| s.bg(hover)))
+        .children(lead)
         .child(label.into());
     clickable_if(el, enabled, on_click, cx)
 }

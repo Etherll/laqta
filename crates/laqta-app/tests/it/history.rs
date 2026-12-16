@@ -8,40 +8,11 @@ use std::sync::Arc;
 use futures_lite::future::block_on;
 use laqta_app::{App, Ports};
 use laqta_domain::Settings;
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeHistoryEdit, FakeHoverSource, FakeNotifier, FakeOverlay, FakeScreen, FakeShell,
-    FakeToolHost, FakeUploaders, InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, HostInfo, PortError};
+use laqta_ports::fakes::{FakeHistoryEdit, InlineSpawner};
+use laqta_ports::{AppError, PortError};
 
 fn app(spawner: Arc<InlineSpawner>) -> Arc<App> {
-    let ports = Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
-        clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
-        spawner,
-        overlay: Arc::new(FakeOverlay::default()),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(FakeNotifier::default()),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
-    };
+    let ports = Ports { spawner, ..Ports::fakes() };
     App::new(ports, Settings::default_for(std::env::temp_dir()))
 }
 

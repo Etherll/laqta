@@ -45,6 +45,11 @@ pub(crate) enum UiCommand {
     },
     /// A colour picked from the screen.
     ShowColor(laqta_domain::color::Rgba),
+    /// Lens on an image, and the file it came from.
+    ShowLens {
+        image: Bitmap,
+        source: Option<std::path::PathBuf>,
+    },
     Edit {
         image: laqta_domain::Bitmap,
         reply: futures_channel::oneshot::Sender<Result<laqta_domain::Bitmap, PortError>>,
@@ -304,6 +309,9 @@ impl ToolHost for UiHandle {
     }
     fn show_ocr(&self, image: Bitmap, result: laqta_ports::OcrResult) -> Result<(), PortError> {
         self.send(UiCommand::ShowOcr { image, text: result.text() })
+    }
+    fn show_lens(&self, image: Bitmap, source: Option<std::path::PathBuf>) -> Result<(), PortError> {
+        self.send(UiCommand::ShowLens { image, source })
     }
 }
 
@@ -843,6 +851,7 @@ fn handle(cmd: UiCommand, cx: &mut App) {
         UiCommand::Open(ToolWindow::Tool(laqta_ports::ToolKind::ColorPicker, _)) => crate::color_window::open(None, cx),
         UiCommand::Open(ToolWindow::Tool(kind, files)) => crate::tools_window::open(kind, files, cx),
         UiCommand::ShowColor(color) => crate::color_window::open(Some(color), cx),
+        UiCommand::ShowLens { image, source } => crate::lens_window::open(image, source, cx),
         UiCommand::Pin(image) => crate::pin_window::pin(image, cx),
         UiCommand::PhotoEditor(image) => crate::photo_window::open(Some(image), None, cx),
         UiCommand::Open(ToolWindow::PhotoEditor(path)) => crate::photo_window::open(None, path, cx),

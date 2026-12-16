@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod editor;
+mod lens;
 mod overlay;
 mod permissions;
 mod polish;
@@ -19,7 +20,7 @@ use futures_channel::oneshot;
 use gpui::{AppContext as _, TestAppContext};
 use laqta_app::{App, Ports};
 use laqta_domain::Settings;
-use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeScreen, FakeShell, InlineSpawner, ManualClock};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeShell, InlineSpawner, ManualClock};
 use laqta_ports::{BoxFuture, PortError, Spawner};
 
 use crate::presenters::task_list::TaskList;
@@ -160,33 +161,7 @@ pub(crate) fn services_with_clipboard(spawner: QueuedSpawner, dir: &Path, clipbo
     let spawner: Arc<dyn Spawner> = Arc::new(spawner);
     let shell = Arc::new(FakeShell::default());
     let clock = Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 9).at(12, 0, 0, 0)));
-    let ports = Ports {
-        screen: Arc::new(FakeScreen::new(Vec::new())),
-        clipboard,
-        shell: shell.clone(),
-        clock: clock.clone(),
-        spawner: spawner.clone(),
-        overlay: Arc::new(laqta_ports::fakes::FakeOverlay::default()),
-        tools: Arc::new(laqta_ports::fakes::FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
-        input: Arc::new(laqta_ports::fakes::FakeInputSynth::default()),
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
-        hover: Arc::new(laqta_ports::fakes::FakeHoverSource::new(Vec::new())),
-        notifier: Arc::new(laqta_ports::fakes::FakeNotifier::default()),
-        rng: Arc::new(laqta_ports::fakes::CountingRng::default()),
-        host: laqta_ports::HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
-    };
+    let ports = Ports { clipboard, shell: shell.clone(), clock: clock.clone(), spawner: spawner.clone(), ..Ports::fakes() };
     let settings = Settings::default_for(dir.to_path_buf());
     UiServices {
         hotkey_report: Arc::new(crate::runtime::HotkeyReport::default),

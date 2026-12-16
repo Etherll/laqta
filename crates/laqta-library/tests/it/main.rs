@@ -4,6 +4,7 @@ mod archive;
 mod audit_integration;
 mod audit_upload;
 mod history;
+mod history_lookup;
 mod legacy;
 mod paths;
 mod record_task_events;

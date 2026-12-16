@@ -1146,6 +1146,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         )),
         watcher: Arc::new(laqta_library::NotifyWatcher::default()),
         uploaders: uploaders.clone(),
+        visual_search: Arc::new(laqta_upload::visual_search::VisualSearcher::new(Default::default())),
         hover: platform.hover,
         notifier: notifier.clone(),
         rng,
@@ -1201,6 +1202,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     if let Some(h) = &history {
         h.release_when_idle(clock.clone(), spawner.clone());
         app.attach_history(h.clone());
+        app.attach_history_lookup(h.clone());
         let settings = app.clone();
         spawner.spawn(Box::pin(laqta_library::record_task_events(h.clone(), app.events(), clock.clone(), move || {
             settings.settings().history.max_items

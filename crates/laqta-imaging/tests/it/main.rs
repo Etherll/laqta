@@ -9,5 +9,6 @@ mod effects_filter_x3;
 mod effects_filter_x4;
 mod effects_x1;
 mod layout_real;
+mod lens;
 mod stitch;
 mod tools;

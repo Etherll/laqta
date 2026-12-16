@@ -227,6 +227,7 @@ fn hides_window(action: Action) -> bool {
             | Action::Ocr
             | Action::RemoveBackground
             | Action::AnalyzeImage
+            | Action::Lens
     )
 }
 
@@ -297,6 +298,7 @@ fn sidebar(cx: &App) -> gpui::Stateful<Div> {
         .child(nav("nav-ocr", IconName::ScanLine, "Read text (OCR)", Action::Ocr))
         .child(nav("nav-rembg", IconName::WandSparkles, "Remove background", Action::RemoveBackground))
         .child(nav("nav-analyze", IconName::Eye, "Analyze image", Action::AnalyzeImage))
+        .child(nav("nav-lens", IconName::Search, "Lens", Action::Lens))
         .child(div().flex_1())
         .child(nav("nav-settings", IconName::Settings, "Settings", Action::OpenSettings))
 }
@@ -1027,5 +1029,19 @@ impl Render for MainWindow {
                     .child(sidebar(cx))
                     .child(chrome::sheet(window, cx).flex_1().min_w_0().h_full().flex().child(content)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laqta_domain::Action;
+
+    use super::hides_window;
+
+    #[test]
+    fn lens_hides_the_main_window_like_the_other_region_tools() {
+        assert!(hides_window(Action::Lens));
+        assert!(hides_window(Action::AnalyzeImage));
+        assert!(!hides_window(Action::OpenSettings));
     }
 }

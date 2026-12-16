@@ -12,11 +12,8 @@ use laqta_app::{App, Dispatched, Ports};
 use laqta_domain::capture::ScrollMethod;
 use laqta_domain::region::{Button, KeyMods, RegionInput, RegionKey};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
-use laqta_ports::fakes::{
-    ClipboardBehaviour, CountingRng, FakeClipboard, FakeHoverSource, FakeInputSynth, FakeNotifier, FakeOverlay, FakeShell, FakeToolHost,
-    InlineSpawner, ManualClock,
-};
-use laqta_ports::{AppError, BoxFuture, Clock, HostInfo, InputSynth, PortError, ScreenSource};
+use laqta_ports::fakes::{FakeInputSynth, FakeNotifier, FakeOverlay, InlineSpawner, ManualClock};
+use laqta_ports::{AppError, BoxFuture, Clock, InputSynth, PortError, ScreenSource};
 use tempfile::TempDir;
 
 /// The scrolled region: 10 x 20 pixels at (2, 3).
@@ -161,30 +158,12 @@ fn harness(dir: &Path, page: Arc<Page>, input: Arc<dyn InputSynth>, edit: impl F
     let clock = Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0)));
     let ports = Ports {
         screen: page,
-        clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
-        shell: Arc::new(FakeShell::default()),
         clock: clock.clone(),
         spawner: spawner.clone(),
         overlay: overlay.clone(),
-        tools: Arc::new(FakeToolHost::default()),
-        prompt: Arc::new(laqta_ports::fakes::FakePrompt::default()),
-        editor: Arc::new(laqta_ports::fakes::FakeEditorHost::default()),
-        media: Arc::new(laqta_ports::fakes::FakeMedia::default()),
-        stream: Arc::new(laqta_ports::fakes::FakeScreenStream::default()),
-        ocr: Arc::new(laqta_ports::fakes::FakeOcr::default()),
-        window_ops: Arc::new(laqta_ports::fakes::FakeWindowOps::default()),
         input,
-        highlighter: Arc::new(laqta_ports::fakes::FakeHighlighter::default()),
-        background: Arc::new(laqta_ports::fakes::FakeBackgroundRemover::default()),
-        analyzer: Arc::new(laqta_ports::fakes::FakeAnalyzer::default()),
-        inpainter: Arc::new(laqta_ports::fakes::FakeInpainter),
-        watcher: Arc::new(laqta_ports::fakes::FakeFileWatcher::default()),
-        uploaders: Arc::new(laqta_ports::fakes::FakeUploaders::default()),
-        hover: Arc::new(FakeHoverSource::new(Vec::new())),
         notifier: notifier.clone(),
-        rng: Arc::new(CountingRng::default()),
-        host: HostInfo::default(),
-        codecs: laqta_imaging::Codecs::builtin(),
+        ..Ports::fakes()
     };
     let mut settings = Settings::default_for(dir.to_path_buf());
     settings.screenshots_dir = dir.to_path_buf();

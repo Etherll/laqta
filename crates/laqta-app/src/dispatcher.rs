@@ -51,6 +51,8 @@ pub struct Ports {
     /// Watch folders.
     pub watcher: Arc<dyn laqta_ports::FileWatcher>,
     pub uploaders: Arc<dyn laqta_ports::Uploaders>,
+    /// The visual search engines the Lens window sends an image to.
+    pub visual_search: Arc<dyn laqta_ports::VisualSearch>,
     pub hover: Arc<dyn HoverSource>,
     pub notifier: Arc<dyn Notifier>,
     pub rng: Arc<dyn Rng>,
@@ -62,6 +64,47 @@ pub struct Ports {
 impl fmt::Debug for Ports {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ports").finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "fakes"))]
+impl Ports {
+    /// Every port a fake, for tests: override the fields a test inspects with struct update syntax.
+    pub fn fakes() -> Ports {
+        use laqta_ports::fakes::{
+            ClipboardBehaviour, CountingRng, FakeAnalyzer, FakeBackgroundRemover, FakeClipboard, FakeEditorHost, FakeFileWatcher,
+            FakeHighlighter, FakeHoverSource, FakeInpainter, FakeInputSynth, FakeMedia, FakeNotifier, FakeOcr, FakeOverlay, FakePrompt,
+            FakeScreen, FakeScreenStream, FakeShell, FakeToolHost, FakeUploaders, FakeVisualSearch, FakeWindowOps, InlineSpawner,
+            ManualClock,
+        };
+        Ports {
+            screen: Arc::new(FakeScreen::new(Vec::new())),
+            clipboard: Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed)),
+            shell: Arc::new(FakeShell::default()),
+            clock: Arc::new(ManualClock::new(jiff::civil::date(2026, 11, 7).at(14, 3, 22, 0))),
+            spawner: Arc::new(InlineSpawner::default()),
+            overlay: Arc::new(FakeOverlay::default()),
+            tools: Arc::new(FakeToolHost::default()),
+            prompt: Arc::new(FakePrompt::default()),
+            editor: Arc::new(FakeEditorHost::default()),
+            media: Arc::new(FakeMedia::default()),
+            stream: Arc::new(FakeScreenStream::default()),
+            ocr: Arc::new(FakeOcr::default()),
+            window_ops: Arc::new(FakeWindowOps::default()),
+            input: Arc::new(FakeInputSynth::default()),
+            highlighter: Arc::new(FakeHighlighter::default()),
+            background: Arc::new(FakeBackgroundRemover::default()),
+            analyzer: Arc::new(FakeAnalyzer::default()),
+            inpainter: Arc::new(FakeInpainter),
+            watcher: Arc::new(FakeFileWatcher::default()),
+            uploaders: Arc::new(FakeUploaders::default()),
+            visual_search: Arc::new(FakeVisualSearch::default()),
+            hover: Arc::new(FakeHoverSource::new(Vec::new())),
+            notifier: Arc::new(FakeNotifier::default()),
+            rng: Arc::new(CountingRng::default()),
+            host: HostInfo::default(),
+            codecs: laqta_imaging::Codecs::builtin(),
+        }
     }
 }
 
@@ -140,6 +183,10 @@ pub struct App {
     pub(crate) window_toggles: crate::tools::WindowToggles,
     /// The history the windows edit, once `main` attaches it (`history.rs`).
     pub(crate) history: std::sync::OnceLock<Arc<dyn laqta_ports::HistoryEdit>>,
+    /// The history the Lens similar captures are searched in, once `main` attaches it (`lens.rs`).
+    pub(crate) history_lookup: std::sync::OnceLock<Arc<dyn laqta_ports::HistoryLookup>>,
+    /// History entries whose file could not be read or decoded for Lens: later requests leave them out (`lens.rs`).
+    pub(crate) lens_skipped: Arc<std::sync::Mutex<std::collections::HashSet<(i64, std::path::PathBuf)>>>,
     /// Runs effect presets with text and assets (`effects.rs`). Task holds the same one.
     pub(crate) effects: Arc<crate::effects::EffectRunner>,
     /// Keeps the event channel open while nobody listens, so sends never fail.
@@ -174,6 +221,8 @@ impl App {
             watch_refused: std::sync::Mutex::new(Vec::new()),
             window_toggles: Default::default(),
             history: std::sync::OnceLock::new(),
+            history_lookup: std::sync::OnceLock::new(),
+            lens_skipped: Arc::default(),
             effects,
             idle: active.deactivate(),
         })

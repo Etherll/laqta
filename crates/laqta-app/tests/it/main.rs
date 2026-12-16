@@ -9,6 +9,7 @@ mod dispatcher_m1;
 mod dispatcher_m2;
 mod dispatcher_m3;
 mod history;
+mod lens;
 mod recording;
 mod scrolling;
 mod task_golden;

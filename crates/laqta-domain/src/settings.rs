@@ -41,6 +41,8 @@ pub struct Settings {
     pub models: ModelOptions,
     /// Cloud services: background removal provider and the image analyzer.
     pub cloud: CloudOptions,
+    /// Lens: similar captures, object identification and reverse image search (ADR 035).
+    pub lens: crate::lens::LensSettings,
     /// Windows only: start Laqta with administrator rights (one UAC prompt per start), so its
     /// shortcuts and capture reach elevated windows. Other platforms ignore it.
     pub run_as_admin: bool,
@@ -530,6 +532,7 @@ impl Settings {
             auto_capture: AutoCaptureOptions::default(),
             models: ModelOptions::default(),
             cloud: CloudOptions::default(),
+            lens: crate::lens::LensSettings::default(),
             run_as_admin: false,
             hotkeys_via_hook: false,
         }
@@ -620,6 +623,22 @@ mod tests {
     use crate::image::ImageFormat;
     use crate::workflow::ImageSettings;
     use serde::Deserialize;
+
+    #[test]
+    fn lens_settings_default_when_missing_and_round_trip() {
+        let mut s = Settings::default_for(PathBuf::from("/p"));
+        let mut value = serde_json::to_value(&s).expect("settings serialise");
+        if let Some(object) = value.as_object_mut() {
+            object.remove("lens");
+        }
+        let old: Settings = serde_json::from_value(value).expect("settings load");
+        assert_eq!(old.lens, crate::lens::LensSettings::default());
+        s.lens.similar_limit = 7;
+        s.lens.upload = crate::lens::SearchUpload::ViaDestination;
+        let json = serde_json::to_string(&s).expect("settings serialise");
+        let back: Settings = serde_json::from_str(&json).expect("settings load");
+        assert_eq!(back.lens, s.lens);
+    }
 
     #[test]
     fn an_action_that_is_on_needs_a_program() {

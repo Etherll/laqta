@@ -1,8 +1,9 @@
 # Features
 
 This page lists what Laqta does, the roadmap phase that delivers each feature, and its status.
-Status values are `planned`, `wip`, `done` and `dropped` (with a reason). The milestone column
-refers to the phases in [ARCHITECTURE.md §8](ARCHITECTURE.md#8-roadmap).
+Status values are `planned`, `wip`, `done`, `partial` and `dropped` (with a reason).
+`partial` (with a reason) means part of the feature works, or the check it needs has not run.
+The milestone column refers to the phases in [ARCHITECTURE.md §8](ARCHITECTURE.md#8-roadmap).
 
 **How coverage is counted.** Each table row is one unit. Coverage is the number of rows marked
 `done` divided by the number of rows not marked `dropped`. The target is 99% (ARCHITECTURE.md
@@ -120,6 +121,25 @@ Hosts in the catalog are `.sxcu` files (ADR 004). Hosts written in Rust are mark
 | Model manager: per-task model choice, downloads with progress, custom ONNX models of a supported family, CPU execution | Tools (OCR) / Remaining features (background removal) | done |
 | GPU execution for local models (DirectML on Windows, CUDA on Linux): GPU ONNX Runtime builds and the `ort` provider features | Remaining features | planned: the GPU runtime packages are not yet chosen or verified |
 | Analyze image (OpenAI, Gemini, OpenRouter) | Remaining features | done |
+
+## Lens (ADR 035)
+
+| Feature | Milestone | Status |
+| - | - | - |
+| Lens text: OCR, with entities (URLs, emails, phones, colours, IPs, UUIDs, ISBNs, paths, dates) | Remaining features | done |
+| Lens text actions: entity actions and text search (web, translate, Wikipedia) | Remaining features | partial: not yet checked by hand |
+| Lens codes: QR codes | Remaining features | done |
+| Lens palette: dominant colours | Remaining features | done |
+| Lens similar captures from history (history on) | Remaining features | done |
+| Lens object identification through the configured analyzer, with boxes | Remaining features | partial: not checked live (no analyzer key or local model was set up) |
+| Lens reverse image search: Google Lens | Remaining features | done |
+| Lens reverse image search: Bing | Remaining features | done |
+| Lens reverse image search: Yandex | Remaining features | done |
+| Lens reverse image search: TinEye | Remaining features | done |
+| Lens reverse image search: trace.moe (anime scenes) | Remaining features | done |
+| Lens reverse image search: SauceNao | Remaining features | done |
+| Lens from a file (`laqta -Lens <file>`, IPC `lens`) | Remaining features | done |
+| Lens from a region (main window nav) | Remaining features | partial: the region route is covered by a test, not run by hand |
 
 ## Application
 
