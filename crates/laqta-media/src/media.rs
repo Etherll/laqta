@@ -26,6 +26,47 @@ pub struct FfmpegMedia {
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// Single-frame transcodes that may run at once. A page of history cards asks for a frame of each
+/// video together, and one FFmpeg per card would load every core.
+static FRAMES: async_lock::Semaphore = async_lock::Semaphore::new(2);
+
+/// How long a single frame keeps its turn. An FFmpeg stuck reading a stalled mount gives its turn up
+/// then and runs on without one, so it cannot hold up every other video.
+const FRAME_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a single-frame `work` in its turn, giving the turn up if it outlasts `hold`.
+async fn in_frame_turn(work: impl FnOnce() -> Result<(), PortError> + Send + 'static, hold: std::time::Duration) -> Result<(), PortError> {
+    let turn = FRAMES.acquire().await;
+    let mut job = run_blocking(work);
+    // The watcher ends when the frame does (`done` dropped), so no thread outlives its frame.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let (wake, slow) = futures_channel::oneshot::channel::<()>();
+    let watched = std::thread::Builder::new().name("laqta-frame-watch".to_owned()).spawn(move || {
+        if finished.recv_timeout(hold) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = wake.send(());
+        }
+    });
+    if watched.is_err() {
+        return job.await;
+    }
+    let watch = async {
+        match slow.await {
+            Ok(()) => None,
+            // The watcher ended without firing: only the frame's end counts then.
+            Err(_) => futures_lite::future::pending().await,
+        }
+    };
+    let ended = futures_lite::future::or(async { Some((&mut job).await) }, watch).await;
+    drop(done);
+    match ended {
+        Some(result) => result,
+        None => {
+            drop(turn);
+            job.await
+        }
+    }
+}
+
 impl FfmpegMedia {
     pub fn new(paths: FfmpegPaths, work_dir: PathBuf) -> Self {
         Self { paths, work_dir, encoders: Arc::new(Encoders::new()) }
@@ -75,7 +116,8 @@ impl Media for FfmpegMedia {
         let paths = self.paths.clone();
         let input = input.to_owned();
         let output = output.to_owned();
-        run_blocking(move || {
+        let frame = spec.single_frame;
+        let work = move || {
             if two_pass_gif(&spec, &output) {
                 transcode_gif(&paths.ffmpeg, &spec, &input, &output)?;
             } else if spec.fit.is_some() && argv::two_pass(argv::transcode_codec(&spec, &output)) {
@@ -86,7 +128,9 @@ impl Media for FfmpegMedia {
                 ensure_success(&result, "transcode")?;
             }
             if output.is_file() { Ok(()) } else { Err(PortError::Failed(format!("transcode wrote no file at {}", output.display()))) }
-        })
+        };
+        // A frame takes its turn before its thread starts: `run_blocking` starts FFmpeg's thread at once.
+        Box::pin(async move { if frame { in_frame_turn(work, FRAME_HOLD).await } else { run_blocking(work).await } })
     }
 
     fn probe(&self, input: &Path) -> BoxFuture<'_, Result<MediaInfo, PortError>> {
@@ -449,5 +493,61 @@ mod tests {
         let frame = source.next_frame().expect("frame").expect("some");
         assert_eq!(frame.format(), PixelFormat::Bgra8);
         assert_eq!(frame.pixels().len(), 4 * 2 * 4);
+    }
+
+    /// The frame tests count the process-wide turns, so they take turns themselves: `cargo test` runs
+    /// a crate's tests on parallel threads of one process.
+    static TURN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A frame that says when it runs and ends when told, so a test sees it hold its turn.
+    fn held_frame() -> (impl FnOnce() -> Result<(), PortError> + Send + 'static, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)
+    {
+        let (started, runs) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let frame = move || {
+            let _ = started.send(());
+            let _ = ended.recv();
+            Ok(())
+        };
+        (frame, runs, end)
+    }
+
+    /// The number of turns free now. Taking them for the count gives them straight back.
+    fn free_turns() -> usize {
+        let turns = [super::FRAMES.try_acquire(), super::FRAMES.try_acquire()];
+        turns.iter().filter(|turn| turn.is_some()).count()
+    }
+
+    #[test]
+    fn a_frame_that_runs_too_long_gives_its_turn_up() {
+        let _one_at_a_time = TURN_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hold = std::time::Duration::from_millis(50);
+        let (frame, runs, end) = held_frame();
+        let runner = std::thread::spawn(move || futures_lite::future::block_on(super::in_frame_turn(frame, hold)));
+        runs.recv_timeout(std::time::Duration::from_secs(10)).expect("the frame runs");
+        // Still running past its hold: its turn comes free.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while free_turns() < 2 {
+            assert!(std::time::Instant::now() < deadline, "the turn was never given up");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        end.send(()).expect("the frame waits");
+        assert!(runner.join().expect("frame").is_ok());
+    }
+
+    #[test]
+    fn a_quick_frame_keeps_its_turn_until_it_ends() {
+        let _one_at_a_time = TURN_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hold = std::time::Duration::from_secs(30);
+        let started = std::time::Instant::now();
+        let (frame, runs, end) = held_frame();
+        let runner = std::thread::spawn(move || futures_lite::future::block_on(super::in_frame_turn(frame, hold)));
+        runs.recv_timeout(std::time::Duration::from_secs(10)).expect("the frame runs");
+        assert_eq!(free_turns(), 1, "one of the two turns is the running frame's");
+        end.send(()).expect("the frame waits");
+        assert!(runner.join().expect("frame").is_ok());
+        assert_eq!(free_turns(), 2, "the turn comes back when the frame ends");
+        // The frame ended without waiting out the hold.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }
