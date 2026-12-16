@@ -471,7 +471,8 @@ impl Frames {
             Err(message) => Err(StartError::Other(PortError::Failed(message.clone()))),
         };
         self.settle(outcome);
-        self.shared.finish(end);
+        // Seen only once the recording has started, so it says what stopped.
+        self.shared.finish(end.map_err(|message| format!("the screen share stopped ({message})")));
         self.quit();
     }
 

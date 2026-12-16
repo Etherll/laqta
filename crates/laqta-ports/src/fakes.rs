@@ -716,6 +716,8 @@ impl crate::ScreenStream for FakeScreenStream {
 pub struct FakeMedia {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub crash: Mutex<bool>,
+    /// What the crashed handle's `failure` reports.
+    pub crash_reason: Mutex<Option<String>>,
     /// When true, `start` returns `Pending` once before it completes, so a test can act while the encoder starts.
     pub slow_start: Mutex<bool>,
     /// The hardware encoders that work; `pick_encoder` answers from it. `None` fails every question.
@@ -727,6 +729,7 @@ struct FakeHandle {
     calls: Arc<Mutex<Vec<String>>>,
     output: PathBuf,
     crashed: bool,
+    reason: Option<String>,
 }
 
 impl crate::RecordingHandle for FakeHandle {
@@ -750,6 +753,9 @@ impl crate::RecordingHandle for FakeHandle {
     fn is_alive(&mut self) -> bool {
         !self.crashed
     }
+    fn failure(&mut self) -> Option<String> {
+        self.reason.clone()
+    }
 }
 
 impl crate::Media for FakeMedia {
@@ -764,8 +770,12 @@ impl crate::Media for FakeMedia {
     ) -> BoxFuture<'_, Result<Box<dyn crate::RecordingHandle>, PortError>> {
         let camera = spec.camera.as_ref().map(|camera| format!(" camera={}", camera.device)).unwrap_or_default();
         self.calls.lock().unwrap().push(format!("start {:?} {}x{}{camera}", spec.codec, spec.area.width, spec.area.height));
-        let h: Box<dyn crate::RecordingHandle> =
-            Box::new(FakeHandle { calls: self.calls.clone(), output, crashed: *self.crash.lock().unwrap() });
+        let h: Box<dyn crate::RecordingHandle> = Box::new(FakeHandle {
+            calls: self.calls.clone(),
+            output,
+            crashed: *self.crash.lock().unwrap(),
+            reason: self.crash_reason.lock().unwrap().clone(),
+        });
         let slow = *self.slow_start.lock().unwrap();
         Box::pin(async move {
             if slow {

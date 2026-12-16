@@ -101,6 +101,8 @@ fn lists_encoder(encoders: &str, encoder: &str) -> bool {
 /// A recording in progress. Its `RecordingHandle` methods run the work on a worker thread.
 pub struct FfmpegRecorder {
     inner: Arc<Mutex<Inner>>,
+    /// `Inner::failure`, readable while an operation holds `inner`.
+    failure: Arc<Mutex<Option<String>>>,
     /// Set by `stop` and `abort`, which take the handle. Then `Drop` leaves the files to them.
     closing: bool,
 }
@@ -126,6 +128,8 @@ struct Inner {
     index: u32,
     /// True once a segment ended on its own (a crash or an error).
     ended: bool,
+    /// Why the stdin source stopped on its own, when it did: the first reason a feed thread gave.
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 struct Segment {
@@ -199,12 +203,14 @@ impl FfmpegRecorder {
             last_log: None,
             index: 0,
             ended: false,
+            failure: Arc::default(),
         };
         if let Err(err) = inner.start_first() {
             inner.abort();
             return Err(err);
         }
-        Ok(FfmpegRecorder { inner: Arc::new(Mutex::new(inner)), closing: false })
+        let failure = Arc::clone(&inner.failure);
+        Ok(FfmpegRecorder { inner: Arc::new(Mutex::new(inner)), failure, closing: false })
     }
 
     /// The FFmpeg process of the current segment, when one runs. Crash tests kill it through this.
@@ -265,6 +271,10 @@ impl RecordingHandle for FfmpegRecorder {
             locked(&inner, Inner::abort);
             Ok(())
         })
+    }
+
+    fn failure(&mut self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn is_alive(&mut self) -> bool {
@@ -341,7 +351,7 @@ impl Inner {
                     kill_and_reap(&mut child);
                     return Err(PortError::Failed("FFmpeg stdin is not piped".into()));
                 };
-                match spawn_feeder(feed, stdin, raw_fps(&self.plan.video)) {
+                match spawn_feeder(feed, stdin, raw_fps(&self.plan.video), Arc::clone(&self.failure)) {
                     Ok(feeder) => (Some(feeder), None),
                     Err(err) => {
                         kill_and_reap(&mut child);
@@ -661,7 +671,7 @@ fn spawn_side_feeder(source: Box<dyn PcmSource>, pipe: PathBuf) -> Result<SideFe
                     let lead = vec![0u8; lead_silence_bytes(started.elapsed(), format.sample_rate, format.channels)];
                     // Stopped already: `finish` opened the pipe, not FFmpeg, and nothing reads it.
                     if !flag.load(Ordering::SeqCst) && file.write_all(&lead).is_ok() {
-                        feed_pcm(source.as_mut(), &mut file, &flag);
+                        let _ = feed_pcm(source.as_mut(), &mut file, &flag);
                     }
                 }
                 Err(err) => tracing::warn!(%err, "could not open the sound pipe"),
@@ -684,8 +694,8 @@ fn lead_silence_bytes(waited: Duration, sample_rate: u32, channels: u16) -> usiz
 }
 
 /// Writes the source's samples as little-endian 16-bit PCM until `stop` is set, the source ends or
-/// the reader goes away.
-fn feed_pcm(source: &mut dyn PcmSource, out: &mut dyn Write, stop: &AtomicBool) {
+/// the reader goes away. Returns the source's error when it failed.
+fn feed_pcm(source: &mut dyn PcmSource, out: &mut dyn Write, stop: &AtomicBool) -> Option<String> {
     let mut samples = vec![0i16; PCM_CHUNK_SAMPLES];
     let mut bytes = Vec::with_capacity(PCM_CHUNK_SAMPLES * 2);
     while !stop.load(Ordering::SeqCst) {
@@ -702,10 +712,11 @@ fn feed_pcm(source: &mut dyn PcmSource, out: &mut dyn Write, stop: &AtomicBool) 
             }
             Err(err) => {
                 tracing::warn!(%err, "the PCM source failed");
-                break;
+                return Some(err.to_string());
             }
         }
     }
+    None
 }
 
 /// The rate FFmpeg reads raw frames at (`-r`), which the feeder paces them to. 0 without them.
@@ -718,7 +729,8 @@ fn raw_fps(video: &VideoInputDesc) -> u32 {
 
 /// Moves the feed onto a thread that writes it to stdin. The thread drops stdin when the feed
 /// stops or ends, which is the end of FFmpeg's input. Frames are paced to `fps`.
-fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32) -> Result<Feeder, PortError> {
+/// Why the source stopped, when it stopped on its own, goes into `failure`.
+fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32, failure: Arc<Mutex<Option<String>>>) -> Result<Feeder, PortError> {
     let stop = Arc::new(AtomicBool::new(false));
     let (send, returned) = mpsc::channel();
     let flag = Arc::clone(&stop);
@@ -726,7 +738,9 @@ fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32) -> Result<Feeder, PortE
         .name("laqta-ffmpeg-feed".to_owned())
         .spawn(move || {
             let mut feed = feed;
-            feed_stdin(&mut feed, stdin, &flag, fps);
+            if let Some(reason) = feed_stdin(&mut feed, stdin, &flag, fps) {
+                failure.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(reason);
+            }
             if let Err(mpsc::SendError(mut feed)) = send.send(feed) {
                 // Nobody waits for the source any more, so stop it here.
                 feed.stop();
@@ -736,14 +750,15 @@ fn spawn_feeder(feed: Feed, stdin: ChildStdin, fps: u32) -> Result<Feeder, PortE
     Ok(Feeder { stop, returned })
 }
 
-fn feed_stdin(feed: &mut Feed, mut stdin: ChildStdin, stop: &AtomicBool, fps: u32) {
+/// Why the source stopped, when it stopped on its own.
+fn feed_stdin(feed: &mut Feed, mut stdin: ChildStdin, stop: &AtomicBool, fps: u32) -> Option<String> {
     match feed {
         Feed::Frames(source) => feed_frames(source.as_mut(), &mut stdin, stop, fps),
         Feed::Pcm(source) => {
             // The source kept capturing while no segment read it (a pause, and FFmpeg starting up).
             // That audio is stale, so it is dropped here, right before the first read.
             source.discard_pending();
-            feed_pcm(source.as_mut(), &mut stdin, stop);
+            feed_pcm(source.as_mut(), &mut stdin, stop)
         }
     }
 }
@@ -751,8 +766,9 @@ fn feed_stdin(feed: &mut Feed, mut stdin: ChildStdin, stop: &AtomicBool, fps: u3
 /// Writes the source's frames at `fps`, whatever rate they arrive at. FFmpeg stamps the n-th frame
 /// at n/fps, so the n-th frame is due at `start + n/fps` (absolute deadlines, no drift). An early
 /// frame waits for its deadline. When the source is late, the latest frame is repeated for the
-/// periods missed, at most `fps` copies at a time.
-fn feed_frames(source: &mut dyn FrameSource, stdin: &mut ChildStdin, stop: &AtomicBool, fps: u32) {
+/// periods missed, at most `fps` copies at a time. Returns why the source stopped, when it stopped
+/// on its own: its error, or that it ended before it was asked to.
+fn feed_frames(source: &mut dyn FrameSource, stdin: &mut dyn Write, stop: &AtomicBool, fps: u32) -> Option<String> {
     let fps = fps.max(1);
     let period = Duration::from_secs(1) / fps;
     let mut scratch = Vec::new();
@@ -761,25 +777,26 @@ fn feed_frames(source: &mut dyn FrameSource, stdin: &mut ChildStdin, stop: &Atom
     while !stop.load(Ordering::SeqCst) {
         let frame = match source.next_frame() {
             Ok(Some(frame)) => frame,
-            Ok(None) => return,
+            Ok(None) => return (!stop.load(Ordering::SeqCst)).then(|| "the screen stream ended".to_owned()),
             Err(err) => {
                 tracing::warn!(%err, "the frame source failed");
-                return;
+                return Some(err.to_string());
             }
         };
         let due = *next_due.get_or_insert_with(Instant::now);
         if !sleep_until(due, stop) {
-            return;
+            return None;
         }
         let copies = copies_due(due, Instant::now(), period, fps);
         let pixels = bgra(&frame, &mut scratch);
         for _ in 0..copies {
             if stop.load(Ordering::SeqCst) || stdin.write_all(pixels).is_err() {
-                return;
+                return None;
             }
         }
         next_due = Some(due + period * copies);
     }
+    None
 }
 
 /// How many frames to write at `now` for the deadline `due`: one, plus one per whole period
@@ -956,6 +973,7 @@ mod tests {
             last_log: None,
             index: 0,
             ended: false,
+            failure: Arc::default(),
         };
         inner.resume().expect("resume");
         // The feed thread discards; give it a moment to start.
@@ -1053,5 +1071,42 @@ mod tests {
         assert!(validate(&plan(VideoCodec::X264, Host::Windows, camera(false, ""))).is_ok());
         assert!(validate(&plan(VideoCodec::X264, Host::Windows, camera(true, "Integrated Camera"))).is_ok());
         assert!(validate(&plan(VideoCodec::X264, Host::Windows, None)).is_ok());
+    }
+
+    /// Gives `frames` one-pixel frames, then `end`.
+    struct Scripted {
+        frames: usize,
+        end: Result<(), String>,
+    }
+
+    impl FrameSource for Scripted {
+        fn size(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn fps(&self) -> u32 {
+            30
+        }
+        fn next_frame(&mut self) -> Result<Option<Bitmap>, PortError> {
+            if self.frames > 0 {
+                self.frames -= 1;
+                return Ok(Some(Bitmap::new(1, 1, PixelFormat::Bgra8, Arc::from(vec![0u8; 4])).expect("bitmap")));
+            }
+            self.end.clone().map(|()| None).map_err(PortError::Failed)
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn a_frame_source_that_stops_on_its_own_says_why() {
+        let run = |end, stopped: bool| {
+            let mut source = Scripted { frames: 2, end };
+            let mut out = Vec::new();
+            let reason = feed_frames(&mut source, &mut out, &AtomicBool::new(stopped), 1000);
+            (reason, out.len())
+        };
+        let failed = run(Err("the screen share stopped (target not found)".into()), false);
+        assert_eq!(failed, (Some("the screen share stopped (target not found)".to_owned()), 8));
+        assert_eq!(run(Ok(()), false), (Some("the screen stream ended".to_owned()), 8));
+        assert_eq!(run(Ok(()), true), (None, 0), "asked to stop: no reason");
     }
 }

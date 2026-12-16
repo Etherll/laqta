@@ -73,7 +73,8 @@ async fn drive(app: &Arc<App>, id: TaskId, mut live: Live) {
             }
             Next::Second => {
                 if !live.handle.is_alive() {
-                    return fail_recording(app, id, live, AppError::Io("the recorder stopped unexpectedly".to_owned())).await;
+                    let reason = live.handle.failure().unwrap_or_else(|| "the recorder stopped unexpectedly".to_owned());
+                    return fail_recording(app, id, live, AppError::Io(reason)).await;
                 }
                 elapsed += 1;
                 app.emit(TaskEvent::RecordingTick { id, elapsed_secs: elapsed });
