@@ -131,3 +131,12 @@ fn transparent_pixels_are_left_out_of_the_palette() {
     assert_eq!(swatches[0].color, Rgba::rgb(255, 0, 0));
     assert!((swatches[0].share - 1.0).abs() < 1e-6);
 }
+
+/// One-pixel stripes on an image large enough to be sampled: both colours are read.
+#[test]
+fn a_sampled_palette_sees_thin_stripes() {
+    let striped = image(400, 250, |x, _| if x % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+    let colours: Vec<Rgba> = palette(&striped, 4).into_iter().map(|swatch| swatch.color).collect();
+    assert!(colours.contains(&Rgba::rgb(255, 0, 0)), "got {colours:?}");
+    assert!(colours.contains(&Rgba::rgb(0, 0, 255)), "got {colours:?}");
+}

@@ -82,6 +82,23 @@ fn a_fingerprint_for_a_deleted_entry_does_not_land_on_the_entry_that_reuses_its_
 }
 
 #[test]
+fn a_file_written_again_is_fingerprinted_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = History::open(&path).unwrap();
+    let port: &dyn HistoryLookup = &db;
+    let edited = db.add(&item(date(2026, 11, 1).at(9, 0, 0, 0), HistoryKind::Image, Some("/shots/a.png"))).unwrap();
+    let other = db.add(&item(date(2026, 11, 2).at(9, 0, 0, 0), HistoryKind::Image, Some("/shots/b.png"))).unwrap();
+    port.set_fingerprint(edited, Path::new("/shots/a.png"), 7).unwrap();
+    port.set_fingerprint(other, Path::new("/shots/b.png"), 9).unwrap();
+
+    port.forget_fingerprint(Path::new("/shots/a.png")).unwrap();
+
+    assert_eq!(port.unfingerprinted(10).unwrap(), vec![(edited, PathBuf::from("/shots/a.png"))]);
+    assert_eq!(fingerprint_rows(&path, other), 1, "another file keeps its fingerprint");
+}
+
+#[test]
 fn a_version_2_database_upgrades_with_its_rows_intact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.db");

@@ -452,6 +452,17 @@ impl History {
         })
     }
 
+    /// Drops the fingerprint of every entry that names `path`, whose file was written again, so the next Lens reads it.
+    pub fn forget_fingerprint(&self, path: &Path) -> Result<(), LibraryError> {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM history_fingerprints WHERE history_id IN (SELECT id FROM history WHERE path = ?1)",
+                [path.to_string_lossy()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Fingerprinted entries within `max_distance` bits of `phash`: nearest first, then newest first, at most `limit`.
     pub fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, LibraryError> {
         self.with(|conn| {
@@ -496,6 +507,10 @@ impl HistoryLookup for History {
 
     fn set_fingerprint(&self, id: i64, path: &Path, phash: u64) -> Result<(), PortError> {
         History::set_fingerprint(self, id, path, phash).map_err(|error| PortError::Failed(error.to_string()))
+    }
+
+    fn forget_fingerprint(&self, path: &Path) -> Result<(), PortError> {
+        History::forget_fingerprint(self, path).map_err(|error| PortError::Failed(error.to_string()))
     }
 
     fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, PortError> {

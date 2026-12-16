@@ -136,6 +136,15 @@ fn bbox_from(value: &serde_json::Value, width: u32, height: u32) -> Option<[f32;
 }
 
 impl App {
+    /// Tells Lens that the file at `path` was written again: a history entry that names it is fingerprinted anew.
+    pub fn forget_fingerprint(&self, path: &Path) {
+        if let Some(lookup) = self.history_lookup.get()
+            && let Err(error) = lookup.forget_fingerprint(path)
+        {
+            tracing::warn!(%error, "couldn't forget the fingerprint of {}", path.display());
+        }
+    }
+
     /// Gives the application the history the similar captures are found in. `main` calls it once, when history is on.
     pub fn attach_history_lookup(&self, lookup: Arc<dyn HistoryLookup>) {
         // The first one stays, as it does for `attach_history`.

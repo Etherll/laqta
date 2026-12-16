@@ -44,6 +44,13 @@ pub fn phash(image: &Bitmap) -> u64 {
     coeff.iter().fold(0u64, |hash, &c| (hash << 1) | u64::from(c > median))
 }
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// Up to `max` colours that cover the image: median cut in RGB over the pixels with alpha of at least
 /// 128, each final box replaced by its mean colour (opaque). Largest share first, ties by colour.
 /// Empty for an image with no counted pixel or when `max` is 0.
@@ -52,7 +59,13 @@ pub fn palette(image: &Bitmap, max: usize) -> Vec<Swatch> {
     if max == 0 || total == 0 {
         return Vec::new();
     }
-    let stride = total.div_ceil(PALETTE_SAMPLES);
+    // A stride that divides the width would read the same columns on every row and miss a pattern of thin stripes; one
+    // that shares no factor with it moves to other columns from row to row.
+    let width = image.width() as usize;
+    let mut stride = total.div_ceil(PALETTE_SAMPLES);
+    while stride > 1 && gcd(stride, width) != 1 {
+        stride += 1;
+    }
     let format = image.format();
     let pixels: Vec<[u8; 3]> = image
         .pixels()

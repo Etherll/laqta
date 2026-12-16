@@ -1173,6 +1173,12 @@ impl HistoryLookup for FakeHistoryLookup {
         }
         Ok(())
     }
+    fn forget_fingerprint(&self, path: &std::path::Path) -> Result<(), PortError> {
+        for entry in self.entries.lock().unwrap().iter_mut().filter(|entry| entry.1 == path) {
+            entry.2 = None;
+        }
+        Ok(())
+    }
     fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, PortError> {
         let mut found: Vec<SimilarEntry> = self
             .entries

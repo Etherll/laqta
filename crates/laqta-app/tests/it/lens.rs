@@ -179,6 +179,19 @@ fn the_source_named_another_way_is_not_listed_as_similar_to_itself() {
     assert_eq!(similar.map(|entries| entries.len()), Some(0));
 }
 
+/// A capture saved over in place is fingerprinted again by the next Lens.
+#[test]
+fn a_forgotten_fingerprint_is_read_again() {
+    let path = PathBuf::from("/shots/a.png");
+    let lookup = Arc::new(FakeHistoryLookup { entries: Mutex::new(vec![(1, path.clone(), Some(7))]) });
+    let app = App::new(Ports::fakes(), Settings::default());
+    app.attach_history_lookup(lookup.clone());
+
+    app.forget_fingerprint(&path);
+
+    assert_eq!(lookup.entries.lock().unwrap()[0].2, None);
+}
+
 /// Deleted files nearer than a real match do not crowd it out of a short list.
 #[test]
 fn deleted_files_do_not_crowd_a_real_match_out_of_the_list() {

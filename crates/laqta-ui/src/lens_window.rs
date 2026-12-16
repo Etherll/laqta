@@ -1027,7 +1027,7 @@ impl LensWindow {
                 let mut list = div().flex().flex_col().mx(-space::S2).my(-space::S1);
                 for (i, code) in codes.iter().enumerate() {
                     let url = code.clone();
-                    let is_link = code.starts_with("http://") || code.starts_with("https://");
+                    let is_link = present::is_web_link(code);
                     let mut actions = div().flex().gap(space::S1);
                     if is_link {
                         actions = actions.child(widgets::pill(

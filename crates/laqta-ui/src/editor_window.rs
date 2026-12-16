@@ -572,7 +572,15 @@ impl EditorWindow {
                 Some(p) => {
                     let opts = output::options_for(&p, &image_settings);
                     let bytes = output::encode(pool, services.codecs.clone(), image, opts).await?;
-                    crate::runtime::blocking(&services.spawner, move || output::write_file(&p, &bytes).map(|()| Some(p))).await
+                    let app = services.app.clone();
+                    crate::runtime::blocking(&services.spawner, move || {
+                        // A capture saved over in place no longer looks like its old fingerprint.
+                        output::write_file(&p, &bytes).map(|()| {
+                            app.forget_fingerprint(&p);
+                            Some(p)
+                        })
+                    })
+                    .await
                 }
                 None => Ok(None),
             }

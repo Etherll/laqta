@@ -34,6 +34,8 @@ pub trait HistoryLookup: Send + Sync {
     /// Nothing is stored when the entry no longer names that file: SQLite gives a new entry the id of a deleted newest
     /// one.
     fn set_fingerprint(&self, id: i64, path: &Path, phash: u64) -> Result<(), PortError>;
+    /// Drops the fingerprint of every entry that names `path`, whose file was written again, so the next Lens reads it.
+    fn forget_fingerprint(&self, path: &Path) -> Result<(), PortError>;
     /// Entries within `max_distance` of `phash`: nearest first, then newest first, at most `limit`.
     fn similar(&self, phash: u64, max_distance: u32, limit: usize) -> Result<Vec<SimilarEntry>, PortError>;
 }

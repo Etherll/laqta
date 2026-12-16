@@ -219,6 +219,11 @@ pub fn entity_action(entity: &Entity) -> Option<EntityAction> {
 }
 
 /// `#rrggbb`, lowercase.
+/// Whether a decoded code is a web link the browser can open. A URL's scheme is case-insensitive.
+pub fn is_web_link(code: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| code.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)))
+}
+
 pub fn hex(color: Rgba) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
 }
@@ -266,6 +271,14 @@ mod tests {
 
     fn ocr(text: &str) -> OcrResult {
         OcrResult { lines: vec![OcrLine { text: text.into(), ..OcrLine::default() }] }
+    }
+
+    #[test]
+    fn a_code_is_a_link_whatever_the_case_of_its_scheme() {
+        assert!(is_web_link("HTTPS://example.com"));
+        assert!(is_web_link("Http://example.com/a"));
+        assert!(!is_web_link("ftp://example.com"));
+        assert!(!is_web_link("WIFI:S:home;;"));
     }
 
     fn object(label: &str, bbox: Option<[f32; 4]>) -> LensObject {
