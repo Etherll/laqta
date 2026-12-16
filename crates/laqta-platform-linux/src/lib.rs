@@ -24,7 +24,7 @@ mod wayland;
 mod window_ops;
 mod x11;
 
-pub use autostart::appimage;
+pub use autostart::{appimage, launcher};
 pub use secrets::SecretServiceStore;
 pub use session::Session;
 pub use sound::play_sound;

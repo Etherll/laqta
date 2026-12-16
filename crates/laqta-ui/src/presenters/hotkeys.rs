@@ -257,6 +257,84 @@ pub fn row_status(
         .collect()
 }
 
+/// The shell command that runs workflow `name` in the Laqta started by `launcher`, for desktops
+/// where Laqta can't register global shortcuts and the user binds the keys in the desktop's own
+/// settings.
+pub fn workflow_command(launcher: &str, name: &str) -> String {
+    format!("{} -workflow {}", shell_word(launcher), shell_word(name))
+}
+
+/// `text` as one shell word: as it is when it is plain, else in single quotes.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%,".contains(c));
+    if plain { text.to_owned() } else { format!("'{}'", text.replace('\'', r"'\''")) }
+}
+
+/// sway's `bindsym` line that runs `command` on `chord`. sway takes the quotes off each argument
+/// of a binding, so the command goes in one pair of double quotes, which keeps its own quotes.
+pub fn sway_binding(chord: KeyChord, command: &str) -> String {
+    use laqta_domain::hotkey::Modifiers;
+    let mut keys = String::new();
+    for (modifier, name) in [(Modifiers::CTRL, "Ctrl"), (Modifiers::ALT, "Alt"), (Modifiers::SHIFT, "Shift"), (Modifiers::SUPER, "Mod4")] {
+        if chord.modifiers.contains(modifier) {
+            keys.push_str(name);
+            keys.push('+');
+        }
+    }
+    keys.push_str(&xkb_name(chord.key));
+    format!("bindsym {keys} exec \"{}\"", command.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// The xkb keysym name of `key`, which sway's bindings use.
+fn xkb_name(key: laqta_domain::hotkey::Key) -> String {
+    use laqta_domain::hotkey::Key;
+    let name = match key {
+        Key::PrintScreen => "Print",
+        Key::ScrollLock => "Scroll_Lock",
+        Key::PageUp => "Prior",
+        Key::PageDown => "Next",
+        Key::Space => "space",
+        Key::Enter => "Return",
+        Key::Backspace => "BackSpace",
+        Key::NumpadAdd => "KP_Add",
+        Key::NumpadSubtract => "KP_Subtract",
+        Key::NumpadMultiply => "KP_Multiply",
+        Key::NumpadDivide => "KP_Divide",
+        Key::NumpadDecimal => "KP_Decimal",
+        Key::Minus => "minus",
+        Key::Equal => "equal",
+        Key::Comma => "comma",
+        Key::Period => "period",
+        Key::Slash => "slash",
+        Key::Backslash => "backslash",
+        Key::Semicolon => "semicolon",
+        Key::Quote => "apostrophe",
+        Key::BracketLeft => "bracketleft",
+        Key::BracketRight => "bracketright",
+        Key::Backquote => "grave",
+        Key::VolumeUp => "XF86AudioRaiseVolume",
+        Key::VolumeDown => "XF86AudioLowerVolume",
+        Key::VolumeMute => "XF86AudioMute",
+        Key::MediaPlayPause => "XF86AudioPlay",
+        Key::MediaNext => "XF86AudioNext",
+        Key::MediaPrev => "XF86AudioPrev",
+        Key::MediaStop => "XF86AudioStop",
+        Key::LaunchMail => "XF86Mail",
+        Key::LaunchApp1 => "XF86MyComputer",
+        Key::LaunchApp2 | Key::Calculator => "XF86Calculator",
+        other => {
+            let name = other.name();
+            return match name.strip_prefix("Numpad") {
+                Some(digit) => format!("KP_{digit}"),
+                // Letters are lower case in xkb; digits, F-keys, arrows and the rest keep Laqta's name.
+                None if name.len() == 1 => name.to_lowercase(),
+                None => name.to_owned(),
+            };
+        }
+    };
+    name.to_owned()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -404,5 +482,24 @@ mod tests {
     #[test]
     fn unbound_action_has_no_label() {
         assert_eq!(hotkey_label(&[], Action::PrintScreen, Os::Linux), None);
+    }
+
+    #[test]
+    fn a_workflow_command_quotes_only_what_needs_it() {
+        assert_eq!(workflow_command("/usr/bin/laqta", "Capture region"), "/usr/bin/laqta -workflow 'Capture region'");
+        assert_eq!(workflow_command("/home/u/My Apps/laqta.AppImage", "Ruler"), "'/home/u/My Apps/laqta.AppImage' -workflow Ruler");
+        assert_eq!(workflow_command("laqta", "Bob's"), r"laqta -workflow 'Bob'\''s'");
+    }
+
+    #[test]
+    fn a_sway_binding_names_keys_as_xkb_does() {
+        assert_eq!(sway_binding(chord("PrintScreen"), "laqta -workflow 'A b'"), r#"bindsym Print exec "laqta -workflow 'A b'""#);
+        assert_eq!(sway_binding(chord("Ctrl+Shift+PrintScreen"), "x"), r#"bindsym Ctrl+Shift+Print exec "x""#);
+        assert_eq!(sway_binding(chord("Alt+B"), "x"), r#"bindsym Alt+b exec "x""#);
+        assert_eq!(sway_binding(chord("Super+F5"), "x"), r#"bindsym Mod4+F5 exec "x""#);
+        assert_eq!(sway_binding(chord("Ctrl+Numpad7"), "x"), r#"bindsym Ctrl+KP_7 exec "x""#);
+        assert_eq!(sway_binding(chord("Shift+PageDown"), "x"), r#"bindsym Shift+Next exec "x""#);
+        assert_eq!(sway_binding(chord("Ctrl+3"), "x"), r#"bindsym Ctrl+3 exec "x""#);
+        assert_eq!(sway_binding(chord("F1"), r#"say "hi""#), r#"bindsym F1 exec "say \"hi\"""#);
     }
 }

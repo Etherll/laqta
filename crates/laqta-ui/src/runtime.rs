@@ -539,6 +539,9 @@ pub struct UiServices {
     pub default_settings: Arc<dyn Fn() -> laqta_domain::Settings + Send + Sync>,
     /// Opens the desktop's own shortcut settings, where the desktop has them. `None` where it has none.
     pub configure_shortcuts: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Linux: what to bind in the desktop's keyboard settings when Laqta can't register global
+    /// shortcuts itself. `None` elsewhere.
+    pub bind_command: Option<BindCommand>,
     /// Windows: turns off "Use the Print screen key to open screen capture", so Laqta gets bare
     /// Print Screen (the old value comes back on uninstall). `None` elsewhere.
     pub free_print_screen: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
@@ -554,6 +557,15 @@ pub struct UiServices {
 }
 
 pub type EncoderWorks = Arc<dyn Fn(laqta_domain::record::VideoCodec) -> laqta_ports::BoxFuture<'static, Option<bool>> + Send + Sync>;
+
+/// The command that starts this copy of Laqta, for binding shortcuts in the desktop's own settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindCommand {
+    /// The file to run: the AppImage itself when Laqta runs from one.
+    pub launcher: String,
+    /// sway runs the desktop, so its config lines can be offered too.
+    pub sway: bool,
+}
 
 /// The outcome of the last global-hotkey registration.
 #[derive(Clone, Debug, Default, PartialEq)]

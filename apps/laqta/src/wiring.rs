@@ -962,6 +962,19 @@ pub(crate) fn apply_staged_import(args: &crate::cli::Args) {
     }
 }
 
+/// What the Shortcuts page tells people to bind where Laqta can't register global shortcuts: the
+/// file that starts this copy, which is the AppImage when it runs from one.
+fn bind_command() -> Option<laqta_ui::BindCommand> {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let launcher = laqta_platform_linux::launcher(&exe).to_string_lossy().into_owned();
+        Some(laqta_ui::BindCommand { launcher, sway: std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty()) })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<(), String> {
     // Only the copy that serves the instance: another copy may have these files open. No server means
     // a `-multi` copy, which is not the instance.
@@ -1662,6 +1675,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     }
                 }) as Arc<dyn Fn() + Send + Sync>
             }),
+            bind_command: bind_command(),
             free_print_screen: {
                 #[cfg(windows)]
                 let free: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>> =

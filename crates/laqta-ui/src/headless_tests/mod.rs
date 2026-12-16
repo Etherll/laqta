@@ -195,6 +195,7 @@ pub(crate) fn services_with_clipboard(spawner: QueuedSpawner, dir: &Path, clipbo
             Arc::new(move || Settings::default_for(dir.clone()))
         },
         configure_shortcuts: None,
+        bind_command: None,
         free_print_screen: None,
         record_keys: None,
         hold_hotkeys: Arc::new(|_| {}),

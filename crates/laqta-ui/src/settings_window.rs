@@ -3605,6 +3605,25 @@ impl SettingsWindow {
         // The desktop told which keys it uses (KDE): it keeps the keys saved in its own settings.
         let desktop_keys = !report.system_keys.is_empty();
         let configure = cx.global::<UiState>().services.configure_shortcuts.clone().filter(|_| desktop_keys);
+        // No global shortcuts here: each row shows the command to bind in the desktop's own settings.
+        let bind = cx.global::<UiState>().services.bind_command.clone().filter(|_| !off && report.unsupported.is_some());
+        let commands: Vec<Option<String>> = self
+            .draft
+            .workflows
+            .iter()
+            .map(|w| {
+                let bind = bind.as_ref().filter(|_| w.enabled && w.hotkey.is_some())?;
+                Some(crate::presenters::hotkeys::workflow_command(&bind.launcher, &w.name))
+            })
+            .collect();
+        let sway_config: Option<Vec<String>> = bind.as_ref().filter(|b| b.sway).map(|_| {
+            self.draft
+                .workflows
+                .iter()
+                .zip(&commands)
+                .filter_map(|(w, command)| Some(crate::presenters::hotkeys::sway_binding(w.hotkey?, command.as_ref()?)))
+                .collect()
+        });
 
         // Whether shortcuts can work here at all, in one line, with the switch beside it.
         let (tone, headline, detail): (Tone, String, String) = if off {
@@ -3613,7 +3632,9 @@ impl SettingsWindow {
             (
                 Tone::Danger,
                 "Global shortcuts aren't available on this system".into(),
-                if cfg!(target_os = "linux") {
+                if bind.is_some() {
+                    format!("Bind the command under each shortcut in your desktop's keyboard settings instead. ({why})")
+                } else if cfg!(target_os = "linux") {
                     format!("{why}. You can still bind `laqta --action <name>` in your desktop's keyboard settings.")
                 } else {
                     format!("{why}.")
@@ -3651,6 +3672,20 @@ impl SettingsWindow {
                         .child(widgets::badge(headline, tone, cx))
                         .child(widgets::muted(detail, cx)),
                 )
+                .when_some(sway_config.filter(|lines| !lines.is_empty()), |d, lines| {
+                    d.child(widgets::pill(
+                        "copy-sway-bindings",
+                        "Copy sway config",
+                        Pill::Default,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+                            let n = crate::presenters::copy::count(lines.len(), "line", "lines");
+                            this.say((true, format!("Copied {n}. Paste them into your sway config, then reload sway.")), cx);
+                        }),
+                        cx,
+                    ))
+                })
                 .when_some(configure.clone(), |d, configure| {
                     d.child(widgets::pill(
                         "open-desktop-shortcuts",
@@ -3673,7 +3708,8 @@ impl SettingsWindow {
 
         let pending = statuses.iter().filter(|s| matches!(s, RowStatus::Pending)).count();
         let mut list = div().flex().flex_col().rounded(crate::theme::radius::CARD).border_1().border_color(x.ring).overflow_hidden();
-        if pending > 0 {
+        // Without global shortcuts, saving registers nothing: the commands below say what to bind.
+        if pending > 0 && bind.is_none() {
             let line = if pending == 1 {
                 "1 shortcut takes effect when you save.".to_string()
             } else {
@@ -3701,6 +3737,7 @@ impl SettingsWindow {
             let (dot, note): (Option<gpui::Hsla>, Option<String>) = match &st {
                 // A working shortcut needs no marker; only problems and pending changes get one.
                 RowStatus::Active => (None, None),
+                RowStatus::Pending if bind.is_some() => (None, None),
                 // One line above the list says it, rather than the same note on every row.
                 RowStatus::Pending => (Some(t.muted_foreground), None),
                 RowStatus::Conflict(why) => (Some(t.danger), Some(why.clone())),
@@ -3882,6 +3919,28 @@ impl SettingsWindow {
                     let danger = matches!(st, RowStatus::Conflict(_) | RowStatus::Failed(_) | RowStatus::NoKey)
                         || (recording_here && self.rec_error.is_some());
                     d.child(div().pl(px(48.)).child(widgets::notice(n, !danger, cx)))
+                })
+                .when_some(commands.get(i).cloned().flatten(), |d, command| {
+                    let copy = command.clone();
+                    d.child(
+                        div()
+                            .pl(px(48.))
+                            .flex()
+                            .items_center()
+                            .gap(space::S2)
+                            .child(div().flex_1().min_w_0().text_size(text::SMALL).text_color(t.muted_foreground).child(command))
+                            .child(widgets::pill(
+                                SharedString::from(format!("wf-copy-command-{i}")),
+                                "Copy",
+                                Pill::Default,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                                    this.say((true, "Command copied".into()), cx);
+                                }),
+                                cx,
+                            )),
+                    )
                 })
                 .when_some(snipping_fix, |d, button| d.child(div().pl(px(48.)).child(button)))
                 .when_some(desktop_fix, |d, button| d.child(div().pl(px(48.)).child(button)));

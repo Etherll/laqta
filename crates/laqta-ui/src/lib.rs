@@ -51,8 +51,8 @@ mod widgets;
 mod headless_tests;
 
 pub use runtime::{
-    HotkeyReport, LogicalRectHook, ModelProgress, ModelRow, ModelService, NativeWindow, OcrPresetRow, PermissionHooks, UiHandle,
-    UiReceiver, UiServices, WaylandOutputsHook, run,
+    BindCommand, HotkeyReport, LogicalRectHook, ModelProgress, ModelRow, ModelService, NativeWindow, OcrPresetRow, PermissionHooks,
+    UiHandle, UiReceiver, UiServices, WaylandOutputsHook, run,
 };
 
 /// The OS this build runs on, for the parts of the core that differ by platform.
