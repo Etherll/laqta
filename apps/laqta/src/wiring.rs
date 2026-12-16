@@ -962,6 +962,23 @@ pub(crate) fn apply_staged_import(args: &crate::cli::Args) {
     }
 }
 
+/// What the Shortcuts page tells people to bind where Laqta can't register global shortcuts: the
+/// file that starts this copy, which is the AppImage when it runs from one.
+fn bind_command(args: &crate::cli::Args) -> Option<laqta_ui::BindCommand> {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let launcher = laqta_platform_linux::launcher(&exe).to_string_lossy().into_owned();
+        let sway = std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty());
+        Some(laqta_ui::BindCommand { launcher, portable: args.portable, sway })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        None
+    }
+}
+
 pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<(), String> {
     // Only the copy that serves the instance: another copy may have these files open. No server means
     // a `-multi` copy, which is not the instance.
@@ -1616,9 +1633,12 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
         }));
     }
 
+    // On KDE Plasma the highlighter is a KWin script, which would outlive Laqta.
+    let highlighter = platform.highlighter.clone();
     if std::env::var_os("LAQTA_NO_GPUI").is_some_and(|v| v == "1") {
         drop(ui_rx);
         let _ = quit_rx.recv();
+        let _ = highlighter.set_enabled(false);
         crate::name_counter::save(&app, &name_counter);
     } else {
         // Quit from any source (tray, IPC, hotkey) reaches the GPUI loop.
@@ -1630,6 +1650,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             .spawn(move || {
                 let _ = quit_rx.recv();
                 wait_for_recording(&finishing, &quit_rx);
+                let _ = highlighter.set_enabled(false);
                 // The last capture's number may not be written yet.
                 crate::name_counter::save(&finishing, &counter);
                 ui_quit.quit();
@@ -1664,6 +1685,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
                     }
                 }) as Arc<dyn Fn() + Send + Sync>
             }),
+            bind_command: bind_command(&args),
             free_print_screen: {
                 #[cfg(windows)]
                 let free: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>> =

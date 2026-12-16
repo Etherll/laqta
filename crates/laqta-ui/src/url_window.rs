@@ -24,7 +24,7 @@ pub(crate) fn open(url: String, qr: bool, cx: &mut App) {
         titlebar: Some(crate::chrome::titlebar(if qr { "QR code" } else { "Upload finished" })),
         window_decorations: crate::chrome::decorations(),
         app_owns_titlebar_drag: true,
-        app_id: Some(crate::APP_ID.into()),
+        app_id: Some(crate::chrome::dialog_app_id()),
         focus: true,
         ..Default::default()
     };

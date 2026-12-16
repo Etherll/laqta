@@ -1,10 +1,11 @@
 //! Image files read and decoded for the app. The file read goes through `files`; the decode and the
 //! thumbnail run on the compute pool.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use laqta_domain::Bitmap;
-use laqta_ports::AppError;
+use laqta_domain::history::is_video_name;
+use laqta_ports::{AppError, TranscodeSpec};
 
 use crate::dispatcher::App;
 use crate::files;
@@ -20,14 +21,43 @@ impl App {
     }
 
     /// Reads the image file at `path` and returns it scaled to fit `max_side` by `max_side`, keeping its aspect ratio.
+    /// For a video it is a frame from a second in (the first frame of a shorter one), taken through FFmpeg.
     pub async fn thumbnail_file(&self, path: PathBuf, max_side: u32) -> Result<Bitmap, AppError> {
-        let bytes = files::read(self.ports.spawner.as_ref(), path).await.map_err(|error| AppError::Io(error.to_string()))?;
+        let video = path.file_name().and_then(|name| name.to_str()).is_some_and(is_video_name);
+        let bytes = if video { self.video_frame(&path).await? } else { self.read_bytes(path).await? };
         let codecs = self.ports.codecs.clone();
         let work = move || -> Result<Bitmap, AppError> {
             let decoded = codecs.decode(&bytes).map_err(|error| AppError::Unreadable(error.to_string()))?;
             Ok(laqta_imaging::thumbnail(&decoded, max_side, max_side))
         };
         compute(self.ports.spawner.as_ref(), work).await
+    }
+
+    async fn read_bytes(&self, path: PathBuf) -> Result<Vec<u8>, AppError> {
+        files::read(self.ports.spawner.as_ref(), path).await.map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    /// One frame of `video` as PNG bytes. FFmpeg writes it to a temporary file, removed afterwards.
+    async fn video_frame(&self, video: &Path) -> Result<Vec<u8>, AppError> {
+        let spawner = self.ports.spawner.as_ref();
+        let unique = format!("{}-{:016x}", std::process::id(), self.ports.rng.next_u64());
+        let frame = std::env::temp_dir().join(format!("laqta-frame-{unique}.png"));
+        let mut made = Ok(());
+        // A second in skips a countdown or a first black frame; a shorter video has nothing there.
+        for at in [1.0, 0.0] {
+            let spec = TranscodeSpec { start_secs: Some(at), single_frame: true, ..TranscodeSpec::default() };
+            made = self.ports.media.transcode(video, &frame, spec).await;
+            if made.is_ok() {
+                break;
+            }
+        }
+        let bytes = match made {
+            Ok(()) => self.read_bytes(frame.clone()).await,
+            Err(error) => Err(AppError::from(error)),
+        };
+        // Also after a failure: FFmpeg may have written part of the file.
+        let _ = files::remove(spawner, frame).await;
+        bytes
     }
 
     /// Puts `image` on the clipboard through the `Clipboard` port, as a capture's copy step does, so
@@ -71,7 +101,11 @@ mod tests {
     }
 
     fn app() -> Arc<App> {
-        App::new(Ports { ..Ports::fakes() }, Settings::default())
+        app_with(Arc::new(laqta_ports::fakes::FakeMedia::default()))
+    }
+
+    fn app_with(media: Arc<dyn laqta_ports::Media>) -> Arc<App> {
+        App::new(Ports { media, ..Ports::fakes() }, Settings::default())
     }
 
     fn solid(width: u32, height: u32) -> Bitmap {
@@ -143,5 +177,19 @@ mod tests {
     fn copy_image_reaches_the_clipboard_port() {
         let image = Bitmap::new(1, 1, PixelFormat::Rgba8, Arc::from(vec![0u8; 4])).unwrap();
         assert!(block_on(app().copy_image(image)).is_ok());
+    }
+
+    #[test]
+    fn a_video_thumbnail_is_a_frame_ffmpeg_takes_from_it() {
+        let media = Arc::new(laqta_ports::fakes::FakeMedia::default());
+        *media.frame.lock().unwrap() = Some(in_compute_pool(|| laqta_imaging::encode_png(&solid(1920, 1080)).unwrap()));
+        let app = app_with(media.clone());
+
+        let thumb = in_compute_pool(|| block_on(app.thumbnail_file(std::path::PathBuf::from("/v/Laqta 1.mp4"), 400))).unwrap();
+
+        assert_eq!((thumb.width(), thumb.height()), (400, 225));
+        let calls = media.calls.lock().unwrap();
+        let frame = calls[0].strip_prefix("transcode /v/Laqta 1.mp4 ").expect("the video went to FFmpeg");
+        assert!(!std::path::Path::new(frame).is_file(), "the frame file is removed");
     }
 }

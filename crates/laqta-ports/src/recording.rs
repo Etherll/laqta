@@ -123,6 +123,11 @@ pub trait RecordingHandle: Send {
     fn abort(self: Box<Self>) -> BoxFuture<'static, Result<(), PortError>>;
     /// False once the encoder exited on its own (crash or error).
     fn is_alive(&mut self) -> bool;
+    /// Why the recording stopped on its own, once `is_alive` is false and the handle knows: the
+    /// picture or sound source's error, such as the screen share ending.
+    fn failure(&mut self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

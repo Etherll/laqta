@@ -42,7 +42,12 @@ pub fn row(item: &HistoryItem) -> HistoryRow {
         path: item.path.clone(),
         url: item.url.clone(),
         short_url: item.short_url.clone(),
-        thumbnail: item.thumbnail_path.clone().or_else(|| if item.kind == HistoryKind::Image { item.path.clone() } else { None }),
+        // A video's card shows a frame of it, which `App::thumbnail_file` takes from the file.
+        thumbnail: item.thumbnail_path.clone().or_else(|| match item.kind {
+            HistoryKind::Image => item.path.clone(),
+            HistoryKind::File if super::library::is_video(&item.file_name) => item.path.clone(),
+            _ => None,
+        }),
         tags: item.tags.clone(),
         missing: false,
     }

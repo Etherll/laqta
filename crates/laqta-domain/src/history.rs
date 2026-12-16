@@ -17,6 +17,14 @@ pub enum HistoryKind {
     Url,
 }
 
+/// A recording or another video, told by the extension of its file name.
+pub fn is_video_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["mp4", "webm", "mkv", "mov", "avi", "m4v"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// A stored entry. `time` is local time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryItem {

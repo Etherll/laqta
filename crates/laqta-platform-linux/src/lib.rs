@@ -24,7 +24,7 @@ mod wayland;
 mod window_ops;
 mod x11;
 
-pub use autostart::appimage;
+pub use autostart::{appimage, launcher};
 pub use secrets::SecretServiceStore;
 pub use session::Session;
 pub use sound::play_sound;
@@ -70,6 +70,7 @@ pub fn ports_with_token(session: Session, restore_token: Option<String>, on_toke
     let (screen, hotkeys, hover): (Arc<dyn ScreenSource>, Arc<dyn HotkeyRegistrar>, Arc<dyn HoverSource>) = match session {
         Session::X11 => (Arc::new(x11::capture::X11Screen), Arc::new(x11::hotkeys::X11Hotkeys::default()), Arc::new(x11::hover::X11Hover)),
         Session::Wayland => {
+            wayland::float_sway::start();
             (Arc::new(wayland::WaylandScreen), Arc::new(wayland::shortcuts_portal::PortalShortcuts::default()), wayland_hover())
         }
     };

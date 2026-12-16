@@ -52,7 +52,21 @@ pub(crate) fn toggle(cx: &mut App) {
     match crate::popup::open(options, cx, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
         // No Root: it paints the page colour, and the shadow area around the menu stays clear.
-        cx.new(|_| TrayPopup { menu })
+        let view = cx.new(|_| TrayPopup { menu });
+        // Close when the popup loses focus, like a menu. Only a change counts: on Wayland the first
+        // frame comes before the compositor activates the window.
+        view.update(cx, |_, cx| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                if !window.is_window_active() {
+                    // The handle and the window go together: a window left open untracked would stay
+                    // on screen, and the next tray click would open a second one.
+                    let _ = cx.global_mut::<UiState>().tray_popup.take();
+                    window.remove_window();
+                }
+            })
+            .detach();
+        });
+        view
     }) {
         Ok(handle) => cx.global_mut::<UiState>().tray_popup = Some(handle.into()),
         Err(e) => tracing::warn!("tray menu popup failed: {e:#}"),
@@ -64,14 +78,7 @@ struct TrayPopup {
 }
 
 impl Render for TrayPopup {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Close when the popup loses focus, like a menu.
-        if !window.is_window_active() {
-            // The handle and the window go together: a window left open untracked would stay on
-            // screen, and the next tray click would open a second one.
-            let _ = cx.global_mut::<UiState>().tray_popup.take();
-            window.remove_window();
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch = cx.global::<UiState>().services.dispatch.clone();
         let t = cx.theme();
         let x = crate::theme::extra(cx);

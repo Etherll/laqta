@@ -504,6 +504,22 @@ fn crashed_encoder_reports_failure_with_the_partial_file() {
 }
 
 #[test]
+fn a_recording_whose_source_stopped_says_why() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), custom_region);
+        *h.media.crash.lock().unwrap() = true;
+        *h.media.crash_reason.lock().unwrap() = Some("the screen share stopped (target not found)".into());
+        start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+        settle(&mut h);
+
+        let toasts = h.notifier.toasts.lock().unwrap();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].body, "The screen share stopped (target not found)");
+    });
+}
+
+#[test]
 fn last_recording_area_is_reused_without_asking() {
     in_pool(|| {
         let tmp = TempDir::new().unwrap();

@@ -1,6 +1,7 @@
 //! Synthetic input for scrolling capture on X11: the pointer moves to the region's point,
-//! then wheel notches or arrow and page keys go through XTEST `fake_input`. Wayland has no client
-//! input injection (it needs the RemoteDesktop portal), so every call there is `Unsupported`.
+//! then wheel notches or arrow and page keys go through XTEST `fake_input`. On Wayland the wheel goes
+//! through a wlroots virtual pointer (`wayland::virtual_pointer`); the keys and other compositors are
+//! `Unsupported`, since they need the RemoteDesktop portal.
 
 use laqta_domain::capture::ScrollMethod;
 use laqta_ports::{InputSynth, PortError};
@@ -13,7 +14,10 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
+use std::sync::{Mutex, PoisonError};
+
 use crate::session::Session;
+use crate::wayland::virtual_pointer::VirtualPointer;
 use crate::x11::fail;
 
 /// Button 5 is the wheel down; button 4 is up.
@@ -30,18 +34,36 @@ const CURRENT_TIME: u32 = 0;
 #[derive(Debug)]
 pub struct LinuxInput {
     session: Session,
+    /// The Wayland wheel's device, made on the first scroll and dropped after a failed one.
+    pointer: Mutex<Option<VirtualPointer>>,
 }
 
 impl LinuxInput {
     pub fn new(session: Session) -> Self {
-        Self { session }
+        Self { session, pointer: Mutex::new(None) }
+    }
+
+    fn wayland_wheel(&self, x: i32, y: i32, notches: u32) -> Result<(), PortError> {
+        let mut pointer = self.pointer.lock().unwrap_or_else(PoisonError::into_inner);
+        let device = match pointer.as_mut() {
+            Some(device) => device,
+            None => pointer.insert(VirtualPointer::connect()?),
+        };
+        let scrolled = device.scroll_wheel(x, y, notches);
+        if scrolled.is_err() {
+            *pointer = None;
+        }
+        scrolled
     }
 }
 
 impl InputSynth for LinuxInput {
     fn scroll(&self, x: i32, y: i32, method: ScrollMethod, amount: u32) -> Result<(), PortError> {
-        if self.session != Session::X11 {
-            return Err(PortError::Unsupported("synthetic input needs X11 or Windows".into()));
+        if self.session == Session::Wayland {
+            return match method {
+                ScrollMethod::MouseWheel => self.wayland_wheel(x, y, amount),
+                _ => Err(PortError::Unsupported("on Wayland only the mouse wheel scrolls on its own".into())),
+            };
         }
         let key = scroll_keysym(method)?;
         let (root_x, root_y) = (root_coord(x)?, root_coord(y)?);
@@ -128,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn wayland_refuses_every_method_before_touching_x11() {
-        for method in [ScrollMethod::MouseWheel, ScrollMethod::DownArrow, ScrollMethod::PageDown, ScrollMethod::ScrollMessage] {
+    fn wayland_refuses_every_method_but_the_wheel_before_touching_x11() {
+        for method in [ScrollMethod::DownArrow, ScrollMethod::PageDown, ScrollMethod::ScrollMessage] {
             let refused = LinuxInput::new(Session::Wayland).scroll(10, 10, method, 2);
-            assert!(matches!(refused, Err(PortError::Unsupported(msg)) if msg == "synthetic input needs X11 or Windows"));
+            assert!(matches!(refused, Err(PortError::Unsupported(msg)) if msg == "on Wayland only the mouse wheel scrolls on its own"));
         }
     }
 

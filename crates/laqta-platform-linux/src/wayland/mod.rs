@@ -2,10 +2,14 @@ pub mod capture_kwin;
 pub mod capture_portal;
 pub mod capture_wayshot;
 pub mod exclude_kwin;
+pub mod float_sway;
+pub mod highlight_kwin;
 pub mod hover_kwin;
 pub mod hover_sway;
 pub mod layout;
 pub mod shortcuts_portal;
+pub mod virtual_pointer;
+pub mod window_ops_sway;
 
 use laqta_domain::Frame;
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};

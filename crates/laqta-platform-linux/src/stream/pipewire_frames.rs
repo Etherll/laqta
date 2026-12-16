@@ -288,13 +288,41 @@ pub(crate) struct Crop {
     pub height: u32,
 }
 
-/// The byte order of a negotiated 4-byte format. The alpha or padding byte is ignored.
+/// Where a negotiated format keeps blue, green and red in a pixel, and how many bytes a pixel takes.
+/// An alpha or padding byte is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Channels {
-    /// Blue, green, red (BGRx and BGRA).
-    Bgr,
-    /// Red, green, blue (RGBx).
-    Rgb,
+pub(crate) struct Channels {
+    bytes: usize,
+    blue: usize,
+    green: usize,
+    red: usize,
+}
+
+impl Channels {
+    /// BGRx and BGRA, Laqta's own order.
+    pub(crate) const BGRX: Self = Self { bytes: 4, blue: 0, green: 1, red: 2 };
+    /// RGBx and RGBA.
+    pub(crate) const RGBX: Self = Self { bytes: 4, blue: 2, green: 1, red: 0 };
+    /// xBGR and ABGR.
+    pub(crate) const XBGR: Self = Self { bytes: 4, blue: 1, green: 2, red: 3 };
+    /// xRGB and ARGB.
+    pub(crate) const XRGB: Self = Self { bytes: 4, blue: 3, green: 2, red: 1 };
+    /// Packed 24-bit BGR.
+    pub(crate) const BGR: Self = Self { bytes: 3, blue: 0, green: 1, red: 2 };
+    /// Packed 24-bit RGB, the only shared-memory format some wlroots compositors offer.
+    pub(crate) const RGB: Self = Self { bytes: 3, blue: 2, green: 1, red: 0 };
+
+    fn of(format: VideoFormat) -> Option<Self> {
+        Some(match format {
+            VideoFormat::BGRx | VideoFormat::BGRA => Self::BGRX,
+            VideoFormat::RGBx | VideoFormat::RGBA => Self::RGBX,
+            VideoFormat::xBGR | VideoFormat::ABGR => Self::XBGR,
+            VideoFormat::xRGB | VideoFormat::ARGB => Self::XRGB,
+            VideoFormat::BGR => Self::BGR,
+            VideoFormat::RGB => Self::RGB,
+            _ => return None,
+        })
+    }
 }
 
 /// A frame's pixels: `width` by `height`, with `stride` bytes per row.
@@ -307,7 +335,7 @@ pub(crate) struct Source<'a> {
 }
 
 /// Copies `crop` out of `src` as BGRA with alpha 255. Pixels outside the frame are black, and so is
-/// a row that the buffer is too short to hold. Each row of a BGR source is one slice copy.
+/// a row that the buffer is too short to hold. Each row of a BGRx source is one slice copy.
 pub(crate) fn crop_bgra(src: &Source<'_>, crop: Crop) -> Arc<[u8]> {
     let (width, height) = (crop.width as usize, crop.height as usize);
     // Collecting from an exact-size iterator allocates the `Arc` once, so the pixels are never copied again.
@@ -318,14 +346,17 @@ pub(crate) fn crop_bgra(src: &Source<'_>, crop: Crop) -> Arc<[u8]> {
     if !columns.is_empty() && width > 0 {
         for (row, line) in pixels.chunks_exact_mut(width * 4).enumerate() {
             let Some(sy) = visible_index(crop.y + row as i64, src.height) else { continue };
-            let from = src.bytes.get(sy * src.stride..).and_then(|from| from.get(sx * 4..(sx + columns.len()) * 4));
+            let size = src.order.bytes;
+            let from = src.bytes.get(sy * src.stride..).and_then(|from| from.get(sx * size..(sx + columns.len()) * size));
             let to = line.get_mut(columns.start * 4..columns.end * 4);
             let (Some(from), Some(to)) = (from, to) else { continue };
-            match src.order {
-                Channels::Bgr => to.copy_from_slice(from),
-                Channels::Rgb => {
-                    for (dst, px) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
-                        *dst = [px[2], px[1], px[0], 0];
+            if src.order == Channels::BGRX {
+                to.copy_from_slice(from);
+            } else {
+                let Channels { blue, green, red, .. } = src.order;
+                for (dst, px) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.chunks_exact(size)) {
+                    if let (Some(&b), Some(&g), Some(&r)) = (px.get(blue), px.get(green), px.get(red)) {
+                        *dst = [b, g, r, 0];
                     }
                 }
             }
@@ -373,7 +404,7 @@ fn crop_buffer(format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo
     if buffer.corrupted {
         return None;
     }
-    let row_bytes = (format.width as usize).checked_mul(4)?;
+    let row_bytes = (format.width as usize).checked_mul(format.order.bytes)?;
     if row_bytes == 0 || format.height == 0 {
         return None;
     }
@@ -440,7 +471,8 @@ impl Frames {
             Err(message) => Err(StartError::Other(PortError::Failed(message.clone()))),
         };
         self.settle(outcome);
-        self.shared.finish(end);
+        // Seen only once the recording has started, so it says what stopped.
+        self.shared.finish(end.map_err(|message| format!("the screen share stopped ({message})")));
         self.quit();
     }
 
@@ -457,12 +489,7 @@ impl Frames {
         if info.parse(param).is_err() {
             return;
         }
-        let format = info.format();
-        let order = if format == VideoFormat::BGRx || format == VideoFormat::BGRA {
-            Channels::Bgr
-        } else if format == VideoFormat::RGBx {
-            Channels::Rgb
-        } else {
+        let Some(order) = Channels::of(info.format()) else {
             self.end(Err("PipeWire negotiated a pixel format that Laqta cannot read".into()));
             return;
         };
@@ -544,10 +571,13 @@ fn run(
             format: None,
             ready: Some(ready.clone()),
         })
-        .state_changed(|_, frames, _old, new| match new {
-            StreamState::Error(message) => frames.end(Err(message)),
-            StreamState::Unconnected => frames.end(Ok(())),
-            _ => {}
+        .state_changed(|_, frames, old, new| {
+            tracing::debug!(?old, ?new, "screen stream state");
+            match new {
+                StreamState::Error(message) => frames.end(Err(message)),
+                StreamState::Unconnected => frames.end(Ok(())),
+                _ => {}
+            }
         })
         .param_changed(|_, frames, id, param| frames.negotiate(id, param))
         .process(|stream, frames| {
@@ -584,7 +614,14 @@ fn run(
         return fail(&ready, "PipeWire format pod is malformed".into());
     };
     let mut params = [format];
-    if let Err(e) = stream.connect(Direction::Input, Some(node_id), StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params) {
+    // Without DONT_RECONNECT a stream whose portal went away waits in Paused, and the recording
+    // goes on repeating its last frame; with it the stream fails and the recording stops.
+    if let Err(e) = stream.connect(
+        Direction::Input,
+        Some(node_id),
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::DONT_RECONNECT,
+        &mut params,
+    ) {
         return fail(&ready, format!("PipeWire connect: {e}"));
     }
     mainloop.run();
@@ -595,9 +632,9 @@ fn fail(ready: &mpsc::Sender<Result<(), StartError>>, message: String) {
     let _ = ready.send(Err(StartError::Other(PortError::Failed(message))));
 }
 
-/// The `EnumFormat` pod the stream asks for: raw video in BGRx, BGRA or RGBx at any size and up to
-/// the requested rate (as `framerate` and `maxFramerate`). It names no modifier, so the producer hands
-/// over shared-memory buffers.
+/// The `EnumFormat` pod the stream asks for: raw video in any 8-bit RGB layout `Channels` reads, at
+/// any size and up to the requested rate (as `framerate` and `maxFramerate`). It names no modifier, so
+/// the producer hands over shared-memory buffers.
 fn format_pod(fps: u32) -> Result<Vec<u8>, String> {
     let fps = fps.max(1);
     let object = pipewire::spa::pod::object!(
@@ -613,7 +650,14 @@ fn format_pod(fps: u32) -> Result<Vec<u8>, String> {
             VideoFormat::BGRx,
             VideoFormat::BGRx,
             VideoFormat::BGRA,
-            VideoFormat::RGBx
+            VideoFormat::RGBx,
+            VideoFormat::RGBA,
+            VideoFormat::xBGR,
+            VideoFormat::ABGR,
+            VideoFormat::xRGB,
+            VideoFormat::ARGB,
+            VideoFormat::RGB,
+            VideoFormat::BGR
         ),
         pipewire::spa::pod::property!(
             FormatProperties::VideoSize,
@@ -678,15 +722,49 @@ mod tests {
         // 2x2 BGRx with 4 bytes of padding per row. The padding and the x byte are not copied.
         let bytes = [1, 2, 3, 9, 4, 5, 6, 9, 0xEE, 0xEE, 0xEE, 0xEE, 7, 8, 9, 9, 10, 11, 12, 9, 0xEE, 0xEE, 0xEE, 0xEE];
         let crop = Crop { x: 0, y: 0, width: 2, height: 2 };
-        let out = crop_bgra(&source(&bytes, 12, 2, 2, Channels::Bgr), crop);
+        let out = crop_bgra(&source(&bytes, 12, 2, 2, Channels::BGRX), crop);
         assert_eq!(&*out, [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
     }
 
     #[test]
     fn rgbx_swaps_red_and_blue() {
         let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
-        let out = crop_bgra(&source(&[1, 2, 3, 0], 4, 1, 1, Channels::Rgb), crop);
+        let out = crop_bgra(&source(&[1, 2, 3, 0], 4, 1, 1, Channels::RGBX), crop);
         assert_eq!(&*out, [3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn packed_rgb_and_bgr_read_three_bytes_a_pixel() {
+        // 2x1 with 2 bytes of padding after the row.
+        let bytes = [1, 2, 3, 4, 5, 6, 0xEE, 0xEE];
+        let crop = Crop { x: 0, y: 0, width: 2, height: 1 };
+        assert_eq!(&*crop_bgra(&source(&bytes, 8, 2, 1, Channels::RGB), crop), [3, 2, 1, 255, 6, 5, 4, 255]);
+        assert_eq!(&*crop_bgra(&source(&bytes, 8, 2, 1, Channels::BGR), crop), [1, 2, 3, 255, 4, 5, 6, 255]);
+        let second = Crop { x: 1, y: 0, width: 1, height: 1 };
+        assert_eq!(&*crop_bgra(&source(&bytes, 8, 2, 1, Channels::RGB), second), [6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn a_leading_alpha_or_padding_byte_is_skipped() {
+        let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
+        assert_eq!(&*crop_bgra(&source(&[9, 1, 2, 3], 4, 1, 1, Channels::XRGB), crop), [3, 2, 1, 255]);
+        assert_eq!(&*crop_bgra(&source(&[9, 1, 2, 3], 4, 1, 1, Channels::XBGR), crop), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn every_offered_format_is_one_the_crop_reads() {
+        for format in [VideoFormat::RGB, VideoFormat::BGR, VideoFormat::BGRx, VideoFormat::ARGB, VideoFormat::xBGR, VideoFormat::RGBA] {
+            assert!(Channels::of(format).is_some(), "{format:?}");
+        }
+        assert_eq!(Channels::of(VideoFormat::I420), None);
+    }
+
+    #[test]
+    fn a_packed_rgb_buffer_needs_three_bytes_a_pixel() {
+        let format = Negotiated { order: Channels::RGB, width: 2, height: 2 };
+        // Two rows of 6 bytes: 12 is enough, where a 4-byte format would need 16.
+        assert!(crop_buffer(format, WHOLE, &[7u8; 12], buffer(12)).is_some());
+        assert!(crop_buffer(format, WHOLE, &[7u8; 12], buffer(11)).is_none());
     }
 
     #[test]
@@ -694,7 +772,7 @@ mod tests {
         // 3x2 frame: pixel (c, r) holds [c, r, 0, 0].
         let bytes: Vec<u8> = (0..2u8).flat_map(|r| (0..3u8).flat_map(move |c| [c, r, 0, 0])).collect();
         let crop = Crop { x: 1, y: 1, width: 2, height: 1 };
-        let out = crop_bgra(&source(&bytes, 12, 3, 2, Channels::Bgr), crop);
+        let out = crop_bgra(&source(&bytes, 12, 3, 2, Channels::BGRX), crop);
         assert_eq!(&*out, [1, 1, 0, 255, 2, 1, 0, 255]);
     }
 
@@ -702,7 +780,7 @@ mod tests {
     fn crops_an_offset_window_of_an_rgb_frame() {
         let bytes: Vec<u8> = (0..2u8).flat_map(|r| (0..3u8).flat_map(move |c| [c, r, 7, 0])).collect();
         let crop = Crop { x: 1, y: 1, width: 2, height: 1 };
-        let out = crop_bgra(&source(&bytes, 12, 3, 2, Channels::Rgb), crop);
+        let out = crop_bgra(&source(&bytes, 12, 3, 2, Channels::RGBX), crop);
         assert_eq!(&*out, [7, 1, 1, 255, 7, 1, 2, 255]);
     }
 
@@ -710,19 +788,19 @@ mod tests {
     fn pixels_outside_the_frame_are_black() {
         // Crop starts one column left of a 1x1 frame and is two columns wide: column 0 is black.
         let crop = Crop { x: -1, y: 0, width: 2, height: 1 };
-        let out = crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::Bgr), crop);
+        let out = crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::BGRX), crop);
         assert_eq!(&*out, [0, 0, 0, 255, 5, 6, 7, 255]);
         let below = Crop { x: 0, y: 3, width: 1, height: 1 };
-        assert_eq!(&*crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::Bgr), below), [0, 0, 0, 255]);
+        assert_eq!(&*crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::BGRX), below), [0, 0, 0, 255]);
         // The crop reaches past the right edge: the last column is black.
         let right = Crop { x: 0, y: 0, width: 2, height: 1 };
-        assert_eq!(&*crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::Bgr), right), [5, 6, 7, 255, 0, 0, 0, 255]);
+        assert_eq!(&*crop_bgra(&source(&[5, 6, 7, 0], 4, 1, 1, Channels::BGRX), right), [5, 6, 7, 255, 0, 0, 0, 255]);
     }
 
     #[test]
     fn a_short_buffer_leaves_its_rows_black_instead_of_panicking() {
         let crop = Crop { x: 0, y: 0, width: 2, height: 2 };
-        let out = crop_bgra(&source(&[1, 2, 3, 0, 4, 5, 6, 0], 8, 2, 2, Channels::Bgr), crop);
+        let out = crop_bgra(&source(&[1, 2, 3, 0, 4, 5, 6, 0], 8, 2, 2, Channels::BGRX), crop);
         assert_eq!(&*out, [1, 2, 3, 255, 4, 5, 6, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
     }
 
@@ -835,7 +913,7 @@ mod tests {
     }
 
     fn negotiated(width: u32, height: u32) -> Negotiated {
-        Negotiated { order: Channels::Bgr, width, height }
+        Negotiated { order: Channels::BGRX, width, height }
     }
 
     fn buffer(size: usize) -> BufferInfo {
