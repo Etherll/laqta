@@ -81,6 +81,11 @@ pub(crate) async fn exists(spawner: &dyn Spawner, path: PathBuf) -> bool {
     blocking(spawner, move || path.exists()).await
 }
 
+/// `path` with every link and `..` resolved, or `None` when there is no such file.
+pub(crate) async fn canonical(spawner: &dyn Spawner, path: PathBuf) -> Option<PathBuf> {
+    blocking(spawner, move || std::fs::canonicalize(&path).ok()).await
+}
+
 /// Creates the parent folders, writes `<path>.part`, then renames it to `path`. A failed attempt
 /// removes the `.part` file and returns the original error.
 pub(crate) async fn save_atomic(spawner: &dyn Spawner, path: PathBuf, bytes: Vec<u8>) -> io::Result<()> {

@@ -22,6 +22,8 @@ use crate::task::{compute, panic_message, reason};
 
 /// How many unfingerprinted history entries one Lens request tries to fingerprint.
 const FINGERPRINT_BATCH: usize = 50;
+/// How long a search's form page stays in the temp folder. The browser reads it as it opens; this is a wide margin.
+const FORM_PAGE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
 /// How many colours the palette section gives.
 const PALETTE_SIZE: usize = 8;
 
@@ -261,14 +263,23 @@ impl App {
                     return open_page(&ports, page).map(|page| LensSearch { page, hosted: None, opened: true });
                 }
                 Some(Ok(SearchPage::Form(html))) => {
-                    // The browser has to make the upload itself: the page goes to a file it opens. The file holds the
-                    // image, so it is replaced by the next search on the same engine rather than kept per search, and
-                    // only this user may read it: the temp folder is shared on Linux.
-                    let path = std::env::temp_dir().join(format!("laqta-lens-{}.html", engine.id()));
+                    // The browser has to make the upload itself: the page goes to a file it opens. Each search gets its
+                    // own file, so two windows never swap images, and a name no one can guess ahead. The file holds the
+                    // image, so only this user may read it (the temp folder is shared on Linux) and it is removed once
+                    // the browser has long since read it. If the app quits first, it is left in the temp folder.
+                    let unique = format!("{}-{:016x}", std::process::id(), ports.rng.next_u64());
+                    let path = std::env::temp_dir().join(format!("laqta-lens-{}-{unique}.html", engine.id()));
                     files::save_private(ports.spawner.as_ref(), path.clone(), html.into_bytes())
                         .await
                         .map_err(|error| AppError::Io(error.to_string()))?;
-                    ports.shell.open_path(&path).map_err(AppError::from)?;
+                    let opened = ports.shell.open_path(&path).map_err(AppError::from);
+                    let cleanup = Arc::clone(&ports);
+                    let doomed = path.clone();
+                    ports.spawner.spawn(Box::pin(async move {
+                        cleanup.clock.sleep(FORM_PAGE_LIFETIME).await;
+                        let _ = files::remove(cleanup.spawner.as_ref(), doomed).await;
+                    }));
+                    opened?;
                     return Ok(LensSearch { page: path.display().to_string(), hosted: None, opened: true });
                 }
                 Some(Err(PortError::Unsupported(_))) | None => {}
@@ -377,14 +388,20 @@ async fn similar_captures(
         // the limit only after them. `similar` reads every fingerprint whatever the limit, so this costs no more.
         blocking(ports.spawner.as_ref(), move || lookup.similar(fingerprint, max_distance, usize::MAX)).await?
     };
-    // A file deleted since it was fingerprinted has nothing to show or open.
+    // The source may be named another way than its history entry (`..`, a link), so both are compared resolved. A
+    // file deleted since it was fingerprinted resolves to nothing and has nothing to show or open.
+    let source = match source {
+        Some(path) => files::canonical(ports.spawner.as_ref(), path.to_path_buf()).await,
+        None => None,
+    };
     let mut kept = Vec::with_capacity(limit);
-    for entry in entries.into_iter().filter(|entry| Some(entry.path.as_path()) != source) {
+    for entry in entries {
         if kept.len() == limit {
             break;
         }
-        if files::exists(ports.spawner.as_ref(), entry.path.clone()).await {
-            kept.push(entry);
+        match files::canonical(ports.spawner.as_ref(), entry.path.clone()).await {
+            Some(resolved) if Some(&resolved) != source.as_ref() => kept.push(entry),
+            _ => {}
         }
     }
     Ok(kept)

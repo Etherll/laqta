@@ -755,7 +755,8 @@ impl SettingsWindow {
     }
 
     fn lens_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let lens = self.draft.lens.clone();
+        // A hand-edited settings file can hold any number; the steppers work within the allowed ranges.
+        let lens = self.draft.lens.clamped();
         let engines: Vec<widgets::Choice> = SearchEngine::ALL
             .into_iter()
             .map(|engine| {
@@ -827,7 +828,7 @@ impl SettingsWindow {
         set: fn(&mut Settings, usize),
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (less, more) = (value.saturating_sub(1).max(min), (value + 1).min(max));
+        let (less, more) = (value.saturating_sub(1).max(min), value.saturating_add(1).min(max));
         widgets::stepper(
             id,
             label,

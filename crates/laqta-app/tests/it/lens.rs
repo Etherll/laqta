@@ -159,6 +159,26 @@ fn the_source_entry_is_left_out_of_the_similar_captures() {
     assert_eq!(paths, vec![other]);
 }
 
+/// A source named through `..` is still the capture its history entry names, and is not similar to itself.
+#[test]
+fn the_source_named_another_way_is_not_listed_as_similar_to_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let capture = dir.path().join("cap.png");
+    std::fs::write(&capture, b"cap").unwrap();
+    let phash = in_pool(|| laqta_imaging::lens::phash(&image()));
+    let app = App::new(Ports::fakes(), Settings::default());
+    app.attach_history_lookup(Arc::new(FakeHistoryLookup { entries: Mutex::new(vec![(1, capture, Some(phash))]) }));
+
+    let updates = run_lens(&app, image(), Some(dir.path().join("sub/../cap.png")));
+
+    let similar = updates.iter().find_map(|u| match u {
+        LensUpdate::Similar(entries) => Some(entries.clone()),
+        _ => None,
+    });
+    assert_eq!(similar.map(|entries| entries.len()), Some(0));
+}
+
 /// Deleted files nearer than a real match do not crowd it out of a short list.
 #[test]
 fn deleted_files_do_not_crowd_a_real_match_out_of_the_list() {
@@ -458,11 +478,30 @@ fn a_form_page_is_written_to_a_file_the_browser_opens() {
 
     let found = in_pool(|| block_on(app.lens_search(image(), SearchEngine::GoogleLens))).unwrap();
 
-    let path = std::env::temp_dir().join("laqta-lens-google-lens.html");
-    assert_eq!(found, LensSearch { page: path.display().to_string(), hosted: None, opened: true });
+    let path = PathBuf::from(&found.page);
+    assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("laqta-lens-google-lens-") && name.ends_with(".html"), "got {name}");
+    assert_eq!((found.hosted, found.opened), (None, true));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "<form>posts the image</form>");
-    assert_eq!(shell.opened.lock().unwrap().as_slice(), [path], "the browser opens the page, which makes the upload");
+    assert_eq!(shell.opened.lock().unwrap().as_slice(), std::slice::from_ref(&path), "the browser opens the page, which makes the upload");
     assert!(shell.urls.lock().unwrap().is_empty());
+    let _ = std::fs::remove_file(path);
+}
+
+/// Two windows searching one engine at once each send their own image.
+#[test]
+fn each_form_search_writes_its_own_page() {
+    let visual = Arc::new(FakeVisualSearch::default());
+    *visual.form.lock().unwrap() = Some("<form>posts the image</form>".into());
+    let app = App::new(Ports { visual_search: visual, ..Ports::fakes() }, Settings::default());
+
+    let first = in_pool(|| block_on(app.lens_search(image(), SearchEngine::Bing))).unwrap();
+    let second = in_pool(|| block_on(app.lens_search(image(), SearchEngine::Bing))).unwrap();
+
+    assert_ne!(first.page, second.page);
+    let _ = std::fs::remove_file(first.page);
+    let _ = std::fs::remove_file(second.page);
 }
 
 /// The page holds the whole capture and sits in the temp folder, which other users share on Linux: only this user may

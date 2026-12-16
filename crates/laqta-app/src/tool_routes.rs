@@ -200,8 +200,8 @@ impl App {
     }
 
     async fn read_image(&self, path: PathBuf) -> Result<laqta_domain::Bitmap, AppError> {
-        let bytes = crate::files::read(self.ports.spawner.as_ref(), path).await.map_err(|e| AppError::Io(e.to_string()))?;
-        self.ports.codecs.decode(&bytes).map_err(|e| AppError::Io(e.to_string()))
+        // Decoding a large image takes a while, so it runs on the compute pool rather than the app's async worker.
+        self.decode_file(path).await
     }
 
     /// OCR of an image file: its text is copied and shown in the result window.
