@@ -257,7 +257,9 @@ impl App {
                 SearchUpload::ViaDestination => None,
             };
             match direct {
-                Some(Ok(SearchPage::Url(page))) => return open_page(&ports, page).map(|page| LensSearch { page, hosted: None }),
+                Some(Ok(SearchPage::Url(page))) => {
+                    return open_page(&ports, page).map(|page| LensSearch { page, hosted: None, opened: true });
+                }
                 Some(Ok(SearchPage::Form(html))) => {
                     // The browser has to make the upload itself: the page goes to a file it opens. The file holds the
                     // image, so it is replaced by the next search on the same engine rather than kept per search, and
@@ -267,7 +269,7 @@ impl App {
                         .await
                         .map_err(|error| AppError::Io(error.to_string()))?;
                     ports.shell.open_path(&path).map_err(AppError::from)?;
-                    return Ok(LensSearch { page: path.display().to_string(), hosted: None });
+                    return Ok(LensSearch { page: path.display().to_string(), hosted: None, opened: true });
                 }
                 Some(Err(PortError::Unsupported(_))) | None => {}
                 Some(Err(error)) => return Err(AppError::from(error)),
@@ -288,8 +290,16 @@ impl App {
             let uploaded = destination.upload(request, progress).await.map_err(AppError::from)?;
             let link = uploaded.url.ok_or_else(|| AppError::Network("the image host returned no link".to_owned()))?;
             let hosted = HostedCopy { host: destination.name().to_owned(), url: link.clone(), deletion_url: uploaded.deletion_url };
-            let page = open_page(&ports, engine.by_url(&link))?;
-            Ok(LensSearch { page, hosted: Some(hosted) })
+            // The copy is up and public whatever the browser does, so a page that fails to open still hands it back.
+            let page = engine.by_url(&link);
+            let opened = match ports.shell.open_url(&page) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't open the {} page", engine.label());
+                    false
+                }
+            };
+            Ok(LensSearch { page, hosted: Some(hosted), opened })
         })
     }
 
@@ -306,6 +316,9 @@ pub struct LensSearch {
     pub page: String,
     /// The copy uploaded to the user's image host on the way, when the engine was given a link.
     pub hosted: Option<HostedCopy>,
+    /// Whether the browser opened `page`. Only a search with a `hosted` copy reports false; any other failure to open
+    /// is an error.
+    pub opened: bool,
 }
 
 /// An image Lens left on the user's image host. It is public until deleted, and no history entry records it, so the

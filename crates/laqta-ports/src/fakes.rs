@@ -132,6 +132,8 @@ pub struct FakeShell {
     pub runs: Mutex<Vec<(PathBuf, Vec<String>, bool)>>,
     /// Exit codes for the next `run` calls, in order. An empty queue exits with 0.
     pub exit_codes: Mutex<std::collections::VecDeque<i32>>,
+    /// `open_url` fails, as with no browser to open, after recording the URL.
+    pub refuse_urls: std::sync::atomic::AtomicBool,
 }
 
 impl Shell for FakeShell {
@@ -145,6 +147,9 @@ impl Shell for FakeShell {
     }
     fn open_url(&self, url: &str) -> Result<(), PortError> {
         self.urls.lock().unwrap().push(url.to_string());
+        if self.refuse_urls.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PortError::Failed("no browser".to_owned()));
+        }
         Ok(())
     }
     fn print(&self, path: &Path) -> Result<(), PortError> {

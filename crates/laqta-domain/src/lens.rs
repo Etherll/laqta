@@ -97,6 +97,21 @@ fn run_end(text: &str, from: usize, keep: impl Fn(char) -> bool) -> usize {
 
 const URL_TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '\'', '"'];
 
+/// `s` without the punctuation that ends the sentence around it. A closing bracket stays when the URL opened it, as
+/// in `wiki/Rust_(film)` or `http://[::1]`.
+fn trim_url_end(s: &str) -> &str {
+    let mut end = s.len();
+    while let Some(c) = s[..end].chars().next_back() {
+        let body = &s[..end];
+        let opened = |open: char, close: char| body.matches(open).count() >= body.matches(close).count();
+        if !URL_TRAILING.contains(&c) || (c == ')' && opened('(', ')')) || (c == ']' && opened('[', ']')) {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    &s[..end]
+}
+
 /// Length of the URL prefix at the start of `s` (`https://`, `http://` or `www.`), if any.
 fn url_prefix(s: &str) -> Option<usize> {
     let starts = |p: &str| s.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p));
@@ -117,7 +132,7 @@ fn urls(text: &str) -> Vec<Entity> {
         let rest = &text[start..];
         let Some(prefix) = url_prefix(rest) else { continue };
         let run = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let body = rest[..run].trim_end_matches(URL_TRAILING);
+        let body = trim_url_end(&rest[..run]);
         if !body.get(prefix..).is_some_and(|tail| tail.chars().any(char::is_alphanumeric)) {
             continue;
         }
@@ -660,6 +675,19 @@ mod tests {
 
     fn normalized(text: &str, kind: EntityKind) -> Vec<String> {
         extract_entities(text).into_iter().filter(|e| e.kind == kind).map(|e| e.normalized).collect()
+    }
+
+    #[test]
+    fn a_url_keeps_a_closing_bracket_it_opened() {
+        assert_eq!(
+            normalized("see https://en.wikipedia.org/wiki/Rust_(programming_language).", EntityKind::Url),
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            normalized("(https://en.wikipedia.org/wiki/Rust_(film))", EntityKind::Url),
+            ["https://en.wikipedia.org/wiki/Rust_(film)"]
+        );
+        assert_eq!(normalized("at http://[::1], then", EntityKind::Url), ["http://[::1]"]);
     }
 
     #[test]

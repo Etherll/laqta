@@ -474,7 +474,11 @@ impl LensWindow {
                     this.notice = Some(match result {
                         Ok(found) => match found.hosted {
                             Some(copy) => {
-                                let line = format!("Opened {}. A copy of the image is on {}", engine.label(), copy.host);
+                                let line = if found.opened {
+                                    format!("Opened {}. A copy of the image is on {}", engine.label(), copy.host)
+                                } else {
+                                    format!("Couldn't open {} in the browser. A copy of the image is on {}", engine.label(), copy.host)
+                                };
                                 this.hosted = Some(copy);
                                 line
                             }

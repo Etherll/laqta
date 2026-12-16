@@ -232,7 +232,7 @@ fn a_direct_engine_opens_its_page_and_the_rest_go_through_the_image_host() {
 
     let google = format!("https://search.test/{}", SearchEngine::GoogleLens.id());
     let opened = in_pool(|| block_on(app.lens_search(image(), SearchEngine::GoogleLens)));
-    assert_eq!(opened.ok(), Some(LensSearch { page: google.clone(), hosted: None }));
+    assert_eq!(opened.ok(), Some(LensSearch { page: google.clone(), hosted: None, opened: true }));
     assert_eq!(shell.urls.lock().unwrap().as_slice(), [google]);
     assert!(host.requests.lock().unwrap().is_empty());
 
@@ -240,7 +240,11 @@ fn a_direct_engine_opens_its_page_and_the_rest_go_through_the_image_host() {
     let opened = in_pool(|| block_on(app.lens_search(image(), SearchEngine::TinEye)));
     let hosted =
         HostedCopy { host: "catbox".into(), url: "https://img.test/a.png".into(), deletion_url: Some("https://img.test/delete/a".into()) };
-    assert_eq!(opened.ok(), Some(LensSearch { page: tineye.clone(), hosted: Some(hosted) }), "the copy on the host is reported");
+    assert_eq!(
+        opened.ok(),
+        Some(LensSearch { page: tineye.clone(), hosted: Some(hosted), opened: true }),
+        "the copy on the host is reported"
+    );
     assert_eq!(shell.urls.lock().unwrap().last(), Some(&tineye));
     let requests = host.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -279,6 +283,30 @@ fn via_destination_uploads_even_for_an_engine_that_takes_a_direct_upload() {
     assert_eq!(opened.map(|found| found.page).ok(), Some(SearchEngine::Bing.by_url("https://img.test/b.png")));
     assert!(visual.calls.lock().unwrap().is_empty());
     assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_page_that_fails_to_open_still_hands_back_the_uploaded_copy() {
+    let shell = Arc::new(FakeShell::default());
+    shell.refuse_urls.store(true, std::sync::atomic::Ordering::Relaxed);
+    let host = Arc::new(FakeDestination::new(
+        "catbox",
+        vec![Ok(UploadResult {
+            url: Some("https://img.test/c.png".into()),
+            thumbnail_url: None,
+            deletion_url: Some("https://img.test/delete/c".into()),
+            response: String::new(),
+        })],
+    ));
+    let uploaders = Arc::new(FakeUploaders::default());
+    uploaders.destinations.lock().unwrap().push(host.clone());
+    let app = App::new(Ports { shell: shell.clone(), uploaders, ..Ports::fakes() }, host_settings("catbox"));
+
+    let found = in_pool(|| block_on(app.lens_search(image(), SearchEngine::TinEye))).expect("the upload went through");
+
+    let hosted =
+        HostedCopy { host: "catbox".into(), url: "https://img.test/c.png".into(), deletion_url: Some("https://img.test/delete/c".into()) };
+    assert_eq!(found, LensSearch { page: SearchEngine::TinEye.by_url("https://img.test/c.png"), hosted: Some(hosted), opened: false });
 }
 
 /// Settings whose image uploads go to `destination`.
@@ -431,7 +459,7 @@ fn a_form_page_is_written_to_a_file_the_browser_opens() {
     let found = in_pool(|| block_on(app.lens_search(image(), SearchEngine::GoogleLens))).unwrap();
 
     let path = std::env::temp_dir().join("laqta-lens-google-lens.html");
-    assert_eq!(found, LensSearch { page: path.display().to_string(), hosted: None });
+    assert_eq!(found, LensSearch { page: path.display().to_string(), hosted: None, opened: true });
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "<form>posts the image</form>");
     assert_eq!(shell.opened.lock().unwrap().as_slice(), [path], "the browser opens the page, which makes the upload");
     assert!(shell.urls.lock().unwrap().is_empty());
