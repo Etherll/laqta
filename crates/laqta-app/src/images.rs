@@ -51,8 +51,11 @@ impl App {
                 break;
             }
         }
-        made?;
-        let bytes = self.read_bytes(frame.clone()).await;
+        let bytes = match made {
+            Ok(()) => self.read_bytes(frame.clone()).await,
+            Err(error) => Err(AppError::from(error)),
+        };
+        // Also after a failure: FFmpeg may have written part of the file.
         let _ = files::remove(spawner, frame).await;
         bytes
     }
