@@ -2,6 +2,7 @@ pub mod capture_kwin;
 pub mod capture_portal;
 pub mod capture_wayshot;
 pub mod exclude_kwin;
+pub mod float_sway;
 pub mod hover_kwin;
 pub mod hover_sway;
 pub mod layout;
