@@ -202,14 +202,14 @@ impl App {
             let (max_distance, limit) = (lens.similar_max_distance, lens.similar_limit);
             let image = image.clone();
             async move {
+                let Some(lookup) = lookup else {
+                    return on(LensUpdate::Failed(LensSection::Similar, "history is turned off".to_owned()));
+                };
                 let spawner = Arc::clone(&ports.spawner);
                 let hash = move || Ok(laqta_imaging::lens::phash(&image));
                 let fingerprint = match compute(spawner.as_ref(), hash).await {
                     Ok(fingerprint) => fingerprint,
                     Err(error) => return on(LensUpdate::Failed(LensSection::Similar, reason(&error))),
-                };
-                let Some(lookup) = lookup else {
-                    return on(LensUpdate::Failed(LensSection::Similar, "history is turned off".to_owned()));
                 };
                 let found = similar_captures(&ports, &lookup, &skipped, fingerprint, source.as_deref(), max_distance, limit).await;
                 match found {

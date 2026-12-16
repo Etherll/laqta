@@ -155,6 +155,8 @@ pub fn reset(scope: Scope, draft: &mut Settings, defaults: &Settings) {
             draft.models.clone_from(&defaults.models);
             draft.models.custom = custom;
             draft.cloud.clone_from(&defaults.cloud);
+            // The Lens section sits on the AI features page.
+            draft.lens.clone_from(&defaults.lens);
         }
         Scope::Integration => {
             draft.run_as_admin = defaults.run_as_admin;
@@ -441,6 +443,18 @@ mod tests {
         assert_eq!(changed(Scope::All, &s, &d), 2, "Reset all counts them too");
         reset(Scope::All, &mut s, &d);
         assert!(!s.run_as_admin && !s.hotkeys_via_hook);
+    }
+
+    #[test]
+    fn the_ai_page_owns_the_lens_settings() {
+        let d = defaults();
+        let mut s = d.clone();
+        s.lens.similar_limit = 7;
+        s.lens.identify_objects = !d.lens.identify_objects;
+        assert_eq!(changed(Scope::Models, &s, &d), 2);
+        assert_eq!(changed(Scope::All, &s, &d), 2, "Reset all counts them too");
+        reset(Scope::All, &mut s, &d);
+        assert_eq!(s.lens, d.lens);
     }
 
     #[test]

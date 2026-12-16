@@ -362,7 +362,7 @@ pub(crate) fn open(image: Bitmap, source: Option<PathBuf>, cx: &mut App) {
                 default_engine: settings.default_engine,
                 searching: None,
                 notice: None,
-                hosted: None,
+                hosted: Vec::new(),
                 copied: None,
                 hovered: None,
                 finished_at: None,
@@ -391,7 +391,7 @@ struct LensWindow {
     /// The last thing a button did, for the footer.
     notice: Option<String>,
     /// The last copy a search left on the user's image host: public until deleted, so the footer offers that.
-    hosted: Option<HostedCopy>,
+    hosted: Vec<HostedCopy>,
     /// The Copy button that last copied, and when: it says "Copied" for a moment.
     copied: Option<(SharedString, Instant)>,
     /// The object under the pointer, on the image or in the Objects list: its box lights up.
@@ -477,7 +477,7 @@ impl LensWindow {
                                 } else {
                                     format!("Couldn't open {} in the browser. A copy of the image is on {}", engine.label(), copy.host)
                                 };
-                                this.hosted = Some(copy);
+                                this.hosted.push(copy);
                                 line
                             }
                             None => format!("Opened {} in the browser", engine.label()),
@@ -1377,30 +1377,37 @@ impl Render for LensWindow {
                 cx.listener(move |this, _, _, cx| this.copy(summary.clone(), "everything", "all".into(), cx)),
             ));
         }
-        match self.hosted.clone() {
-            Some(HostedCopy { deletion_url: Some(delete), .. }) => actions.insert(
-                0,
-                widgets::FooterAction::new(
-                    "lens-hosted-delete",
-                    "Delete the uploaded copy",
-                    Pill::Default,
-                    // The link stays after a click: the host's page still asks to confirm, and a page closed unconfirmed
-                    // must leave a way back. A second click reopens it.
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_url(&delete, cx);
-                    }),
-                ),
-            ),
-            Some(HostedCopy { url, .. }) => actions.insert(
+        // Every search through the image host leaves its own public copy, so each one keeps its way out.
+        let (deletable, linked): (Vec<&HostedCopy>, Vec<&HostedCopy>) = self.hosted.iter().partition(|copy| copy.deletion_url.is_some());
+        if !linked.is_empty() {
+            let links = linked.iter().map(|copy| copy.url.as_str()).collect::<Vec<_>>().join("\n");
+            actions.insert(
                 0,
                 widgets::FooterAction::new(
                     "lens-hosted-link",
-                    "Copy the uploaded copy's link",
+                    present::copy_links_label(linked.len()),
                     Pill::Default,
-                    cx.listener(move |this, _, _, cx| this.copy(url.clone(), "the link", "link".into(), cx)),
+                    cx.listener(move |this, _, _, cx| this.copy(links.clone(), "the link", "link".into(), cx)),
                 ),
-            ),
-            None => {}
+            );
+        }
+        if !deletable.is_empty() {
+            let pages: Vec<String> = deletable.iter().filter_map(|copy| copy.deletion_url.clone()).collect();
+            actions.insert(
+                0,
+                widgets::FooterAction::new(
+                    "lens-hosted-delete",
+                    present::delete_copies_label(pages.len()),
+                    Pill::Default,
+                    // The links stay after a click: the host's page still asks to confirm, and a page closed
+                    // unconfirmed must leave a way back. A second click reopens them.
+                    cx.listener(move |this, _, _, cx| {
+                        for page in &pages {
+                            this.open_url(page, cx);
+                        }
+                    }),
+                ),
+            );
         }
         let footer = widgets::footer(note, actions, cx).flex_none();
 

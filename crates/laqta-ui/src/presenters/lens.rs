@@ -219,6 +219,16 @@ pub fn entity_action(entity: &Entity) -> Option<EntityAction> {
 }
 
 /// `#rrggbb`, lowercase.
+/// The footer button that opens the deletion page of each copy left on the image host.
+pub fn delete_copies_label(n: usize) -> String {
+    if n == 1 { "Delete the uploaded copy".to_owned() } else { format!("Delete the {n} uploaded copies") }
+}
+
+/// The footer button that copies the link of each copy left on a host that gives no deletion link.
+pub fn copy_links_label(n: usize) -> String {
+    if n == 1 { "Copy the uploaded copy's link".to_owned() } else { format!("Copy the links of the {n} uploaded copies") }
+}
+
 /// Whether a decoded code is a web link the browser can open. A URL's scheme is case-insensitive.
 pub fn is_web_link(code: &str) -> bool {
     ["http://", "https://"].iter().any(|scheme| code.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)))
@@ -271,6 +281,14 @@ mod tests {
 
     fn ocr(text: &str) -> OcrResult {
         OcrResult { lines: vec![OcrLine { text: text.into(), ..OcrLine::default() }] }
+    }
+
+    #[test]
+    fn the_hosted_copy_buttons_count_the_copies() {
+        assert_eq!(delete_copies_label(1), "Delete the uploaded copy");
+        assert_eq!(delete_copies_label(2), "Delete the 2 uploaded copies");
+        assert_eq!(copy_links_label(1), "Copy the uploaded copy's link");
+        assert_eq!(copy_links_label(3), "Copy the links of the 3 uploaded copies");
     }
 
     #[test]
