@@ -575,6 +575,16 @@ impl Render for OverlayView {
             None => root = root.child(div().absolute().left_0().top_0().size_full().bg(dim)),
         }
 
+        // The size of a rectangle that has no toolbar yet, on the one monitor that will get it.
+        let sized = |r: PhysRect| {
+            (self.index == chrome_owner(&model.slots, view.cursor, Some(r))).then(|| {
+                let (l, text) = (local(r), bar::badge_text(r, None));
+                let badge = (crate::overlay_tools::badge_width(&text), crate::overlay_tools::BADGE_H);
+                let at = bar::lone_badge(bar::Rect { x: l.x, y: l.y, w: l.w, h: l.h }, badge, (win_w, win_h));
+                crate::overlay_tools::size_badge(text, at)
+            })
+        };
+
         // Once a selection settles, window snapping and the magnifier step aside for the tools. While
         // it is moved or resized the magnifier comes back, for precision.
         let settled = view.selected.is_some() && !view.gesture;
@@ -588,10 +598,7 @@ impl Render for OverlayView {
                 // A region inside a window: a thinner outline, a lighter tint, and its size, since
                 // nested regions are told apart by size. The wheel grows it to the enclosing one.
                 root = root.child(boxed(&l).border_1().border_color(color(HOVER, 0.95)).bg(color(HOVER, 0.08)));
-                let y = if l.y >= 30.0 { l.y - 28.0 } else { l.y + l.h + 4.0 };
-                let text = bar::badge_text(t.rect, None);
-                let at = bar::Rect { x: l.x.max(4.0), y, w: crate::overlay_tools::badge_width(&text), h: crate::overlay_tools::BADGE_H };
-                root = root.child(crate::overlay_tools::size_badge(text, at));
+                root = root.children(sized(t.rect));
             } else {
                 root = root.child(boxed(&l).border_2().border_color(color(HOVER, 1.0)).bg(color(HOVER, 0.12)));
             }
@@ -641,14 +648,10 @@ impl Render for OverlayView {
             root = root.child(boxed(&outset(local(*r), BORDER)).border_2().border_color(color(SELECTION, if active { 1.0 } else { 0.7 })));
         }
         if let Some(d) = view.drawing {
-            let l = local(d);
             root = root.child(boxed(&outset(local(d), BORDER)).border_2().border_color(color(SELECTION, 1.0)));
             // The size follows the rectangle while it is drawn.
             if d.width > 0 && d.height > 0 {
-                let y = if l.y >= 32.0 { l.y - 30.0 } else { l.y + l.h + 6.0 };
-                let text = bar::badge_text(d, None);
-                let at = bar::Rect { x: l.x.max(4.0), y, w: crate::overlay_tools::badge_width(&text), h: crate::overlay_tools::BADGE_H };
-                root = root.child(crate::overlay_tools::size_badge(text, at));
+                root = root.children(sized(d));
             }
         }
         // Each dot fills the session's hit rect; the grab area around it (`grab_at`) is wider.
