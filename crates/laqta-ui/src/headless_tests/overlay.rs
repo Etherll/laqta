@@ -42,6 +42,38 @@ fn overlay_covers_the_monitor_at_125_percent(cx: &mut TestAppContext) {
     assert_eq!(vcx.update(|window, _| window.bounds().size), requested, "no resize loop");
 }
 
+/// sway and macOS: GPUI puts every display at 0,0, so only the key says which one is a monitor's (B1).
+#[gpui::test]
+fn each_overlay_shows_the_frame_of_its_own_display(cx: &mut TestAppContext) {
+    use crate::presenters::monitor_placement::DisplayKey;
+
+    // SAFETY: tests in this binary don't read this variable concurrently with writing it.
+    unsafe { std::env::set_var("LAQTA_NO_LAYER_SHELL", "1") };
+    let dir = tempfile::tempdir().unwrap();
+    let mut services = services(QueuedSpawner::default(), dir.path());
+    // The right monitor is the display GPUI lists first.
+    services.display_key = Arc::new(|id| Some(DisplayKey::Id(if id.0 == "left" { 2 } else { 1 })));
+    install(cx, services);
+    cx.simulate_display_added(gpui::DisplayId::from(2), None);
+    let (w, h) = (1920u32, 1080u32);
+    let frame = |id: &str, x: i32| Frame {
+        monitor: Monitor {
+            id: MonitorId(id.into()),
+            name: id.into(),
+            rect: PhysRect { x, y: 0, width: w, height: h },
+            scale: 1.0,
+            primary: x == 0,
+        },
+        image: Bitmap::new(w, h, PixelFormat::Bgra8, vec![0u8; (w * h * 4) as usize].into()).unwrap(),
+    };
+    let frames = vec![frame("left", 0), frame("right", 1920)];
+    let images = crate::overlay::render_images(&frames);
+    cx.update(|cx| crate::overlay::show(frames, images, RegionView::default(), Arc::new(|_| {}), cx));
+    let model = cx.update(|cx| cx.global::<crate::runtime::UiState>().overlay.model()).expect("an overlay model");
+    let shown: Vec<(i32, Option<u64>)> = cx.update(|cx| model.read(cx).slots.iter().map(|slot| (slot.phys.x, slot.screen)).collect());
+    assert_eq!(shown, [(0, Some(2)), (1920, Some(1))]);
+}
+
 /// A settled selection gets the engine and the toolbar; a drawing tool and the region tool switch
 /// without touching the session, and an action without annotations finishes straight away.
 #[gpui::test]

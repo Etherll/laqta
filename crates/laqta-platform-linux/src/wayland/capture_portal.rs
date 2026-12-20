@@ -6,7 +6,7 @@ use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
 use laqta_ports::PortError;
 
 use super::capture_wayshot;
-use super::layout::{OutputLayout, to_physical};
+use super::layout::{OutputLayout, monitor_of};
 
 fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("screenshot portal: {e}"))
@@ -101,7 +101,7 @@ pub(crate) fn split(w: u32, h: u32, format: PixelFormat, rgba: Vec<u8>, layout: 
     }
     let f = w as f64 / union.width as f64;
     let mut frames = Vec::new();
-    for (i, o) in layout.iter().enumerate() {
+    for o in layout {
         let x0 = (((o.logical.x - union.x) as f64) * f).round() as u32;
         let y0 = (((o.logical.y - union.y) as f64) * f).round() as u32;
         let cw = ((o.logical.width as f64 * f).round() as u32).min(w.saturating_sub(x0));
@@ -116,17 +116,12 @@ pub(crate) fn split(w: u32, h: u32, format: PixelFormat, rgba: Vec<u8>, layout: 
             px.extend_from_slice(&rgba[s..s + cw_px * 4]);
         }
         let Ok(image) = Bitmap::new(cw, ch, format, Arc::from(px)) else { continue };
-        let at = to_physical(o.logical, f as f32);
-        frames.push(Frame {
-            monitor: Monitor {
-                id: MonitorId(o.name.clone()),
-                name: o.description.clone(),
-                rect: PhysRect { x: at.x, y: at.y, width: cw, height: ch },
-                scale: f as f32,
-                primary: i == 0,
-            },
-            image,
-        });
+        // The output gives the ID, name, position and primary flag; the picture gives the size.
+        let mut monitor = monitor_of(o, f as f32);
+        monitor.rect.width = cw;
+        monitor.rect.height = ch;
+        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?monitor.rect, logical = ?o.logical, scale = monitor.scale, primary = monitor.primary, "portal monitor");
+        frames.push(Frame { monitor, image });
     }
     if frames.is_empty() { vec![whole(rgba)] } else { frames }
 }
@@ -168,6 +163,13 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].monitor.rect, PhysRect { x: -4, y: 0, width: 4, height: 2 });
         assert_eq!(frames[1].monitor.rect, PhysRect { x: 0, y: 0, width: 2, height: 2 });
+    }
+
+    #[test]
+    fn split_marks_the_output_at_the_origin_as_primary() {
+        let layout = [out("B", 2, 1, 1), out("A", 0, 2, 1)];
+        let frames = split(6, 2, PixelFormat::Rgba8, vec![0; 6 * 2 * 4], &layout);
+        assert_eq!(frames.iter().map(|f| f.monitor.primary).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

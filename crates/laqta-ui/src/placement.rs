@@ -1,46 +1,80 @@
 //! GPUI's display list as [monitor_placement] [Screen]s, so window code asks the presenter which
 //! monitor a window goes on and never falls back to the primary display by itself.
 
-use gpui::{App, DisplayId};
-use laqta_domain::geometry::PhysRect;
+use std::rc::Rc;
 
-use crate::presenters::monitor_placement::{Rect, Screen};
+use gpui::{App, DisplayId, PlatformDisplay};
+use laqta_domain::geometry::{MonitorId, PhysRect};
+use laqta_ports::MonitorLayout;
+
+use crate::presenters::monitor_placement::{DisplayKey, Rect, Screen};
+use crate::runtime::UiState;
+
+/// A monitor as `screens` reads it: its pixel rect, its scale and the key of its display.
+pub(crate) type Keyed = (PhysRect, f32, Option<DisplayKey>);
+
+/// The key GPUI gives the display of this monitor.
+pub(crate) fn key_of(id: &MonitorId, cx: &App) -> Option<DisplayKey> {
+    (cx.global::<UiState>().services.display_key)(id)
+}
+
+/// The display of this monitor, found by its key. `None` when GPUI does not know it (just plugged in).
+pub(crate) fn display_of(id: &MonitorId, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
+    let key = key_of(id, cx)?;
+    cx.displays().into_iter().find(|d| key.names(u64::from(d.id()), uuid(d.as_ref())))
+}
+
+/// The monitors as the desktop lays them out, read fresh. Empty when they cannot be read.
+pub(crate) fn layouts(cx: &App) -> Vec<MonitorLayout> {
+    cx.global::<UiState>().services.monitors.list().unwrap_or_else(|error| {
+        tracing::warn!(%error, "the monitors cannot be listed");
+        Vec::new()
+    })
+}
+
+fn uuid(display: &dyn PlatformDisplay) -> Option<u128> {
+    display.uuid().ok().map(|uuid| uuid.as_u128())
+}
 
 /// Every display GPUI knows. GPUI reports no scale, so a display takes the scale of the monitor in
-/// `monitors` (physical rect and scale) whose origin divided by its scale is the display's
+/// `monitors` whose key names it; else the one whose origin divided by its scale is the display's
 /// origin, as Windows and X11 lay them out; else the one whose size divided by its scale is the
 /// display's size; 1 where none is.
-pub(crate) fn screens(cx: &App, monitors: &[(PhysRect, f32)]) -> Vec<Screen> {
+pub(crate) fn screens(cx: &App, monitors: &[Keyed]) -> Vec<Screen> {
     cx.displays()
         .into_iter()
         .map(|d| {
             let bounds = rect(d.bounds());
+            let (id, uuid) = (u64::from(d.id()), uuid(d.as_ref()));
             let scale = monitors
                 .iter()
-                .find(|(r, s)| {
-                    let s = s.max(0.1);
-                    (r.x as f32 / s - bounds.x).abs() < 1.0 && (r.y as f32 / s - bounds.y).abs() < 1.0
+                .find(|(_, _, key)| key.is_some_and(|key| key.names(id, uuid)))
+                .or_else(|| {
+                    monitors.iter().find(|(r, s, _)| {
+                        let s = s.max(0.1);
+                        (r.x as f32 / s - bounds.x).abs() < 1.0 && (r.y as f32 / s - bounds.y).abs() < 1.0
+                    })
                 })
                 .or_else(|| {
-                    monitors.iter().find(|(r, s)| {
+                    monitors.iter().find(|(r, s, _)| {
                         let s = s.max(0.1);
                         (r.width as f32 / s - bounds.w).abs() < 1.0 && (r.height as f32 / s - bounds.h).abs() < 1.0
                     })
                 })
-                .map_or(1.0, |(_, s)| *s);
-            Screen { id: u64::from(d.id()), bounds, work: rect(d.visible_bounds()), scale }
+                .map_or(1.0, |(_, s, _)| *s);
+            Screen { id, uuid, bounds, work: rect(d.visible_bounds()), scale }
         })
         .collect()
 }
 
 /// The display holding the centre of these (logical) bounds.
-pub(crate) fn display_at(cx: &App, b: gpui::Bounds<gpui::Pixels>) -> Option<std::rc::Rc<dyn gpui::PlatformDisplay>> {
+pub(crate) fn display_at(cx: &App, b: gpui::Bounds<gpui::Pixels>) -> Option<Rc<dyn PlatformDisplay>> {
     let c = b.center();
     cx.displays().into_iter().find(|d| d.bounds().contains(&c))
 }
 
 /// The primary display, or the first one where the platform names none (Wayland).
-pub(crate) fn main_display(cx: &App) -> Option<std::rc::Rc<dyn gpui::PlatformDisplay>> {
+pub(crate) fn main_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
     cx.primary_display().or_else(|| cx.displays().into_iter().next())
 }
 
@@ -49,7 +83,7 @@ pub(crate) fn display_id(id: u64) -> DisplayId {
     DisplayId::from(id)
 }
 
-fn rect(b: gpui::Bounds<gpui::Pixels>) -> Rect {
+pub(crate) fn rect(b: gpui::Bounds<gpui::Pixels>) -> Rect {
     Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
 }
 

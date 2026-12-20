@@ -35,6 +35,8 @@ mod main_thread;
 #[cfg(any(target_os = "macos", test))]
 mod manifest;
 #[cfg(target_os = "macos")]
+mod monitors;
+#[cfg(target_os = "macos")]
 mod ocr;
 #[cfg(target_os = "macos")]
 mod permissions;
@@ -68,18 +70,21 @@ mod imp {
     use std::sync::Arc;
 
     use laqta_ports::{
-        Autostart, Clipboard, HotkeyRegistrar, HoverSource, InputSynth, Ocr, PointerHighlighter, ScreenSource, ScreenStream, SecretStore,
-        Shell, ShellIntegration, Tray, WindowOps,
+        Autostart, Clipboard, HotkeyRegistrar, HoverSource, InputSynth, Monitors, Ocr, PointerHighlighter, ScreenSource, ScreenStream,
+        SecretStore, Shell, ShellIntegration, Tray, WindowOps,
     };
 
     use crate::{
-        autostart, capture, clipboard, highlight, hotkeys, hover, input, integration, ocr, secrets, shell, stream, tray, window_ops,
+        autostart, capture, clipboard, highlight, hotkeys, hover, input, integration, monitors, ocr, secrets, shell, stream, tray,
+        window_ops,
     };
 
     /// The macOS adapters, ready to hand to `laqta_app::Ports`.
     pub struct MacPorts {
         pub screen: Arc<dyn ScreenSource>,
         pub stream: Arc<dyn ScreenStream>,
+        /// The monitors the desktop has, and the one in use (ADR 036).
+        pub monitors: Arc<dyn Monitors>,
         pub clipboard: Arc<dyn Clipboard>,
         pub shell: Arc<dyn Shell>,
         pub hotkeys: Arc<dyn HotkeyRegistrar>,
@@ -100,18 +105,11 @@ mod imp {
         }
     }
 
-    /// A rect in the ports' physical pixels as `[x, y, width, height]` in global points, which are
-    /// GPUI's logical pixels, cut to the one display a recording of it covers. `None` when no
-    /// display is known.
-    pub fn logical_rect(rect: laqta_domain::geometry::PhysRect) -> Option<[f32; 4]> {
-        let displays = crate::displays::list();
-        crate::displays::to_points_on_display(&displays, rect).map(|r| r.map(|v| v as f32))
-    }
-
     pub fn ports() -> MacPorts {
         MacPorts {
             screen: Arc::new(capture::MacScreen),
             stream: Arc::new(stream::MacStream),
+            monitors: Arc::new(monitors::MacMonitors),
             clipboard: Arc::new(clipboard::MacClipboard),
             shell: Arc::new(shell::MacShell),
             hotkeys: Arc::new(hotkeys::MacHotkeys),

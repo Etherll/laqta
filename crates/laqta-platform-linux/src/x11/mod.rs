@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod hotkeys;
 pub mod hover;
+pub mod monitors;
 pub mod windows;
 
 use std::fmt::Display;

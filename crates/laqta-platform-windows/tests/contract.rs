@@ -32,6 +32,26 @@ fn capture_all_returns_one_frame_per_monitor() {
 }
 
 #[test]
+fn monitor_list_agrees_with_the_frames() {
+    laqta_platform_windows::set_dpi_awareness();
+    let ports = laqta_platform_windows::ports();
+    let layouts = ports.monitors.list().unwrap();
+    let frames = futures_lite::future::block_on(ports.screen.capture_all()).unwrap();
+    assert!(!frames.is_empty(), "no frames");
+    for frame in &frames {
+        let layout = layouts
+            .iter()
+            .find(|l| l.monitor.id == frame.monitor.id)
+            .unwrap_or_else(|| panic!("no monitor in the list for {:?}", frame.monitor.id));
+        assert_eq!(layout.monitor.rect, frame.monitor.rect, "{:?}", frame.monitor.id);
+        assert_eq!(layout.monitor.scale, frame.monitor.scale, "{:?}", frame.monitor.id);
+    }
+    if let Ok(id) = futures_lite::future::block_on(ports.monitors.in_use()) {
+        assert!(layouts.iter().any(|l| l.monitor.id == id), "the monitor in use {id:?} is not in the list");
+    }
+}
+
+#[test]
 fn gdi_fallback_captures() {
     laqta_platform_windows::set_dpi_awareness();
     let frames = laqta_platform_windows::capture_with_gdi().unwrap();

@@ -1,11 +1,12 @@
 """Reads runs from scripts/bench-sway.sh and prints, per step, the milliseconds from dispatch (or
 process launch, for `cold`) to the UI thread picking the command up, the window being built, and
-its first drawn frame.
+its first drawn frame; then the peak memory.
 
     python3 scripts/bench-analyze.py target/bench/run-before target/bench/run-after
 """
 
 import glob
+import os
 import re
 import sys
 from datetime import datetime
@@ -57,6 +58,9 @@ def main(runs):
     for name in names:
         cells = [" / ".join(fmt(v) for v in r.get(name, (None, None, None))) for r in results]
         print(f"{name:<26}" + "".join(f"{c:>22}" for c in cells))
+    if all(os.path.exists(f"{r}/memory") for r in runs):
+        peaks = [int(open(f"{r}/memory").read().split()[1]) / 1024 for r in runs]
+        print(f"{'peak memory (MB)':<26}" + "".join(f"{p:>22.0f}" for p in peaks))
 
 
 if __name__ == "__main__":

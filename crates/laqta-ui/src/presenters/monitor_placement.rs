@@ -1,21 +1,42 @@
 //! Which monitor a window goes on, and where on it: the capture overlay's windows and chrome, and the
 //! recording frame. The GPUI code converts its display list to [Screen]s or [Rect]s and asks here.
-//! Toasts, popups and the recording bar still place themselves (`placement::main_display`,
-//! `recording_bar::popup_on`).
+//! Toasts and popups still place themselves (`placement::main_display`).
 //!
 //! Two coordinate spaces meet here. Frames, selections, cursor positions and recording areas are
 //! physical pixels in the virtual desktop ([PhysRect]). Screens are laid out by GPUI in logical
 //! pixels: Windows and X11 put a display at its physical origin divided by its own scale, so a
 //! screen covers [Screen::physical] in the physical space.
 
-use laqta_domain::geometry::PhysRect;
+use laqta_domain::geometry::{MonitorId, PhysRect};
+use laqta_ports::{LogicalRect, MonitorLayout};
 
 pub use super::capture_toolbar::Rect;
+
+/// The key GPUI gives a display, to find the display a frame goes on without comparing geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayKey {
+    /// The UUID GPUI gives the display (Wayland and Windows).
+    Uuid(u128),
+    /// The numeric ID GPUI gives the display (macOS).
+    Id(u64),
+}
+
+impl DisplayKey {
+    /// Whether this key names the display with this ID and UUID.
+    pub fn names(self, id: u64, uuid: Option<u128>) -> bool {
+        match self {
+            DisplayKey::Uuid(key) => uuid == Some(key),
+            DisplayKey::Id(key) => id == key,
+        }
+    }
+}
 
 /// A display as GPUI reports it, in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub id: u64,
+    /// The UUID GPUI gives the display, where the platform has one (Wayland and Windows).
+    pub uuid: Option<u128>,
     pub bounds: Rect,
     /// The part of the display not covered by a taskbar or panel; equals [Screen::bounds] where
     /// the platform reports none.
@@ -86,9 +107,21 @@ pub struct Slot {
     pub phys: PhysRect,
 }
 
+/// The size of an overlay window, in logical pixels: the frame at the window's scale, but never more than
+/// the monitor itself. On Wayland every frame is at the desktop's largest scale, so on a monitor with a
+/// lower one the frame is larger than the monitor, and its window would cover part of the next.
+pub fn overlay_size(frame: PhysRect, scale: f32, monitor: Option<LogicalRect>) -> (f32, f32) {
+    let (w, h) = (frame.width as f32 / scale, frame.height as f32 / scale);
+    monitor.map_or((w, h), |m| (w.min(m.width), h.min(m.height)))
+}
+
 /// Pairs each frame with a display, one slot per frame in the frames' order. A frame with no
 /// display keeps its slot with [Slot::screen] [None], so a frame is never dropped and slot
 /// indices stay frame indices.
+///
+/// When some frame's [DisplayKey] names a display, the keys decide: each display goes to the first
+/// frame that names it, and a frame whose key names none gets no display. Otherwise the geometry
+/// below decides.
 ///
 /// Windows and X11 put a display at its physical origin divided by its scale, so a frame's origin
 /// names its display exactly, whatever the mix of scales. Where that doesn't hold for every frame
@@ -96,7 +129,7 @@ pub struct Slot {
 /// right, then top to bottom) and paired in turn, when there are as many of each. Failing that
 /// (an X11 screen that spans several monitors), each frame takes the display it overlaps most,
 /// and several frames may share one.
-pub fn pair(frames: &[PhysRect], screens: &[Screen]) -> Vec<Slot> {
+pub fn pair(frames: &[(PhysRect, Option<DisplayKey>)], screens: &[Screen]) -> Vec<Slot> {
     let assigned = assign(frames, screens);
     let mut uses = vec![0usize; screens.len()];
     for &i in assigned.iter().flatten() {
@@ -106,7 +139,7 @@ pub fn pair(frames: &[PhysRect], screens: &[Screen]) -> Vec<Slot> {
         .iter()
         .zip(&assigned)
         .enumerate()
-        .map(|(frame, (&phys, &screen))| match screen {
+        .map(|(frame, (&(phys, _), &screen))| match screen {
             Some(i) => {
                 let s = &screens[i];
                 let logical = if uses[i] == 1 { s.bounds } else { logical_of(phys, s.scale()) };
@@ -117,8 +150,31 @@ pub fn pair(frames: &[PhysRect], screens: &[Screen]) -> Vec<Slot> {
         .collect()
 }
 
-/// The index into `screens` each frame goes on.
-fn assign(frames: &[PhysRect], screens: &[Screen]) -> Vec<Option<usize>> {
+/// The index into `screens` each frame goes on: by key when some key names a display, else by geometry.
+fn assign(frames: &[(PhysRect, Option<DisplayKey>)], screens: &[Screen]) -> Vec<Option<usize>> {
+    let keyed = by_key(frames, screens);
+    if keyed.iter().any(Option::is_some) {
+        return keyed;
+    }
+    let phys: Vec<PhysRect> = frames.iter().map(|&(phys, _)| phys).collect();
+    by_geometry(&phys, screens)
+}
+
+/// Each frame's display by key, given to the first frame that names it.
+fn by_key(frames: &[(PhysRect, Option<DisplayKey>)], screens: &[Screen]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; screens.len()];
+    frames
+        .iter()
+        .map(|&(_, key)| {
+            let i = screens.iter().enumerate().position(|(i, s)| !taken[i] && key.is_some_and(|k| k.names(s.id, s.uuid)))?;
+            taken[i] = true;
+            Some(i)
+        })
+        .collect()
+}
+
+/// The index into `screens` each frame goes on, by geometry.
+fn by_geometry(frames: &[PhysRect], screens: &[Screen]) -> Vec<Option<usize>> {
     let exact: Vec<Option<usize>> = frames
         .iter()
         .map(|f| {
@@ -148,15 +204,15 @@ fn assign(frames: &[PhysRect], screens: &[Screen]) -> Vec<Option<usize>> {
         }
         return out;
     }
-    frames.iter().map(|&f| most_overlap(screens, f)).collect()
+    frames.iter().map(|&f| most_overlap(screens.iter().map(Screen::extent), f)).collect()
 }
 
-/// The index of the screen `rect` overlaps most, the first of equals; none when it overlaps none.
-fn most_overlap(screens: &[Screen], rect: PhysRect) -> Option<usize> {
+/// The index of the extent `rect` overlaps most, the first of equals; none when it overlaps none.
+fn most_overlap(extents: impl Iterator<Item = Extent>, rect: PhysRect) -> Option<usize> {
     let r = Extent::of(rect);
     let mut best: Option<(usize, i64)> = None;
-    for (i, s) in screens.iter().enumerate() {
-        let area = r.overlap(s.extent());
+    for (i, e) in extents.enumerate() {
+        let area = r.overlap(e);
         if area > 0 && best.is_none_or(|(_, a)| area > a) {
             best = Some((i, area));
         }
@@ -196,34 +252,36 @@ pub fn chrome_owner(slots: &[Slot], cursor: (i32, i32), selection: Option<PhysRe
     holding(i64::from(cursor.0), i64::from(cursor.1)).or(usable.first().copied()).unwrap_or(0)
 }
 
-/// A Wayland output as the compositor lays it out. GPUI does not know that layout: it has a display's
-/// size from its mode and whole-number buffer scale, and its position from `wl_output.geometry`, which
-/// wlroots compositors leave at 0,0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WaylandOutput {
-    /// The UUID GPUI gives the output's display, made from the output's name.
-    pub display: u128,
-    pub logical: PhysRect,
-    /// The mode in pixels, rotated or not.
-    pub mode: (u32, u32),
+/// The monitor a pixel rectangle goes on, and the rectangle in that monitor's logical space: the one
+/// holding its centre, else the one it covers most (the first of equals). The rectangle is cut to that
+/// monitor first, so a part on another monitor is left out. None when it overlaps no monitor.
+///
+/// A pixel maps to logical space at the monitor's own scale, its pixel size over its logical size,
+/// from the monitor's logical origin.
+pub fn window_rect(rect: PhysRect, layouts: &[MonitorLayout]) -> Option<(MonitorId, Rect)> {
+    let centre = (i64::from(rect.x) + i64::from(rect.width) / 2, i64::from(rect.y) + i64::from(rect.height) / 2);
+    let extents = || layouts.iter().map(|l| Extent::of(l.monitor.rect));
+    let index = extents().position(|e| e.contains(centre.0, centre.1)).or_else(|| most_overlap(extents(), rect))?;
+    let layout = &layouts[index];
+    let monitor = Extent::of(layout.monitor.rect);
+    let r = Extent::of(rect);
+    let (x0, y0) = (r.x0.max(monitor.x0), r.y0.max(monitor.y0));
+    let (x1, y1) = (r.x1.min(monitor.x1), r.y1.min(monitor.y1));
+    let sx = ratio(layout.monitor.rect.width, layout.logical.width);
+    let sy = ratio(layout.monitor.rect.height, layout.logical.height);
+    let logical = Rect {
+        x: layout.logical.x + (x0 - monitor.x0) as f32 / sx,
+        y: layout.logical.y + (y0 - monitor.y0) as f32 / sy,
+        w: (x1 - x0) as f32 / sx,
+        h: (y1 - y0) as f32 / sy,
+    };
+    Some((layout.monitor.id.clone(), logical))
 }
 
-impl WaylandOutput {
-    fn scale(&self) -> f32 {
-        let long = |(w, h): (u32, u32)| w.max(h) as f32;
-        let logical = long((self.logical.width, self.logical.height));
-        if logical > 0.0 && long(self.mode) > 0.0 { long(self.mode) / logical } else { 1.0 }
-    }
-
-    pub fn bounds(&self) -> Rect {
-        let r = self.logical;
-        Rect { x: r.x as f32, y: r.y as f32, w: r.width as f32, h: r.height as f32 }
-    }
-}
-
-/// Physical pixels per logical one in Laqta's desktop on Wayland: the largest scale of any output.
-pub fn wayland_scale(outputs: &[WaylandOutput]) -> f32 {
-    outputs.iter().map(WaylandOutput::scale).reduce(f32::max).unwrap_or(1.0)
+/// Pixels per logical unit of a monitor along one axis; 1 where the desktop reports no size.
+fn ratio(pixels: u32, logical: f32) -> f32 {
+    let r = pixels as f32 / logical;
+    if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
 /// The index of the screen holding the area's centre, else of the one it covers most.
@@ -350,6 +408,9 @@ pub fn recording_corners(area: Rect, thickness: f32, gap: f32, arm: f32, tall: f
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use laqta_domain::geometry::Monitor;
+    use laqta_ports::monitors::LogicalRect;
+
     use super::*;
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -361,7 +422,7 @@ mod tests {
     }
 
     fn screen(id: u64, bounds: Rect, scale: f32) -> Screen {
-        Screen { id, bounds, work: bounds, scale }
+        Screen { id, uuid: None, bounds, work: bounds, scale }
     }
 
     /// 150% primary (2880x1620 physical) with a 100% monitor to its right. GPUI puts a display at
@@ -384,7 +445,7 @@ mod tests {
     #[test]
     fn pair_names_each_display_exactly_across_mixed_scales() {
         let (frames, screens) = mixed();
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!(slots.len(), 2);
         assert_eq!((slots[0].frame, slots[0].screen, slots[0].scale), (0, Some(10), 1.5));
         assert_eq!(slots[0].logical, rect(0.0, 0.0, 1920.0, 1080.0));
@@ -398,7 +459,7 @@ mod tests {
         let (frames, mut screens) = mixed();
         screens.reverse();
         let reversed = [frames[1], frames[0]];
-        let slots = pair(&reversed, &screens);
+        let slots = pair(&keyless(&reversed), &screens);
         assert_eq!(slots[0].screen, Some(20));
         assert_eq!(slots[1].screen, Some(10));
     }
@@ -406,14 +467,14 @@ mod tests {
     #[test]
     fn pair_handles_a_monitor_left_of_the_primary() {
         let (frames, screens) = left_of_primary();
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!(slots[0].screen, Some(1));
         assert_eq!(slots[1].screen, Some(2));
         assert_eq!(slots[1].logical.x, -1920.0);
         // The same at 150%: -2880 physical is -1920 logical.
         let frames = [phys(0, 0, 1920, 1080), phys(-2880, 0, 2880, 1620)];
         let screens = [screen(1, rect(0.0, 0.0, 1920.0, 1080.0), 1.0), screen(2, rect(-1920.0, 0.0, 1920.0, 1080.0), 1.5)];
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!((slots[1].screen, slots[1].scale), (Some(2), 1.5));
     }
 
@@ -422,7 +483,7 @@ mod tests {
         // Wayland: fractional scale, so no origin matches, but there is a display per frame.
         let frames = [phys(2400, 0, 2400, 1350), phys(0, 0, 2400, 1350)];
         let screens = [screen(7, rect(2000.0, 0.0, 2000.0, 1125.0), 1.0), screen(8, rect(0.0, 0.0, 2000.0, 1125.0), 1.0)];
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!(slots[0].screen, Some(7));
         assert_eq!(slots[1].screen, Some(8));
         assert_eq!(slots[0].logical, screens[0].bounds);
@@ -432,7 +493,7 @@ mod tests {
     fn pair_shares_a_single_x11_screen_between_two_monitors() {
         let frames = [phys(0, 0, 1920, 1080), phys(1920, 0, 1920, 1080)];
         let screens = [screen(1, rect(0.0, 0.0, 3840.0, 1080.0), 1.0)];
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!(slots.len(), 2);
         assert_eq!((slots[0].screen, slots[1].screen), (Some(1), Some(1)));
         assert_eq!(slots[0].logical, rect(0.0, 0.0, 1920.0, 1080.0));
@@ -443,7 +504,7 @@ mod tests {
     fn pair_keeps_an_empty_slot_for_a_frame_with_no_screen() {
         let (frames, screens) = mixed();
         // Only the first display is known: the second frame keeps its slot.
-        let slots = pair(&frames, &screens[..1]);
+        let slots = pair(&keyless(&frames), &screens[..1]);
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].screen, Some(10));
         assert_eq!(slots[1].screen, None);
@@ -451,17 +512,161 @@ mod tests {
         assert_eq!(slots[1].scale, 1.0);
         assert_eq!(slots[1].logical, rect(2880.0, 0.0, 1920.0, 1080.0));
         // No displays at all: a slot per frame still.
-        let none = pair(&frames, &[]);
+        let none = pair(&keyless(&frames), &[]);
         assert_eq!(none.len(), 2);
         assert!(none.iter().all(|s| s.screen.is_none()));
-        assert!(pair(&[], &screens).is_empty());
+        assert!(pair(&keyless(&[]), &screens).is_empty());
+    }
+
+    /// The frames with no display key, as the overlay passes them when none is known.
+    fn keyless(frames: &[PhysRect]) -> Vec<(PhysRect, Option<DisplayKey>)> {
+        frames.iter().map(|&f| (f, None)).collect()
+    }
+
+    fn keyed(frame: PhysRect, key: DisplayKey) -> (PhysRect, Option<DisplayKey>) {
+        (frame, Some(key))
+    }
+
+    fn uuid_screen(id: u64, uuid: u128, bounds: Rect, scale: f32) -> Screen {
+        Screen { uuid: Some(uuid), ..screen(id, bounds, scale) }
+    }
+
+    fn lrect(x: f32, y: f32, width: f32, height: f32) -> LogicalRect {
+        LogicalRect { x, y, width, height }
+    }
+
+    /// A monitor with its pixel rect and its logical rect; its scale is the pixel width over the logical one.
+    fn layout(id: &str, pixels: PhysRect, logical: LogicalRect) -> MonitorLayout {
+        let scale = pixels.width as f32 / logical.width;
+        let monitor = Monitor { id: MonitorId(id.into()), name: id.into(), rect: pixels, scale, primary: false };
+        MonitorLayout { monitor, logical, room: pixels }
+    }
+
+    #[test]
+    fn a_key_tells_apart_two_displays_at_the_same_origin() {
+        let screens = [uuid_screen(1, 0xA, rect(0.0, 0.0, 1920.0, 1080.0), 1.0), uuid_screen(2, 0xB, rect(0.0, 0.0, 1920.0, 1080.0), 1.0)];
+        let frames = [keyed(phys(0, 0, 1920, 1080), DisplayKey::Uuid(0xB)), keyed(phys(0, 0, 1920, 1080), DisplayKey::Uuid(0xA))];
+        let slots = pair(&frames, &screens);
+        assert_eq!((slots[0].screen, slots[1].screen), (Some(2), Some(1)));
+        let frames = [keyed(phys(0, 0, 1920, 1080), DisplayKey::Id(2)), keyed(phys(0, 0, 1920, 1080), DisplayKey::Id(1))];
+        let slots = pair(&frames, &screens);
+        assert_eq!((slots[0].screen, slots[1].screen), (Some(2), Some(1)));
+        assert!(slots.iter().all(|s| s.logical == rect(0.0, 0.0, 1920.0, 1080.0)));
+    }
+
+    #[test]
+    fn three_displays_with_coinciding_logical_positions_are_told_apart_by_key() {
+        // Windows at 200%, 100% and 150%, placed so that all three have the logical rect 1920,0 1920x1080 (B21).
+        let bounds = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let screens = [screen(3, bounds, 2.0), screen(1, bounds, 1.0), screen(2, bounds, 1.5)];
+        let frames = [
+            keyed(phys(3840, 0, 3840, 2160), DisplayKey::Id(3)),
+            keyed(phys(1920, 0, 1920, 1080), DisplayKey::Id(1)),
+            keyed(phys(2880, 0, 2880, 1620), DisplayKey::Id(2)),
+        ];
+        let slots = pair(&frames, &screens);
+        assert_eq!(slots.iter().map(|s| s.screen).collect::<Vec<_>>(), [Some(3), Some(1), Some(2)]);
+        assert_eq!(slots.iter().map(|s| s.scale).collect::<Vec<_>>(), [2.0, 1.0, 1.5]);
+        assert!(slots.iter().all(|s| s.logical == bounds));
+    }
+
+    #[test]
+    fn a_monitor_left_of_and_above_the_primary_is_paired_by_key() {
+        // The primary at 0,0, one monitor left of it and one above it (B26), listed out of order.
+        let left = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        let above = rect(0.0, -1080.0, 1920.0, 1080.0);
+        let screens = [screen(3, above, 1.0), screen(1, rect(0.0, 0.0, 1920.0, 1080.0), 1.0), screen(2, left, 1.0)];
+        let frames = [
+            keyed(phys(-1920, 0, 1920, 1080), DisplayKey::Id(2)),
+            keyed(phys(0, -1080, 1920, 1080), DisplayKey::Id(3)),
+            keyed(phys(0, 0, 1920, 1080), DisplayKey::Id(1)),
+        ];
+        let slots = pair(&frames, &screens);
+        assert_eq!(slots.iter().map(|s| s.screen).collect::<Vec<_>>(), [Some(2), Some(3), Some(1)]);
+        assert_eq!(slots[0].logical, left);
+        assert_eq!(slots[1].logical, above);
+    }
+
+    #[test]
+    fn a_display_goes_to_the_first_frame_that_names_it() {
+        let screens = [screen(1, rect(0.0, 0.0, 1920.0, 1080.0), 1.0), screen(2, rect(1920.0, 0.0, 1920.0, 1080.0), 1.0)];
+        let frames = [keyed(phys(0, 0, 1920, 1080), DisplayKey::Id(1)), keyed(phys(1920, 0, 1920, 1080), DisplayKey::Id(1))];
+        let slots = pair(&frames, &screens);
+        assert_eq!((slots[0].screen, slots[1].screen), (Some(1), None));
+        assert_eq!((slots[1].scale, slots[1].logical), (1.0, rect(1920.0, 0.0, 1920.0, 1080.0)));
+    }
+
+    #[test]
+    fn one_key_match_leaves_the_other_frame_without_a_display() {
+        let (pixels, screens) = mixed();
+        let slots = pair(&[keyed(pixels[0], DisplayKey::Id(10)), (pixels[1], None)], &screens);
+        assert_eq!((slots[0].screen, slots[1].screen), (Some(10), None));
+        assert_eq!((slots[1].scale, slots[1].logical), (1.0, rect(2880.0, 0.0, 1920.0, 1080.0)));
+        // A key that names no display leaves its frame without one; the other frame keeps its match.
+        let slots = pair(&[keyed(pixels[0], DisplayKey::Id(99)), keyed(pixels[1], DisplayKey::Id(20))], &screens);
+        assert_eq!((slots[0].screen, slots[1].screen), (None, Some(20)));
+    }
+
+    #[test]
+    fn keys_that_name_no_display_leave_the_geometry_in_charge() {
+        let (pixels, screens) = mixed();
+        let unknown = [keyed(pixels[0], DisplayKey::Uuid(7)), keyed(pixels[1], DisplayKey::Id(99))];
+        assert_eq!(pair(&unknown, &screens), pair(&keyless(&pixels), &screens));
+        assert_eq!(pair(&keyless(&pixels), &screens)[1].screen, Some(20));
+    }
+
+    #[test]
+    fn window_rect_maps_a_window_at_the_scale_of_its_monitor() {
+        // Windows: 150% on the left (3840x2160 pixels), 100% to its right.
+        let layouts = [
+            layout("A", phys(0, 0, 3840, 2160), lrect(0.0, 0.0, 2560.0, 1440.0)),
+            layout("B", phys(3840, 0, 1920, 1080), lrect(2560.0, 0.0, 1920.0, 1080.0)),
+        ];
+        assert_eq!(window_rect(phys(3900, 100, 400, 300), &layouts), Some((MonitorId("B".into()), rect(2620.0, 100.0, 400.0, 300.0))));
+        assert_eq!(window_rect(phys(600, 300, 1200, 600), &layouts), Some((MonitorId("A".into()), rect(400.0, 200.0, 800.0, 400.0))));
+    }
+
+    #[test]
+    fn window_rect_maps_a_second_macos_display_from_its_own_origin() {
+        // A 2x main display, and a 1x display to its right that sits higher up.
+        let layouts = [
+            layout("main", phys(0, 0, 3024, 1964), lrect(0.0, 0.0, 1512.0, 982.0)),
+            layout("side", phys(3024, -400, 1920, 1080), lrect(1512.0, -400.0, 1920.0, 1080.0)),
+        ];
+        assert_eq!(window_rect(phys(3100, -300, 200, 100), &layouts), Some((MonitorId("side".into()), rect(1588.0, -300.0, 200.0, 100.0))));
+        // An area across both, with its centre on the side one: only that part is recorded (ADR 030).
+        assert_eq!(window_rect(phys(2424, 0, 2000, 400), &layouts), Some((MonitorId("side".into()), rect(1512.0, 0.0, 1400.0, 400.0))));
+    }
+
+    #[test]
+    fn window_rect_maps_a_wayland_output_at_the_largest_scale() {
+        // Two outputs laid out at 1920 logical each; the largest scale is 1.5, so each rect is its logical rect at 1.5.
+        let layouts = [
+            layout("A", phys(0, 0, 2880, 1620), lrect(0.0, 0.0, 1920.0, 1080.0)),
+            layout("B", phys(2880, 0, 2880, 1620), lrect(1920.0, 0.0, 1920.0, 1080.0)),
+        ];
+        assert_eq!(window_rect(phys(1440, 810, 720, 405), &layouts), Some((MonitorId("A".into()), rect(960.0, 540.0, 480.0, 270.0))));
+        assert_eq!(window_rect(phys(3600, 810, 720, 405), &layouts), Some((MonitorId("B".into()), rect(2400.0, 540.0, 480.0, 270.0))));
+        // An area across both is cut to the monitor holding its centre.
+        assert_eq!(window_rect(phys(2580, 150, 900, 300), &layouts), Some((MonitorId("B".into()), rect(1920.0, 100.0, 400.0, 200.0))));
+    }
+
+    #[test]
+    fn window_rect_takes_the_monitor_covering_most_when_the_centre_is_in_a_gap() {
+        let layouts = [
+            layout("A", phys(0, 0, 1920, 1080), lrect(0.0, 0.0, 1920.0, 1080.0)),
+            layout("B", phys(2100, 0, 1920, 1080), lrect(2100.0, 0.0, 1920.0, 1080.0)),
+        ];
+        // The centre is at x 1950, in the gap: 220 px on A, 100 px on B.
+        assert_eq!(window_rect(phys(1700, 100, 500, 200), &layouts), Some((MonitorId("A".into()), rect(1700.0, 100.0, 220.0, 200.0))));
+        assert_eq!(window_rect(phys(5000, 5000, 100, 100), &layouts), None);
     }
 
     fn two_slots() -> Vec<Slot> {
         // Two monitors with a gap between them: A is 0..1000, B is 1100..2100.
         let frames = [phys(0, 0, 1000, 800), phys(1100, 0, 1000, 800)];
         let screens = [screen(1, rect(0.0, 0.0, 1000.0, 800.0), 1.0), screen(2, rect(1100.0, 0.0, 1000.0, 800.0), 1.0)];
-        pair(&frames, &screens)
+        pair(&keyless(&frames), &screens)
     }
 
     #[test]
@@ -504,7 +709,7 @@ mod tests {
     fn chrome_owner_passes_over_a_slot_without_a_screen() {
         let frames = [phys(0, 0, 1000, 800), phys(1100, 0, 1000, 800)];
         let screens = [screen(2, rect(1100.0, 0.0, 1000.0, 800.0), 1.0)];
-        let slots = pair(&frames, &screens);
+        let slots = pair(&keyless(&frames), &screens);
         assert_eq!(slots[0].screen, None);
         assert_eq!(chrome_owner(&slots, (10, 10), Some(phys(100, 100, 200, 200))), 1);
         assert_eq!(chrome_owner(&slots, (10, 10), None), 1);
@@ -516,15 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn the_wayland_scale_is_the_largest_output_scale() {
-        // A 4K output at 1.5, then a 1080p one at 1 that is rotated.
-        let large = WaylandOutput { display: 1, logical: phys(0, 0, 2560, 1440), mode: (3840, 2160) };
-        let rotated = WaylandOutput { display: 2, logical: phys(2560, 0, 1080, 1920), mode: (1920, 1080) };
-        assert_eq!(wayland_scale(&[rotated, large]), 1.5);
-        assert_eq!(wayland_scale(&[rotated]), 1.0);
-        assert_eq!(wayland_scale(&[WaylandOutput { mode: (0, 0), ..large }]), 1.0);
-        assert_eq!(wayland_scale(&[]), 1.0);
-        assert_eq!(large.bounds(), rect(0.0, 0.0, 2560.0, 1440.0));
+    fn an_overlay_window_is_never_larger_than_its_monitor() {
+        let frame = phys(0, 0, 3840, 2160);
+        // A scale 1 monitor beside a scale 2 one.
+        assert_eq!(overlay_size(frame, 1.0, Some(lrect(0.0, 0.0, 1920.0, 1080.0))), (1920.0, 1080.0));
+        assert_eq!(overlay_size(frame, 2.0, Some(lrect(1920.0, 0.0, 1920.0, 1080.0))), (1920.0, 1080.0));
+        // No list of monitors: the frame decides.
+        assert_eq!(overlay_size(frame, 1.5, None), (2560.0, 1440.0));
     }
 
     #[test]

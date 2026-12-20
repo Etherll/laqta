@@ -71,6 +71,36 @@ fn screenshots_give_one_frame_per_display() {
 }
 
 #[test]
+fn monitor_list_agrees_with_the_frames() {
+    if !enabled() {
+        return;
+    }
+    let ports = laqta_platform_macos::ports();
+    let layouts = ports.monitors.list().unwrap();
+    let frames = match block_on(ports.screen.capture(CaptureRequest::default())) {
+        Ok(frames) => frames,
+        Err(e) => {
+            eprintln!("capture refused: {e}");
+            assert!(needs_permission(&e), "unexpected capture error: {e}");
+            return;
+        }
+    };
+    assert!(!frames.is_empty(), "no frames");
+    for frame in &frames {
+        let layout = layouts
+            .iter()
+            .find(|l| l.monitor.id == frame.monitor.id)
+            .unwrap_or_else(|| panic!("no monitor in the list for {:?}", frame.monitor.id));
+        assert_eq!(layout.monitor.rect, frame.monitor.rect, "{:?}", frame.monitor.id);
+        assert_eq!(layout.monitor.scale, frame.monitor.scale, "{:?}", frame.monitor.id);
+    }
+    if let Ok(id) = block_on(ports.monitors.in_use()) {
+        eprintln!("monitor in use: {id:?}");
+        assert!(layouts.iter().any(|l| l.monitor.id == id), "the monitor in use {id:?} is not in the list");
+    }
+}
+
+#[test]
 fn hover_lists_windows_without_a_permission() {
     if !enabled() {
         return;

@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use laqta_domain::region::HoverTarget;
-use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
+use laqta_domain::{Bitmap, Frame, Monitor, PixelFormat};
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
-use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 
 use super::fail;
+use super::monitors::randr_monitors;
 
 /// Captures each RandR monitor from the root window with `GetImage`, and draws the XFixes cursor
 /// onto the frames when the request asks for it.
@@ -44,34 +44,7 @@ pub(crate) fn capture_frames(show_cursor: bool) -> Result<Vec<Frame>, PortError>
     if bpp != 32 {
         return Err(PortError::Unsupported(format!("x11: root depth {} with {bpp} bpp", screen.root_depth)));
     }
-    let monitors = match conn.randr_get_monitors(root, true).map_err(fail)?.reply() {
-        Ok(r) if !r.monitors.is_empty() => r
-            .monitors
-            .iter()
-            .map(|m| {
-                let name = conn
-                    .get_atom_name(m.name)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|r| String::from_utf8_lossy(&r.name).into_owned())
-                    .unwrap_or_default();
-                Monitor {
-                    id: MonitorId(if name.is_empty() { format!("{}", m.name) } else { name.clone() }),
-                    name,
-                    rect: PhysRect { x: m.x.into(), y: m.y.into(), width: m.width.into(), height: m.height.into() },
-                    scale: 1.0,
-                    primary: m.primary,
-                }
-            })
-            .collect::<Vec<_>>(),
-        _ => vec![Monitor {
-            id: MonitorId("screen".into()),
-            name: "screen".into(),
-            rect: PhysRect { x: 0, y: 0, width: screen.width_in_pixels.into(), height: screen.height_in_pixels.into() },
-            scale: 1.0,
-            primary: true,
-        }],
-    };
+    let monitors = randr_monitors(&conn, screen)?;
     // Pixels stay as plain bytes until the cursor is drawn, so no frame is copied out of an `Arc`.
     let mut captured = Vec::with_capacity(monitors.len());
     for monitor in monitors {
