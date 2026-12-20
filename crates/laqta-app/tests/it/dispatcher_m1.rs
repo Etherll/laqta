@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
+use laqta_domain::capture::FullScreenLayout;
 use laqta_domain::region::{Button, HoverTarget, KeyMods, RegionCommand, RegionInput, RegionKey, SelectionAction, TargetKind};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
 use laqta_ports::fakes::{FakeHoverSource, FakeMonitors, FakeOverlay, FakeScreen, FakeToolHost, InlineSpawner};
@@ -107,6 +108,59 @@ fn run<T: Send>(h: &H, f: impl std::future::Future<Output = T> + Send) -> T {
             out
         })
     })
+}
+
+/// The saved PNG's size and RGBA pixels.
+fn saved_rgba(dir: &Path) -> (u32, u32, Vec<u8>) {
+    let month = dir.join("2026-11");
+    let file = std::fs::read_dir(&month).unwrap().next().unwrap().unwrap().path();
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(file).unwrap())).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    (info.width, info.height, buf)
+}
+
+fn rgba_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    pixels[i..i + 4].try_into().unwrap()
+}
+
+/// A monitor at (`x`, `y`) in its own pixels, `width` by `height` px at `scale`, every colour channel `colour`.
+fn scaled_frame(x: i32, y: i32, width: u32, height: u32, scale: f32, colour: u8) -> Frame {
+    let pixels: Vec<u8> = std::iter::repeat_n([colour, colour, colour, 255], (width * height) as usize).flatten().collect();
+    Frame {
+        monitor: Monitor {
+            id: MonitorId(format!("m{x}")),
+            name: format!("M{x}"),
+            rect: PhysRect { x, y, width, height },
+            scale,
+            primary: x == 0,
+        },
+        image: Bitmap::new(width, height, PixelFormat::Bgra8, pixels.into()).unwrap(),
+    }
+}
+
+/// The mixed-scale example in miniature: a 16x9 monitor at scale 1, then a 32x18 one at scale 2 with a gap of 16 px.
+fn mixed_scale_frames() -> Vec<Frame> {
+    vec![scaled_frame(0, 0, 16, 9, 1.0, 60), scaled_frame(32, 0, 32, 18, 2.0, 200)]
+}
+
+/// The monitor list for `mixed_scale_frames`: each monitor's logical rect and its room at the largest scale.
+fn mixed_scale_layouts() -> Vec<laqta_ports::MonitorLayout> {
+    let frames = mixed_scale_frames();
+    vec![
+        laqta_ports::MonitorLayout {
+            monitor: frames[0].monitor.clone(),
+            logical: laqta_ports::LogicalRect { x: 0.0, y: 0.0, width: 16.0, height: 9.0 },
+            room: PhysRect { x: 0, y: 0, width: 32, height: 18 },
+        },
+        laqta_ports::MonitorLayout {
+            monitor: frames[1].monitor.clone(),
+            logical: laqta_ports::LogicalRect { x: 16.0, y: 0.0, width: 16.0, height: 9.0 },
+            room: PhysRect { x: 32, y: 0, width: 32, height: 18 },
+        },
+    ]
 }
 
 fn saved_size(dir: &Path) -> (u32, u32) {
@@ -518,6 +572,127 @@ fn workflow_settings_apply() {
     run(&h, h.app.dispatch(Action::PrintScreen, Some(wf))).unwrap();
     let name = std::fs::read_dir(tmp.path().join("2026-11")).unwrap().next().unwrap().unwrap().file_name();
     assert!(name.to_string_lossy().ends_with(".bmp"), "{name:?}");
+}
+
+#[test]
+fn print_screen_joins_monitors_of_different_scales_as_the_layout_setting_says() {
+    // Pixel (20, 5) is in the first monitor's room for MatchSizes, in the gap for KeepPositions and on the
+    // second monitor for SideBySide, where the gap column is removed.
+    let cases = [
+        (FullScreenLayout::MatchSizes, (64, 18), [60, 60, 60, 255]),
+        (FullScreenLayout::KeepPositions, (64, 18), [0, 0, 0, 0]),
+        (FullScreenLayout::SideBySide, (48, 18), [200, 200, 200, 255]),
+    ];
+    for (layout, size, at_20_5) in cases {
+        let tmp = TempDir::new().unwrap();
+        let h = harness_with(tmp.path(), |s| s.defaults.capture.full_screen_layout = layout, mixed_scale_frames());
+        *h.monitors.list.lock().unwrap() = Ok(mixed_scale_layouts());
+
+        run(&h, h.app.dispatch(Action::PrintScreen, None)).unwrap();
+
+        let (width, height, pixels) = saved_rgba(tmp.path());
+        assert_eq!((width, height), size, "{layout:?}");
+        assert_eq!(rgba_at(&pixels, width, 20, 5), at_20_5, "{layout:?}");
+    }
+}
+
+#[test]
+fn print_screen_keeps_the_positions_when_the_monitor_list_fails() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, mixed_scale_frames());
+    *h.monitors.list.lock().unwrap() = Err(PortError::Unsupported("the monitor list".to_owned()));
+
+    run(&h, h.app.dispatch(Action::PrintScreen, None)).unwrap();
+
+    let (width, height, pixels) = saved_rgba(tmp.path());
+    assert_eq!((width, height), (64, 18));
+    assert_eq!(rgba_at(&pixels, width, 20, 5), [0, 0, 0, 0], "the gap stays empty");
+    assert_eq!(rgba_at(&pixels, width, 4, 4), [60, 60, 60, 255]);
+    assert_eq!(rgba_at(&pixels, width, 40, 4), [200, 200, 200, 255]);
+}
+
+#[test]
+fn a_custom_area_on_a_monitor_follows_that_monitor_when_it_moves() {
+    // The area is measured from its monitor's corner, so it reads that monitor's pixels wherever the monitor sits.
+    for origin in [8, 20] {
+        let tmp = TempDir::new().unwrap();
+        let mut moved = scaled_frame(origin, 0, 8, 8, 1.0, 200);
+        moved.monitor.id = MonitorId("right".to_owned());
+        let h = harness_with(
+            tmp.path(),
+            |s| {
+                s.defaults.capture.custom_region = Some(PhysRect { x: 2, y: 2, width: 4, height: 4 });
+                s.defaults.capture.custom_region_monitor = Some("right".to_owned());
+            },
+            vec![scaled_frame(0, 0, 8, 8, 1.0, 10), moved],
+        );
+        run(&h, h.app.dispatch(Action::CustomRegion, None)).unwrap();
+        let (width, height, pixels) = saved_rgba(tmp.path());
+        assert_eq!((width, height), (4, 4), "the monitor at {origin}");
+        assert_eq!(rgba_at(&pixels, width, 0, 0), [200, 200, 200, 255], "the monitor at {origin}");
+    }
+}
+
+#[test]
+fn a_custom_area_whose_monitor_is_not_connected_captures_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), |s| {
+        s.defaults.capture.custom_region = Some(PhysRect { x: 2, y: 2, width: 4, height: 4 });
+        s.defaults.capture.custom_region_monitor = Some("DP-2".to_owned());
+    });
+    let result = run(&h, h.app.dispatch(Action::CustomRegion, None));
+    assert!(
+        matches!(&result, Err(AppError::Unsupported(message)) if message.as_str() == "The monitor for the custom area (DP-2) isn't connected. Choose another under Capture in Settings.")
+    );
+    assert!(!tmp.path().join("2026-11").exists(), "nothing is saved");
+}
+
+#[test]
+fn a_last_region_on_a_monitor_that_is_gone_asks_for_a_new_one() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), |_| {});
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    // The first region is drawn on the second monitor, which is unplugged afterwards.
+    pool.install(|| {
+        block_on(async {
+            let mut fut = h.app.dispatch(Action::RectangleRegion, None);
+            while !h.overlay.is_open() {
+                assert!(poll_once(&mut fut).await.is_none());
+            }
+            for i in [
+                RegionInput::PointerMove { x: 9, y: 1 },
+                RegionInput::PointerDown { x: 9, y: 1, button: Button::Left },
+                RegionInput::PointerMove { x: 14, y: 5 },
+                RegionInput::PointerUp { x: 14, y: 5, button: Button::Left },
+            ] {
+                h.overlay.send(i);
+            }
+            assert!(matches!(fut.await, Ok(Dispatched::Task(_))));
+        })
+    });
+    run(&h, async {});
+    *h.screen.result.lock().unwrap() = Ok(vec![frame(0, 10)]);
+
+    // The last region is on no monitor now, so LastRegion opens the overlay for a new one.
+    pool.install(|| {
+        block_on(async {
+            let mut fut = h.app.dispatch(Action::LastRegion, None);
+            while !h.overlay.is_open() {
+                assert!(poll_once(&mut fut).await.is_none(), "the last region was reused");
+            }
+            for i in [
+                RegionInput::PointerMove { x: 1, y: 1 },
+                RegionInput::PointerDown { x: 1, y: 1, button: Button::Left },
+                RegionInput::PointerMove { x: 6, y: 5 },
+                RegionInput::PointerUp { x: 6, y: 5, button: Button::Left },
+            ] {
+                h.overlay.send(i);
+            }
+            assert!(matches!(fut.await, Ok(Dispatched::Task(_))));
+        })
+    });
+    run(&h, async {});
+    assert_eq!(std::fs::read_dir(tmp.path().join("2026-11")).unwrap().count(), 2);
 }
 
 /// The routing table: every action returns without hanging or panicking. Region-selecting actions

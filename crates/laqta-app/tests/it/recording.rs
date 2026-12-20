@@ -41,6 +41,7 @@ struct H {
     clipboard: Arc<FakeClipboard>,
     shell: Arc<FakeShell>,
     notifier: Arc<FakeNotifier>,
+    monitors: Arc<laqta_ports::fakes::FakeMonitors>,
     events: Receiver<TaskEvent>,
     /// Every event seen so far, in order.
     log: Vec<TaskEvent>,
@@ -145,6 +146,7 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
         clipboard,
         shell,
         notifier,
+        monitors,
         events,
         log: Vec::new(),
         running: Vec::new(),
@@ -638,6 +640,106 @@ fn last_recording_area_is_reused_without_asking() {
         assert_eq!(start(&h, Action::StartScreenRecorder).unwrap(), Dispatched::Done);
         assert!(!h.overlay.is_open(), "the last area is used, so no overlay opens");
         assert_eq!(calls(&h), vec!["start X264 4x4".to_owned(), "stop".to_owned(), "start X264 4x4".to_owned()]);
+    });
+}
+
+/// The monitor at `x` with ID `m8`, as the list reports it once it is moved to `x`.
+fn moved_to(x: i32) -> laqta_ports::MonitorLayout {
+    let mut moved = layout(8);
+    moved.monitor.rect.x = x;
+    moved.room.x = x;
+    moved
+}
+
+/// A custom area of 4x4 at (2, 2) on the monitor `m8`.
+fn custom_area_on_m8(s: &mut Settings) {
+    s.defaults.capture.custom_region = Some(PhysRect { x: 2, y: 2, width: 4, height: 4 });
+    s.defaults.capture.custom_region_monitor = Some("m8".to_owned());
+}
+
+#[test]
+fn a_custom_area_on_a_monitor_follows_that_monitor_when_it_moves() {
+    in_pool(|| {
+        for (origin, opened_at) in [(8, 10), (20, 22)] {
+            let tmp = TempDir::new().unwrap();
+            let mut h = harness(tmp.path(), custom_area_on_m8);
+            *h.monitors.list.lock().unwrap() = Ok(vec![layout(0), moved_to(origin)]);
+
+            assert_eq!(start(&h, Action::ScreenRecorderCustomRegion).unwrap(), Dispatched::Done);
+            h.app.recording_stop();
+            settle(&mut h);
+            let opened = h.stream.opened.lock().unwrap().clone();
+            assert_eq!(opened, vec![PhysRect { x: opened_at, y: 2, width: 4, height: 4 }], "the monitor at {origin}");
+        }
+    });
+}
+
+#[test]
+fn a_custom_area_whose_monitor_is_not_connected_records_nothing() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let h = harness(tmp.path(), |s| {
+            custom_area_on_m8(s);
+            s.defaults.capture.custom_region_monitor = Some("DP-2".to_owned());
+        });
+        let result = start(&h, Action::ScreenRecorderCustomRegion);
+        assert!(
+            matches!(&result, Err(AppError::Unsupported(message)) if message.as_str() == "The monitor for the custom area (DP-2) isn't connected. Choose another under Capture in Settings.")
+        );
+        assert!(calls(&h).is_empty());
+        assert!(h.stream.opened.lock().unwrap().is_empty());
+        assert!(!h.app.is_recording());
+    });
+}
+
+#[test]
+fn a_custom_area_on_a_monitor_stops_when_the_monitor_list_cannot_be_read() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let h = harness(tmp.path(), custom_area_on_m8);
+        *h.monitors.list.lock().unwrap() = Err(PortError::Unsupported("no list".to_owned()));
+        let result = start(&h, Action::ScreenRecorderCustomRegion);
+        assert!(matches!(&result, Err(AppError::Io(message)) if message.as_str() == "Couldn't read the monitors"));
+        assert!(calls(&h).is_empty());
+    });
+}
+
+#[test]
+fn a_last_recording_area_on_a_monitor_that_is_gone_asks_for_a_new_one() {
+    in_pool(|| {
+        let tmp = TempDir::new().unwrap();
+        let mut h = harness(tmp.path(), |_| {});
+        // The first area is drawn on the second monitor, which is unplugged afterwards.
+        let first = start_drawn(
+            &h,
+            Action::ScreenRecorder,
+            vec![
+                RegionInput::PointerMove { x: 9, y: 1 },
+                RegionInput::PointerDown { x: 9, y: 1, button: Button::Left },
+                RegionInput::PointerMove { x: 14, y: 5 },
+                RegionInput::PointerUp { x: 14, y: 5, button: Button::Left },
+            ],
+        );
+        assert_eq!(first.unwrap(), Dispatched::Done);
+        h.app.recording_stop();
+        settle(&mut h);
+        *h.monitors.list.lock().unwrap() = Ok(vec![layout(0)]);
+
+        let mut fut = h.app.dispatch(Action::StartScreenRecorder, None);
+        let second = block_on(async {
+            while !h.overlay.is_open() {
+                assert!(poll_once(&mut fut).await.is_none(), "the last area was reused");
+            }
+            for input in drag() {
+                h.overlay.send(input);
+            }
+            fut.await
+        });
+        assert_eq!(second.unwrap(), Dispatched::Done);
+        h.app.recording_stop();
+        settle(&mut h);
+        let opened = h.stream.opened.lock().unwrap().clone();
+        assert_eq!(opened.last(), Some(&PhysRect { x: 1, y: 1, width: 6, height: 4 }));
     });
 }
 

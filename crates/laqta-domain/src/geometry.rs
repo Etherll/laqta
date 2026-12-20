@@ -121,9 +121,80 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+/// Why a saved area cannot be used on the monitors that are connected now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaError {
+    /// The monitor the area names is not connected.
+    MonitorMissing,
+    /// No part of the area is left on its monitor.
+    Outside,
+}
+
+/// A saved area in desktop pixels. With no `monitor` it already is. With one, the rectangle is measured from that
+/// monitor's top-left corner and cut to the monitor.
+pub fn resolve_area(area: PhysRect, monitor: Option<&str>, monitors: &[Monitor]) -> Result<PhysRect, AreaError> {
+    let Some(id) = monitor else {
+        return Ok(area);
+    };
+    let on = monitors.iter().find(|m| m.id.0 == id).ok_or(AreaError::MonitorMissing)?;
+    let moved = PhysRect { x: area.x.saturating_add(on.rect.x), y: area.y.saturating_add(on.rect.y), ..area };
+    moved.intersection(on.rect).ok_or(AreaError::Outside)
+}
+
+/// The rectangles that share a pixel with a monitor, unchanged and in their order.
+pub fn on_monitors(rects: &[PhysRect], monitors: &[Monitor]) -> Vec<PhysRect> {
+    rects.iter().copied().filter(|r| monitors.iter().any(|m| r.intersection(m.rect).is_some())).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named_monitor(id: &str, rect: PhysRect) -> Monitor {
+        Monitor { id: MonitorId(id.to_owned()), name: id.to_owned(), rect, scale: 1.0, primary: false }
+    }
+
+    #[test]
+    fn an_area_with_no_monitor_is_in_desktop_pixels() {
+        let area = rect(-40, 10, 300, 200);
+        assert_eq!(resolve_area(area, None, &[]), Ok(area));
+    }
+
+    #[test]
+    fn an_area_on_a_monitor_that_is_not_connected_is_missing() {
+        let monitors = [named_monitor("DP-1", rect(0, 0, 1920, 1080))];
+        assert_eq!(resolve_area(rect(0, 0, 10, 10), Some("DP-2"), &monitors), Err(AreaError::MonitorMissing));
+    }
+
+    #[test]
+    fn an_area_moves_with_the_origin_of_its_monitor() {
+        let monitors = [named_monitor("DP-1", rect(0, 0, 1920, 1080)), named_monitor("DP-2", rect(1920, -200, 2560, 1440))];
+        assert_eq!(resolve_area(rect(200, 200, 800, 600), Some("DP-2"), &monitors), Ok(rect(2120, 0, 800, 600)));
+    }
+
+    #[test]
+    fn an_area_that_no_longer_fits_its_monitor_is_cut_to_it() {
+        let monitors = [named_monitor("DP-1", rect(0, 0, 1920, 1080))];
+        assert_eq!(resolve_area(rect(1800, 1000, 400, 300), Some("DP-1"), &monitors), Ok(rect(1800, 1000, 120, 80)));
+    }
+
+    #[test]
+    fn an_area_on_no_part_of_its_monitor_is_outside() {
+        let monitors = [named_monitor("DP-1", rect(0, 0, 1920, 1080))];
+        assert_eq!(resolve_area(rect(1920, 0, 10, 10), Some("DP-1"), &monitors), Err(AreaError::Outside));
+        assert_eq!(resolve_area(rect(2000, 2000, 10, 10), Some("DP-1"), &monitors), Err(AreaError::Outside));
+    }
+
+    #[test]
+    fn on_monitors_keeps_the_rects_that_share_a_pixel_with_a_monitor_in_order() {
+        let monitors = [named_monitor("DP-1", rect(0, 0, 100, 100))];
+        let inside = rect(10, 10, 20, 20);
+        let touching = rect(100, 0, 10, 10);
+        let across = rect(95, 95, 10, 10);
+        let outside = rect(200, 200, 10, 10);
+        assert_eq!(on_monitors(&[outside, inside, touching, across], &monitors), vec![inside, across]);
+        assert!(on_monitors(&[inside], &[]).is_empty());
+    }
 
     #[test]
     fn union_spans_both() {

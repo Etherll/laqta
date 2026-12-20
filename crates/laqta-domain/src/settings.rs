@@ -295,6 +295,7 @@ fn clamp_task(d: &mut TaskSettings) -> Vec<Adjustment> {
     // The window refuses an empty region, and an untouched one would block every later Save.
     if d.capture.custom_region.is_some_and(|r| r.width == 0 || r.height == 0) {
         d.capture.custom_region = None;
+        d.capture.custom_region_monitor = None;
         moved.push(Adjustment::EmptyRegion);
     }
     let o = &mut d.capture.scrolling;
@@ -623,6 +624,20 @@ mod tests {
     use crate::image::ImageFormat;
     use crate::workflow::ImageSettings;
     use serde::Deserialize;
+
+    #[test]
+    fn a_settings_file_without_a_monitor_loads_its_area_with_no_monitor() {
+        let area = crate::geometry::PhysRect { x: 200, y: 200, width: 800, height: 600 };
+        let mut s = Settings::default_for(PathBuf::from("/p"));
+        s.defaults.capture.custom_region = Some(area);
+        let mut value = serde_json::to_value(&s).expect("settings serialise");
+        let capture = value["defaults"]["capture"].as_object_mut().expect("the capture options are an object");
+        capture.remove("custom_region_monitor");
+        let old: Settings = serde_json::from_value(value).expect("settings load");
+        assert_eq!(old.version, SETTINGS_VERSION);
+        assert_eq!(old.defaults.capture.custom_region, Some(area));
+        assert_eq!(old.defaults.capture.custom_region_monitor, None);
+    }
 
     #[test]
     fn lens_settings_default_when_missing_and_round_trip() {

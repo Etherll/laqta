@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use async_broadcast::{InactiveReceiver, Receiver};
 use futures_channel::oneshot;
-use laqta_domain::geometry::{MonitorId, PhysRect};
+use laqta_domain::geometry::{AreaError, MonitorId, PhysRect, on_monitors, resolve_area};
 use laqta_domain::region::{HoverTarget, SelectionAction, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettings};
 use laqta_domain::{Action, Settings, WorkflowId};
@@ -201,6 +201,16 @@ impl fmt::Debug for App {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("App").field("settings", &self.settings).finish_non_exhaustive()
     }
+}
+
+/// The message for a saved area that cannot be used. The dispatcher and the recording session both make it here.
+pub(crate) fn area_error(error: AreaError, monitor: &str) -> AppError {
+    AppError::Unsupported(match error {
+        AreaError::MonitorMissing => {
+            format!("The monitor for the custom area ({monitor}) isn't connected. Choose another under Capture in Settings.")
+        }
+        AreaError::Outside => "The custom area is outside its monitor. Change it under Capture in Settings.".to_owned(),
+    })
 }
 
 impl App {
@@ -641,11 +651,14 @@ impl App {
             }
             Action::RectangleRegion | Action::RectangleLight | Action::RectangleTransparent => self.region(ts).await,
             Action::CustomRegion => {
-                let rect = ts
+                let area = ts
                     .capture
                     .custom_region
                     .ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".into()))?;
                 let frames = self.frames(&ts).await?;
+                let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
+                let monitor = ts.capture.custom_region_monitor.as_deref();
+                let rect = resolve_area(area, monitor, &monitors).map_err(|e| area_error(e, monitor.unwrap_or_default()))?;
                 self.crop(frames, vec![rect], None, ts).await
             }
             Action::LastRegion => {
@@ -653,7 +666,10 @@ impl App {
                 match last {
                     Some((rects, target)) => {
                         let frames = self.frames(&ts).await?;
-                        self.crop(frames, rects, target, ts).await
+                        let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
+                        // A rect on no monitor any more is dropped; with none left the user draws a new one.
+                        let rects = on_monitors(&rects, &monitors);
+                        if rects.is_empty() { self.region(ts).await } else { self.crop(frames, rects, target, ts).await }
                     }
                     None => self.region(ts).await,
                 }

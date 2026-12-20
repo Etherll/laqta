@@ -40,8 +40,11 @@ pub struct CaptureOptions {
     /// overlay can snap to them. Off, Laqta hides itself and is left out.
     pub include_own_windows: bool,
     pub region: RegionCaptureOptions,
-    /// For `Action::CustomRegion` (physical desktop pixels).
+    /// For `Action::CustomRegion`: physical desktop pixels, or with `custom_region_monitor` the monitor's own pixels,
+    /// measured from its top-left corner.
     pub custom_region: Option<PhysRect>,
+    /// The monitor `custom_region` is measured on, by its ID. `None` keeps `custom_region` in desktop pixels.
+    pub custom_region_monitor: Option<String>,
     /// For `Action::CustomWindow`: the first window whose title contains this text.
     pub custom_window_title: String,
     pub scrolling: ScrollingOptions,
@@ -59,6 +62,7 @@ impl Default for CaptureOptions {
             include_own_windows: false,
             region: RegionCaptureOptions::default(),
             custom_region: None,
+            custom_region_monitor: None,
             custom_window_title: String::new(),
             scrolling: ScrollingOptions::default(),
             full_screen_layout: FullScreenLayout::default(),

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use laqta_domain::Settings;
 use laqta_domain::color::Rgba;
-use laqta_domain::geometry::PhysRect;
+use laqta_domain::geometry::{Monitor, PhysRect};
 use laqta_domain::record::{Quality, VideoCodec};
 use laqta_domain::settings::{AutoCaptureOptions, limits};
 use laqta_domain::workflow::BeautifySettings;
@@ -161,6 +161,21 @@ fn color(text: &str, field: &'static str) -> Result<Option<Rgba>, FieldError> {
 /// A file typed into the window; an empty field is no file.
 fn path(text: &str) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// The monitors a custom area can be measured from: the whole desktop, each connected one by name, left to
+/// right, and the `saved` one when it is not connected. Two of one name are told apart by their IDs.
+pub fn area_monitors(monitors: &[Monitor], saved: Option<&str>) -> Vec<(Option<String>, String)> {
+    let mut sorted: Vec<&Monitor> = monitors.iter().collect();
+    sorted.sort_by_key(|m| (m.rect.x, m.rect.y));
+    let label = |m: &Monitor| match m.name.as_str() {
+        "" => m.id.0.clone(),
+        name if sorted.iter().filter(|other| other.name == name).count() > 1 && name != m.id.0 => format!("{name} ({})", m.id.0),
+        name => name.to_owned(),
+    };
+    let connected = sorted.iter().map(|m| (Some(m.id.0.clone()), label(m)));
+    let missing = saved.filter(|id| !sorted.iter().any(|m| m.id.0 == *id)).map(|id| (Some(id.to_owned()), format!("{id} (not connected)")));
+    std::iter::once((None, "Whole desktop".to_owned())).chain(connected).chain(missing).collect()
 }
 
 /// "x, y, width, height" → a rect; empty → None.
@@ -456,6 +471,24 @@ mod tests {
     fn an_empty_folder_is_refused() {
         let err = apply(&InputTexts::default(), &mut Settings::default()).expect_err("no folder");
         assert_eq!(err.to_string(), "Screenshots folder: Choose a folder for screenshots");
+    }
+
+    #[test]
+    fn an_area_can_be_measured_from_the_desktop_or_any_monitor() {
+        use laqta_domain::geometry::MonitorId;
+        let monitor = |id: &str, name: &str, x: i32| Monitor {
+            id: MonitorId(id.into()),
+            name: name.into(),
+            rect: PhysRect { x, y: 0, width: 1920, height: 1080 },
+            scale: 1.0,
+            primary: false,
+        };
+        let labels = |monitors: &[Monitor], saved| area_monitors(monitors, saved).into_iter().map(|(_, label)| label).collect::<Vec<_>>();
+        let all = [monitor("DP-3", "", 3840), monitor("DP-2", "Dell", 1920), monitor("DP-1", "Dell", 0)];
+        assert_eq!(labels(&all, Some("DP-1")), ["Whole desktop", "Dell (DP-1)", "Dell (DP-2)", "DP-3"]);
+        assert_eq!(labels(&all[..2], Some("DP-1")), ["Whole desktop", "Dell", "DP-3", "DP-1 (not connected)"]);
+        assert_eq!(labels(&[], Some("DP-1")), ["Whole desktop", "DP-1 (not connected)"], "the monitors cannot be listed");
+        assert_eq!(area_monitors(&all, None)[1].0.as_deref(), Some("DP-1"));
     }
 
     #[test]

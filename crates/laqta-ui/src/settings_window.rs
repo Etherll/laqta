@@ -172,6 +172,10 @@ struct SettingsWindow {
     magnifier_pixels: Entity<InputState>,
     min_size: Entity<InputState>,
     custom_region: Entity<InputState>,
+    /// The monitor picked for the custom area since the fields were filled (`area_monitor`).
+    picked_monitor: Option<Option<String>>,
+    /// The monitors, as the desktop lists them.
+    monitors: Vec<laqta_domain::Monitor>,
     window_title: Entity<InputState>,
     sound_capture: Entity<InputState>,
     sound_task: Entity<InputState>,
@@ -340,6 +344,8 @@ impl SettingsWindow {
             magnifier_pixels,
             min_size,
             custom_region,
+            picked_monitor: None,
+            monitors: crate::placement::layouts(cx).into_iter().map(|layout| layout.monitor).collect(),
             window_title,
             sound_capture,
             sound_task,
@@ -556,6 +562,7 @@ impl SettingsWindow {
     fn filled(&self, cx: &App) -> Result<Settings, String> {
         let mut draft = self.draft.clone();
         settings_form::apply(&self.texts(cx), &mut draft).map_err(|e| e.to_string())?;
+        draft.defaults.capture.custom_region_monitor = draft.defaults.capture.custom_region.and(self.area_monitor());
         for (folder, (dir, filter)) in draft.watch_folders.iter_mut().zip(&self.watch) {
             folder.folder = Self::value(dir, cx).into();
             let f = Self::value(filter, cx);
@@ -583,6 +590,17 @@ impl SettingsWindow {
             };
         }
         Ok(draft)
+    }
+
+    /// The monitor the custom area is measured from: the one picked, else the saved area's, else the first by
+    /// position for an area not saved yet. `None` is the whole desktop.
+    fn area_monitor(&self) -> Option<String> {
+        let saved = &self.draft.defaults.capture;
+        match &self.picked_monitor {
+            Some(picked) => picked.clone(),
+            None if saved.custom_region.is_some() => saved.custom_region_monitor.clone(),
+            None => settings_form::area_monitors(&self.monitors, None).into_iter().find_map(|(id, _)| id),
+        }
     }
 
     fn unsaved(&self, cx: &App) -> bool {
@@ -3249,6 +3267,14 @@ impl SettingsWindow {
                 self.opt(label, c.full_screen_layout == l, move |this| this.draft.defaults.capture.full_screen_layout = l, cx)
             })
             .collect();
+        let measured_from = self.area_monitor();
+        let area_monitors = settings_form::area_monitors(&self.monitors, measured_from.as_deref())
+            .into_iter()
+            .map(|(id, label)| {
+                let on = id == measured_from;
+                self.opt(label, on, move |this| this.picked_monitor = Some(id.clone()), cx)
+            })
+            .collect();
         // On Windows and X11 monitors have no gaps between them in pixels, so every choice gives the same picture.
         let has_layouts = cfg!(target_os = "macos") || crate::placement::is_wayland();
         page()
@@ -3413,6 +3439,13 @@ impl SettingsWindow {
             )
             .child(
                 widgets::section("Fixed areas", cx)
+                    .child(widgets::row_with(
+                        "Monitor for the custom area",
+                        Some("The area is measured from this monitor's top left corner, and stays on it when monitors move."),
+                        Slot::Field,
+                        widgets::dropdown("area-monitor", area_monitors, cx),
+                        cx,
+                    ))
                     .child(self.input_row("custom-region-reset", 
                         "Custom area",
                         Some("x, y, width, height in pixels, used by “Capture custom region” and by recording the custom region."),
