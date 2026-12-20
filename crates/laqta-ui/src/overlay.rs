@@ -91,6 +91,8 @@ pub(crate) struct OverlayModel {
     /// The button that made `pressed`: another button's press and release during the drag are
     /// ignored, so they can't take the route from it.
     pub(crate) pressed_button: Option<MouseButton>,
+    /// The window (its index) that `pressed` began in.
+    pub(crate) pressed_in: usize,
     /// How far a picked mark's handle reaches, in desktop pixels: `mark_pointer::GRAB` times the
     /// scale of the monitor the pointer is on, so the grab square is the same size on every screen.
     pub(crate) grab: f32,
@@ -186,6 +188,7 @@ pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, vi
         leave_armed: None,
         pressed: None,
         pressed_button: None,
+        pressed_in: 0,
         frame_only: false,
         resized: false,
         grab: crate::presenters::mark_pointer::GRAB,
@@ -268,7 +271,7 @@ fn open_window(
                     if !window.is_window_active() {
                         this.model.update(cx, |m, cx| {
                             m.space_lost(cx);
-                            m.press_lost(cx);
+                            m.press_lost(this.index, cx);
                         });
                     }
                 })
@@ -840,6 +843,7 @@ impl Render for OverlayView {
                 this.model.update(cx, |m, _| {
                     m.pressed = Some(route);
                     m.pressed_button = Some(ev.button);
+                    m.pressed_in = this.index;
                     m.chrome_press = None;
                 });
                 match route {
