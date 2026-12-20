@@ -10,7 +10,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use laqta_domain::geometry::{Monitor, MonitorId};
 use laqta_domain::region::HoverTarget;
 use laqta_domain::{Bitmap, Frame, PixelFormat};
 use laqta_ports::{BoxFuture, CaptureRequest, PortError, ScreenSource};
@@ -27,7 +26,7 @@ use objc2_screen_capture_kit::{
     SCStreamErrorDomain,
 };
 
-use crate::displays::{self, Display};
+use crate::displays;
 use crate::permissions;
 
 /// How long to wait for ScreenCaptureKit to answer, per request.
@@ -91,7 +90,7 @@ fn capture_displays(request: CaptureRequest) -> Result<Vec<Frame>, PortError> {
         let rect = display.phys_rect();
         let config = configuration(rect.width as usize, rect.height as usize, request.show_cursor);
         let image = capture_image(&filter, &config, true)?;
-        frames.push(Frame { monitor: monitor(display), image });
+        frames.push(Frame { monitor: displays::monitor(display), image });
     }
     Ok(frames)
 }
@@ -134,16 +133,6 @@ fn configuration(width: usize, height: usize, show_cursor: bool) -> Retained<SCS
         config.setShowsCursor(show_cursor);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config
-    }
-}
-
-fn monitor(display: &Display) -> Monitor {
-    Monitor {
-        id: MonitorId(display.id.to_string()),
-        name: display.name.clone(),
-        rect: display.phys_rect(),
-        scale: display.scale as f32,
-        primary: display.primary,
     }
 }
 

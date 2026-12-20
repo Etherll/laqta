@@ -20,7 +20,7 @@ use crate::mark_chrome::pointer_style;
 use crate::presenters::capture_pointer::{self, Route};
 use crate::presenters::capture_toolbar as bar;
 use crate::presenters::mark_pointer::Pointer;
-use crate::presenters::monitor_placement::{Slot, chrome_owner};
+use crate::presenters::monitor_placement::{Slot, chrome_owner, overlay_size};
 use crate::runtime::UiState;
 
 #[derive(Default)]
@@ -51,6 +51,8 @@ impl OverlayWindows {
 
 struct MonitorImage {
     rect: PhysRect,
+    /// Where the desktop puts the monitor, on Wayland.
+    logical: Option<laqta_ports::LogicalRect>,
     image: Arc<RenderImage>,
     bitmap: Bitmap,
 }
@@ -58,7 +60,7 @@ struct MonitorImage {
 pub(crate) struct OverlayModel {
     monitors: Vec<MonitorImage>,
     /// Each monitor's display, index for index with `monitors`.
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
     pub(crate) view: RegionView,
     pub(crate) on_input: InputCallback,
     /// The editor engine over the settled selection (`overlay_tools`).
@@ -136,10 +138,18 @@ fn union(rects: &[PhysRect]) -> Option<PhysRect> {
 
 /// Pairs each frame with a display (`monitor_placement::pair`): one slot per frame, in order.
 fn match_displays(frames: &[Frame], cx: &App) -> Vec<Slot> {
-    let monitors: Vec<(PhysRect, f32)> = frames.iter().map(|f| (f.monitor.rect, f.monitor.scale)).collect();
+    let monitors: Vec<crate::placement::Keyed> =
+        frames.iter().map(|f| (f.monitor.rect, f.monitor.scale, crate::placement::key_of(&f.monitor.id, cx))).collect();
     let screens = crate::placement::screens(cx, &monitors);
-    let rects: Vec<PhysRect> = monitors.iter().map(|m| m.0).collect();
-    crate::presenters::monitor_placement::pair(&rects, &screens)
+    let keys: Vec<_> = monitors.iter().filter_map(|m| m.2).collect();
+    if !keys.is_empty() && !screens.iter().any(|s| keys.iter().any(|key| key.names(s.id, s.uuid))) {
+        // A GPUI upgrade may have changed how it names displays. The geometry decides then, which can
+        // put a monitor's picture on another one.
+        let ids: Vec<_> = frames.iter().map(|f| f.monitor.id.0.as_str()).collect();
+        tracing::warn!(monitors = ?ids, ?keys, ?screens, "no display matches a monitor by its key");
+    }
+    let keyed: Vec<_> = monitors.iter().map(|m| (m.0, m.2)).collect();
+    crate::presenters::monitor_placement::pair(&keyed, &screens)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -151,11 +161,16 @@ fn is_wayland() -> bool {
 pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, view: RegionView, on_input: InputCallback, cx: &mut App) {
     close(cx);
     // A frame whose image didn't convert is left out together with its display, so the two stay paired.
+    // Only a Wayland overlay is resized to its monitor once it is open (`OverlayView::render`).
+    let layouts = if is_wayland() { crate::placement::layouts(cx) } else { Vec::new() };
+    let logical = |f: &Frame| layouts.iter().find(|l| l.monitor.id == f.monitor.id).map(|l| l.logical);
     let (monitors, slots): (Vec<MonitorImage>, Vec<Slot>) = frames
         .iter()
         .zip(images)
         .zip(match_displays(&frames, cx))
-        .filter_map(|((f, image), slot)| Some((MonitorImage { rect: f.monitor.rect, image: image?, bitmap: f.image.clone() }, slot)))
+        .filter_map(|((f, image), slot)| {
+            Some((MonitorImage { rect: f.monitor.rect, logical: logical(f), image: image?, bitmap: f.image.clone() }, slot))
+        })
         .unzip();
     let marks = cx.global::<UiState>().services.app.settings().capture_marks;
     let model = cx.new(|_| OverlayModel {
@@ -515,8 +530,9 @@ impl Render for OverlayView {
         // (KDE at 125%) the window opens too small. Once the real scale is known, grow it to
         // cover the whole monitor.
         let viewport = window.viewport_size();
-        if (f32::from(viewport.width) - win_w).abs() > 1.0 || (f32::from(viewport.height) - win_h).abs() > 1.0 {
-            window.resize(size(px(win_w), px(win_h)));
+        let (w, h) = overlay_size(origin, s, mon.logical);
+        if (f32::from(viewport.width) - w).abs() > 1.0 || (f32::from(viewport.height) - h).abs() > 1.0 {
+            window.resize(size(px(w), px(h)));
         }
         let dim = color(0x000000, view.dim_alpha as f32 / 255.0);
 

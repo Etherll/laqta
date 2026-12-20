@@ -28,6 +28,8 @@ pub struct HoverTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegionConfig {
     pub bounds: PhysRect,
+    /// Where the pointer starts. `None` puts it at the centre of `bounds`.
+    pub start: Option<(i32, i32)>,
     pub multi_region: bool,
     /// Whether drawing or clicking a region ends the session at once. When false, the region stays as
     /// the active, adjustable selection until the user confirms it (Enter or `Finish`).
@@ -357,7 +359,7 @@ impl RegionState {
     }
 
     pub fn new(config: RegionConfig) -> Self {
-        let cursor = centre(config.bounds);
+        let cursor = config.start.unwrap_or_else(|| centre(config.bounds));
         Self {
             config,
             targets: Vec::new(),
@@ -998,6 +1000,7 @@ mod tests {
     fn config() -> RegionConfig {
         RegionConfig {
             bounds: BOUNDS,
+            start: None,
             multi_region: false,
             confirm_on_select: true,
             pick_point: false,
@@ -1988,6 +1991,7 @@ mod command_tests {
     fn state() -> RegionState {
         RegionState::new(RegionConfig {
             bounds: PhysRect { x: 0, y: 0, width: 100, height: 100 },
+            start: None,
             multi_region: false,
             confirm_on_select: true,
             pick_point: false,

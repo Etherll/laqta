@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laqta_domain::{Action, Bitmap, Frame, KeyChord};
+use laqta_domain::{Action, Bitmap, Frame, KeyChord, MonitorId};
 
 use laqta_domain::lens::SearchEngine;
 use laqta_domain::region::{HoverTarget, RegionInput};
 
 use crate::{
     ActionCallback, BoxFuture, CaptureRequest, Clipboard, Clock, HistoryLookup, HotkeyCallback, HotkeyRegistrar, HoverSource,
-    InputCallback, Notifier, Overlay, PortError, RegionView, Rng, ScreenSource, Shell, SimilarEntry, Spawner, Toast, Tray, TrayMenu,
-    VisualSearch,
+    InputCallback, MonitorLayout, Monitors, Notifier, Overlay, PortError, RegionView, Rng, ScreenSource, Shell, SimilarEntry, Spawner,
+    Toast, Tray, TrayMenu, VisualSearch,
 };
 
 /// Returns the configured frames (or error) on every call. `capture_window` returns `window_image`
@@ -62,6 +62,43 @@ impl ScreenSource for FakeScreen {
     fn capture_window(&self, _target: &HoverTarget, _request: CaptureRequest) -> BoxFuture<'_, Result<Bitmap, PortError>> {
         let image = self.window_image.lock().unwrap().clone();
         Box::pin(async move { image.ok_or_else(|| PortError::Unsupported("transparent window capture".into())) })
+    }
+}
+
+/// Answers with the configured list and monitor in use. Both start as `Unsupported`.
+#[derive(Debug)]
+pub struct FakeMonitors {
+    pub list: Mutex<Result<Vec<MonitorLayout>, PortError>>,
+    pub in_use: Mutex<Result<MonitorId, PortError>>,
+    /// When true, `in_use` never completes, like a desktop service that hangs.
+    pub never_answers: std::sync::atomic::AtomicBool,
+    /// How many times `in_use` was asked.
+    pub in_use_calls: Mutex<u32>,
+}
+
+impl Default for FakeMonitors {
+    fn default() -> Self {
+        FakeMonitors {
+            list: Mutex::new(Err(PortError::Unsupported("monitor list".into()))),
+            in_use: Mutex::new(Err(PortError::Unsupported("monitor in use".into()))),
+            never_answers: false.into(),
+            in_use_calls: Mutex::new(0),
+        }
+    }
+}
+
+impl Monitors for FakeMonitors {
+    fn list(&self) -> Result<Vec<MonitorLayout>, PortError> {
+        self.list.lock().unwrap().clone()
+    }
+
+    fn in_use(&self) -> BoxFuture<'_, Result<MonitorId, PortError>> {
+        *self.in_use_calls.lock().unwrap() += 1;
+        if self.never_answers.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        let r = self.in_use.lock().unwrap().clone();
+        Box::pin(async move { r })
     }
 }
 

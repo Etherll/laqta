@@ -136,7 +136,7 @@ fn drag_on_the_second_monitor_crops_the_second_frame() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         assert!(overlay.is_open());
 
@@ -160,7 +160,7 @@ fn click_on_a_window_target_returns_that_window() {
         let hover = Arc::new(FakeHoverSource::new(vec![target.clone()]));
         let ports = test_ports(overlay.clone(), hover);
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         click(&overlay, (3, 1));
@@ -181,7 +181,7 @@ fn escape_cancels_the_selection() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         press(&overlay, RegionKey::Escape);
@@ -197,7 +197,7 @@ fn multi_region_enter_keeps_both_rects_with_a_transparent_gap() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let options = RegionCaptureOptions { multi_region: true, ..options() };
-        let mut session = pin!(select(&ports, big_frames(), &options));
+        let mut session = pin!(select(&ports, big_frames(), None, &options));
         assert!(step(session.as_mut()).is_none());
 
         // The first region's handles reach x 8 at most, so the second press at x 22 draws a new one.
@@ -225,7 +225,7 @@ fn a_picker_ignores_multi_region_and_confirms_on_the_drag() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let options = RegionCaptureOptions { multi_region: true, ..options() };
-        let mut session = pin!(pick(&ports, two_frames(), &options));
+        let mut session = pin!(pick(&ports, two_frames(), None, &options));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (5, 1), (6, 2));
@@ -242,7 +242,7 @@ fn the_colour_picker_ignores_multi_region_and_confirms_on_the_click() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let options = RegionCaptureOptions { multi_region: true, ..options() };
-        let mut session = pin!(pick_color(&ports, two_frames(), &options));
+        let mut session = pin!(pick_color(&ports, two_frames(), None, &options));
         assert!(step(session.as_mut()).is_none());
 
         click(&overlay, (5, 1));
@@ -259,7 +259,7 @@ fn unsupported_hover_source_still_allows_a_drag() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (0, 0), (2, 3));
@@ -278,7 +278,7 @@ fn overlay_show_error_is_returned_before_targets_are_asked_for() {
         let hover = probe(&overlay, Vec::new());
         let ports = test_ports(overlay.clone(), hover.clone());
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
 
         match step(session.as_mut()) {
             Some(Err(AppError::Io(message))) => assert_eq!(message, "no display"),
@@ -297,7 +297,7 @@ fn the_first_view_is_shown_before_the_targets_load() {
         let hover = probe(&overlay, vec![target.clone()]);
         let ports = test_ports(overlay.clone(), hover.clone());
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         assert_eq!(*hover.views_when_asked.lock().unwrap(), Some(1), "the overlay is shown before the targets are asked for");
@@ -317,7 +317,7 @@ fn moves_repaint_the_overlay() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         overlay.send(RegionInput::PointerMove { x: 1, y: 1 });
@@ -350,6 +350,7 @@ fn view_carries_the_magnifier_and_info_text_only_when_enabled() {
     let bounds = PhysRect { x: 0, y: 0, width: 8, height: 4 };
     let state = RegionState::new(RegionConfig {
         bounds,
+        start: None,
         multi_region: false,
         confirm_on_select: true,
         pick_point: false,
@@ -382,10 +383,10 @@ fn a_second_session_while_one_is_open_is_busy_and_the_first_still_confirms() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let options = options();
-        let mut first = pin!(select(&ports, two_frames(), &options));
+        let mut first = pin!(select(&ports, two_frames(), None, &options));
         assert!(step(first.as_mut()).is_none());
 
-        let mut second = pin!(select(&ports, two_frames(), &options));
+        let mut second = pin!(select(&ports, two_frames(), None, &options));
         let refused = step(second.as_mut()).expect("a second session answers at once");
         assert!(matches!(refused, Err(AppError::Busy)), "{refused:?}");
         assert!(overlay.is_open(), "the open session keeps its overlay");
@@ -395,7 +396,7 @@ fn a_second_session_while_one_is_open_is_busy_and_the_first_still_confirms() {
         assert_eq!(selection.rects, vec![PhysRect { x: 5, y: 1, width: 2, height: 2 }]);
 
         // The place is free again once the first session has ended.
-        let mut third = pin!(select(&ports, two_frames(), &options));
+        let mut third = pin!(select(&ports, two_frames(), None, &options));
         assert!(step(third.as_mut()).is_none());
     });
 }
@@ -423,7 +424,7 @@ fn a_multi_region_crop_runs_on_the_compute_pool() {
         let mut ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         ports.spawner = spawner.clone();
         let options = RegionCaptureOptions { multi_region: true, ..options() };
-        let mut session = pin!(select(&ports, big_frames(), &options));
+        let mut session = pin!(select(&ports, big_frames(), None, &options));
         assert!(step(session.as_mut()).is_none());
         drag(&overlay, (0, 0), (1, 3));
         drag(&overlay, (22, 0), (23, 3));
@@ -472,7 +473,7 @@ fn select_future_is_send() {
     fn assert_send<T: Send>(_: &T) {}
     let ports = test_ports(Arc::new(FakeOverlay::default()), Arc::new(FakeHoverSource::unsupported()));
     let opts = options();
-    let session = select(&ports, two_frames(), &opts);
+    let session = select(&ports, two_frames(), None, &opts);
     assert_send(&session);
 }
 
@@ -482,7 +483,7 @@ fn right_click_with_the_fullscreen_action_returns_the_whole_desktop() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = RegionCaptureOptions { right_click: RegionMouseAction::CaptureFullscreen, ..options() };
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         overlay.send(RegionInput::PointerDown { x: 1, y: 1, button: Button::Right });
@@ -503,7 +504,7 @@ fn middle_click_selection(at: (i32, i32)) -> Selection {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = RegionCaptureOptions { middle_click: RegionMouseAction::CaptureActiveMonitor, ..options() };
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         overlay.send(RegionInput::PointerDown { x: at.0, y: at.1, button: Button::Middle });
@@ -561,7 +562,7 @@ fn a_dragged_region_stays_selected_until_finish_and_carries_the_action() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (5, 1), (6, 2));
@@ -590,7 +591,7 @@ fn enter_on_a_selected_region_confirms_it_with_the_default_action() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (5, 1), (6, 2));
@@ -608,7 +609,7 @@ fn cancel_after_selecting_closes_the_overlay() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (5, 1), (6, 2));
@@ -625,7 +626,7 @@ fn an_annotated_crop_replaces_the_plain_crop() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (5, 1), (6, 2));
@@ -650,7 +651,7 @@ fn the_latest_annotated_crop_wins() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         let newer = Bitmap::new(2, 2, PixelFormat::Rgba8, [9, 8, 7, 255].repeat(4).into()).unwrap();
@@ -670,7 +671,7 @@ fn an_annotated_crop_is_dropped_when_the_selection_changes() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (4, 1), (5, 2));
@@ -690,7 +691,7 @@ fn an_annotated_crop_does_not_change_a_session_that_ends_without_a_selection() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         overlay.send(RegionInput::Annotated(annotated_crop()));
@@ -708,7 +709,7 @@ fn the_selection_image_is_sent_once_per_distinct_selected_rect() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, big_frames(), &opts));
+        let mut session = pin!(select(&ports, big_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         assert_eq!(views_with_an_image(&overlay), 0, "nothing is selected yet");
 
@@ -758,7 +759,7 @@ fn a_move_of_the_held_selection_sends_one_image_after_release() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, big_frames(), &opts));
+        let mut session = pin!(select(&ports, big_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (0, 0), (19, 19));
@@ -792,7 +793,7 @@ fn a_click_outside_a_held_selection_keeps_it_and_sends_no_crop() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = selecting();
-        let mut session = pin!(select(&ports, big_frames(), &opts));
+        let mut session = pin!(select(&ports, big_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&overlay, (0, 0), (19, 19));
@@ -816,7 +817,7 @@ fn a_session_that_confirms_on_select_never_sends_a_selection_image() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(select(&ports, two_frames(), &opts));
+        let mut session = pin!(select(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         overlay.send(RegionInput::PointerDown { x: 5, y: 1, button: Button::Left });
@@ -835,6 +836,7 @@ fn view_carries_the_selection_and_the_tools() {
     let bounds = PhysRect { x: 0, y: 0, width: 8, height: 4 };
     let mut state = RegionState::new(RegionConfig {
         bounds,
+        start: None,
         multi_region: false,
         confirm_on_select: false,
         pick_point: false,
@@ -885,7 +887,7 @@ fn click_in_sidebar(opts: RegionCaptureOptions) -> Selection {
         let window = window_target(PhysRect { x: 0, y: 0, width: 400, height: 300 }, "Chat");
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::new(vec![window])));
-        let mut session = pin!(select(&ports, vec![sidebar_frame()], &opts));
+        let mut session = pin!(select(&ports, vec![sidebar_frame()], None, &opts));
         assert!(step(session.as_mut()).is_none());
         // A second poll runs the region analysis, which waits for the composed desktop.
         assert!(step(session.as_mut()).is_none());
@@ -987,7 +989,7 @@ fn the_text_button_reads_the_selection_in_place_and_copies_all_of_it() {
     in_pool(|| {
         let rig = text_rig();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
 
         drag(&rig.overlay, (5, 1), (6, 2));
@@ -1022,7 +1024,7 @@ fn closing_the_text_goes_back_to_the_selection_which_can_still_be_captured() {
     in_pool(|| {
         let rig = text_rig();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1051,7 +1053,7 @@ fn the_text_follows_the_selection() {
     in_pool(|| {
         let rig = text_rig();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, big_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, big_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1083,7 +1085,7 @@ fn a_slow_recogniser_shows_reading_and_escape_does_not_wait_for_it() {
         let _answer = slow.gate();
         rig.ports.ocr = slow.clone();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1109,7 +1111,7 @@ fn an_answer_for_a_selection_that_is_gone_is_dropped() {
         let (first, second) = (slow.gate(), slow.gate());
         rig.ports.ocr = slow.clone();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1136,7 +1138,7 @@ fn a_recogniser_that_is_not_ready_ends_the_selection_as_copy_text() {
         let rig = text_rig();
         rig.ocr.not_ready.store(true, std::sync::atomic::Ordering::SeqCst);
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
 
@@ -1155,7 +1157,7 @@ fn a_failed_read_and_an_empty_one_are_shown_and_copy_nothing() {
         let rig = text_rig();
         *rig.ocr.error.lock().unwrap() = Some(PortError::Failed("no model".into()));
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1181,7 +1183,7 @@ fn a_copy_the_clipboard_refuses_is_told_back_to_the_overlay() {
         let mut rig = text_rig();
         rig.ports.clipboard = Arc::new(FakeClipboard::new(ClipboardBehaviour::Fail));
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1206,7 +1208,7 @@ fn changes_during_a_read_start_one_read_of_the_last_selection() {
         let (first, second) = (slow.gate(), slow.gate());
         rig.ports.ocr = slow.clone();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1240,7 +1242,7 @@ fn closing_the_text_while_it_reads_and_reading_again_waits_for_that_read() {
         let (first, second) = (slow.gate(), slow.gate());
         rig.ports.ocr = slow.clone();
         let opts = selecting();
-        let mut session = pin!(select(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(select(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         ask(&rig.overlay, TextCommand::Read);
@@ -1267,7 +1269,7 @@ fn an_area_to_record_is_named_in_every_view_and_others_are_not() {
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
         let opts = options();
-        let mut session = pin!(pick_to_record(&ports, two_frames(), &opts));
+        let mut session = pin!(pick_to_record(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         assert!(overlay.shown.lock().unwrap().as_ref().unwrap().1.records);
         overlay.send(RegionInput::PointerMove { x: 3, y: 2 });
@@ -1278,7 +1280,7 @@ fn an_area_to_record_is_named_in_every_view_and_others_are_not() {
 
         let overlay = Arc::new(FakeOverlay::default());
         let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
-        let mut session = pin!(pick(&ports, two_frames(), &opts));
+        let mut session = pin!(pick(&ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         assert!(!overlay.shown.lock().unwrap().as_ref().unwrap().1.records);
     });
@@ -1290,7 +1292,7 @@ fn a_text_session_reads_each_selection_and_ends_when_closed() {
         let rig = text_rig();
         // The user's own settings must not get in the way: no toolbar, no mode bar, one region.
         let opts = RegionCaptureOptions { multi_region: true, show_mode_bar: true, ..options() };
-        let mut session = pin!(read_text(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(read_text(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         let first = rig.overlay.shown.lock().unwrap().as_ref().unwrap().1.clone();
         assert!(first.text_only && !first.mode_bar);
@@ -1315,7 +1317,7 @@ fn the_text_window_takes_what_was_read_and_ends_the_session() {
     in_pool(|| {
         let rig = text_rig();
         let opts = options();
-        let mut session = pin!(read_text(&rig.ports, two_frames(), &opts));
+        let mut session = pin!(read_text(&rig.ports, two_frames(), None, &opts));
         assert!(step(session.as_mut()).is_none());
         drag(&rig.overlay, (5, 1), (6, 2));
         assert!(step(session.as_mut()).is_none());

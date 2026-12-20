@@ -7,6 +7,7 @@ pub mod highlight_kwin;
 pub mod hover_kwin;
 pub mod hover_sway;
 pub mod layout;
+pub mod monitors;
 pub mod shortcuts_portal;
 pub mod virtual_pointer;
 pub mod window_ops_sway;

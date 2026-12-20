@@ -3,14 +3,15 @@
 //! Dispatcher routes: every capture mode, windows, hotkey toggle, and the routing table.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{block_on, poll_once};
 use laqta_app::{App, Dispatched, Ports};
 use laqta_domain::region::{Button, HoverTarget, KeyMods, RegionCommand, RegionInput, RegionKey, SelectionAction, TargetKind};
 use laqta_domain::{Action, Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat, Settings};
-use laqta_ports::fakes::{FakeHoverSource, FakeOverlay, FakeScreen, FakeToolHost, InlineSpawner};
-use laqta_ports::{AppError, TaskEvent, ToolWindow};
+use laqta_ports::fakes::{FakeHoverSource, FakeMonitors, FakeOverlay, FakeScreen, FakeToolHost, InlineSpawner};
+use laqta_ports::{AppError, BoxFuture, Clock, Monitors, PortError, TaskEvent, ToolWindow};
 use tempfile::TempDir;
 
 struct H {
@@ -20,18 +21,24 @@ struct H {
     tools: Arc<FakeToolHost>,
     spawner: Arc<InlineSpawner>,
     screen: Arc<FakeScreen>,
+    hover: Arc<FakeHoverSource>,
+    monitors: Arc<FakeMonitors>,
 }
 
 fn frame(x: i32, colour: u8) -> Frame {
+    sized(x, 8, 8, colour, x == 0)
+}
+
+fn sized(x: i32, width: u32, height: u32, colour: u8, primary: bool) -> Frame {
     Frame {
         monitor: Monitor {
             id: MonitorId(format!("m{x}")),
             name: format!("M{x}"),
-            rect: PhysRect { x, y: 0, width: 8, height: 8 },
+            rect: PhysRect { x, y: 0, width, height },
             scale: 1.0,
-            primary: x == 0,
+            primary,
         },
-        image: Bitmap::new(8, 8, PixelFormat::Bgra8, vec![colour; 256].into()).unwrap(),
+        image: Bitmap::new(width, height, PixelFormat::Bgra8, vec![colour; (width * height * 4) as usize].into()).unwrap(),
     }
 }
 
@@ -46,20 +53,26 @@ fn window() -> HoverTarget {
 }
 
 fn harness(dir: &Path, edit: impl FnOnce(&mut Settings)) -> H {
+    harness_with(dir, edit, vec![frame(0, 10), frame(8, 200)])
+}
+
+fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), frames: Vec<Frame>) -> H {
     let overlay = Arc::new(FakeOverlay::default());
     let highlighter = Arc::new(laqta_ports::fakes::FakeHighlighter::default());
     let tools = Arc::new(FakeToolHost::default());
     let spawner = Arc::new(InlineSpawner::default());
-    let hover = FakeHoverSource::new(vec![window()]);
+    let hover = Arc::new(FakeHoverSource::new(vec![window()]));
     *hover.active.lock().unwrap() = Some(window());
-    let screen = Arc::new(FakeScreen::new(vec![frame(0, 10), frame(8, 200)]));
+    let monitors = Arc::new(FakeMonitors::default());
+    let screen = Arc::new(FakeScreen::new(frames));
     let ports = Ports {
         screen: screen.clone(),
         spawner: spawner.clone(),
         overlay: overlay.clone(),
         tools: tools.clone(),
         highlighter: highlighter.clone(),
-        hover: Arc::new(hover),
+        hover: hover.clone(),
+        monitors: monitors.clone(),
         ..Ports::fakes()
     };
     let mut settings = Settings::default_for(dir.to_path_buf());
@@ -68,7 +81,7 @@ fn harness(dir: &Path, edit: impl FnOnce(&mut Settings)) -> H {
     // These tests drag a region and expect the capture at once, not a selection with tools beside it.
     settings.defaults.capture.region.show_tools_after_select = false;
     edit(&mut settings);
-    H { app: App::new(ports, settings), highlighter, overlay, tools, spawner, screen }
+    H { app: App::new(ports, settings), highlighter, overlay, tools, spawner, screen, hover, monitors }
 }
 
 /// A window bitmap that is not the 4x3 crop, so a test can tell which one was saved.
@@ -163,6 +176,153 @@ fn active_monitor_takes_the_monitor_under_the_window() {
     let h = harness(tmp.path(), |_| {});
     run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
     assert_eq!(saved_size(tmp.path()), (8, 8));
+}
+
+/// Runs the session until its overlay is open.
+async fn open_overlay<T>(overlay: &FakeOverlay, session: &mut (impl std::future::Future<Output = T> + Unpin)) {
+    let start = std::time::Instant::now();
+    while !overlay.is_open() {
+        assert!(poll_once(&mut *session).await.is_none(), "the session ended before the overlay opened");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the overlay never opened");
+    }
+}
+
+/// The pointer position the region overlay opens with. The session is then cancelled.
+fn opening_cursor(h: &H) -> (i32, i32) {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| {
+        block_on(async {
+            let mut fut = h.app.dispatch(Action::RectangleRegion, None);
+            open_overlay(&h.overlay, &mut fut).await;
+            let cursor = h.overlay.views.lock().unwrap()[0].cursor;
+            h.overlay.send(RegionInput::Key { key: RegionKey::Escape, mods: KeyMods::default() });
+            assert!(matches!(fut.await, Err(AppError::Cancelled)));
+            cursor
+        })
+    })
+}
+
+/// Two monitors of different sizes: the primary 8x8 at x 0, and a 6x4 at x 8. The saved size tells which was taken.
+fn uneven_monitors() -> Vec<Frame> {
+    vec![sized(0, 8, 8, 10, true), sized(8, 6, 4, 200, false)]
+}
+
+/// Records the clock each time the monitor in use is asked.
+struct AskedAt {
+    clock: Arc<dyn Clock>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Monitors for AskedAt {
+    fn list(&self) -> Result<Vec<laqta_ports::MonitorLayout>, PortError> {
+        Err(PortError::Unsupported("monitor list".into()))
+    }
+
+    fn in_use(&self) -> BoxFuture<'_, Result<MonitorId, PortError>> {
+        self.asked.lock().unwrap().push(format!("{:?}", self.clock.now()));
+        Box::pin(async { Ok(MonitorId("m8".into())) })
+    }
+}
+
+#[test]
+fn active_monitor_takes_the_focused_window_over_the_monitor_in_use() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, uneven_monitors());
+    *h.monitors.in_use.lock().unwrap() = Ok(MonitorId("m0".into()));
+    run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
+    assert_eq!(saved_size(tmp.path()), (6, 4));
+}
+
+#[test]
+fn active_monitor_without_a_focused_window_takes_the_monitor_in_use() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, uneven_monitors());
+    *h.hover.active.lock().unwrap() = None;
+    *h.monitors.in_use.lock().unwrap() = Ok(MonitorId("m8".into()));
+    run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
+    assert_eq!(saved_size(tmp.path()), (6, 4));
+}
+
+#[test]
+fn active_monitor_without_a_focused_window_or_monitor_in_use_takes_the_primary() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, uneven_monitors());
+    *h.hover.active.lock().unwrap() = None;
+    run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
+    assert_eq!(saved_size(tmp.path()), (8, 8));
+}
+
+#[test]
+fn active_monitor_takes_the_first_by_position_when_no_monitor_is_primary() {
+    let tmp = TempDir::new().unwrap();
+    // Listed with the second monitor first, so only the position picks the first one.
+    let frames = vec![sized(8, 6, 4, 200, false), sized(0, 8, 8, 10, false)];
+    let h = harness_with(tmp.path(), |_| {}, frames);
+    *h.hover.active.lock().unwrap() = None;
+    run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
+    assert_eq!(saved_size(tmp.path()), (8, 8));
+}
+
+#[test]
+fn active_monitor_with_a_lookup_that_never_answers_takes_the_primary() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, uneven_monitors());
+    *h.hover.active.lock().unwrap() = None;
+    h.monitors.never_answers.store(true, Ordering::SeqCst);
+    run(&h, h.app.dispatch(Action::ActiveMonitor, None)).unwrap();
+    assert_eq!(saved_size(tmp.path()), (8, 8));
+}
+
+#[test]
+fn the_monitor_in_use_is_asked_after_the_capture_delay() {
+    let tmp = TempDir::new().unwrap();
+    let mut ports = Ports::fakes();
+    let probe = Arc::new(AskedAt { clock: ports.clock.clone(), asked: Mutex::new(Vec::new()) });
+    ports.monitors = probe.clone() as Arc<dyn Monitors>;
+    ports.screen = Arc::new(FakeScreen::new(vec![frame(0, 10), frame(8, 200)]));
+    let mut settings = Settings::default_for(tmp.path().to_path_buf());
+    settings.screenshots_dir = tmp.path().to_path_buf();
+    settings.defaults.capture.delay_ms = 250;
+    let before = format!("{:?}", ports.clock.now());
+    let overlay = Arc::new(FakeOverlay::default());
+    ports.overlay = overlay.clone();
+    let app = App::new(ports, settings);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| {
+        block_on(async {
+            app.dispatch(Action::ActiveMonitor, None).await.unwrap();
+            let after_active = probe.asked.lock().unwrap().clone();
+            assert_eq!(after_active.len(), 1);
+            assert_ne!(after_active[0], before, "the capture delay had moved the clock when the monitor was asked");
+
+            let mut region = app.dispatch(Action::RectangleRegion, None);
+            open_overlay(&overlay, &mut region).await;
+            overlay.send(RegionInput::Key { key: RegionKey::Escape, mods: KeyMods::default() });
+            assert!(matches!(region.await, Err(AppError::Cancelled)));
+        })
+    });
+    let asked = probe.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[1], asked[0], "a region asks after its own delay too");
+}
+
+#[test]
+fn a_region_starts_on_the_monitor_in_use() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), |_| {});
+    *h.monitors.in_use.lock().unwrap() = Ok(MonitorId("m8".into()));
+    // The centre of the second monitor, at x 8 to 16 and y 0 to 8.
+    assert_eq!(opening_cursor(&h), (12, 4));
+}
+
+#[test]
+fn a_region_does_not_wait_for_a_monitor_lookup_that_never_answers() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness(tmp.path(), |_| {});
+    h.monitors.never_answers.store(true, Ordering::SeqCst);
+    // The primary monitor's centre, since no monitor is known to be in use.
+    assert_eq!(opening_cursor(&h), (4, 4));
+    assert_eq!(*h.monitors.in_use_calls.lock().unwrap(), 1);
 }
 
 #[test]

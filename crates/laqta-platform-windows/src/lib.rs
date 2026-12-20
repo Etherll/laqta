@@ -42,6 +42,8 @@ mod keys;
 #[cfg(windows)]
 mod loopback;
 #[cfg(any(windows, test))]
+mod monitors;
+#[cfg(any(windows, test))]
 mod ocr;
 #[cfg(any(windows, test))]
 mod patch;
@@ -170,19 +172,21 @@ mod imp {
     use laqta_domain::region::HoverTarget;
     use laqta_domain::{Bitmap, Frame};
     use laqta_ports::{
-        BoxFuture, CaptureRequest, Clipboard, HotkeyRegistrar, PortError, ScreenSource, ScreenStream, SecretStore, Shell, Tray,
+        BoxFuture, CaptureRequest, Clipboard, HotkeyRegistrar, Monitors, PortError, ScreenSource, ScreenStream, SecretStore, Shell, Tray,
     };
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
     use crate::{
-        autostart, capture_dxgi, capture_gdi, clipboard, cursor, highlight, hover, input, integration, ocr, secrets, shell, shell_thread,
-        stream, transparent, wgc, window_ops,
+        autostart, capture_dxgi, capture_gdi, clipboard, cursor, highlight, hover, input, integration, monitors, ocr, secrets, shell,
+        shell_thread, stream, transparent, wgc, window_ops,
     };
 
     /// The Windows adapters, ready to hand to `laqta_app::Ports`.
     pub struct WindowsPorts {
         pub screen: Arc<dyn ScreenSource>,
         pub stream: Arc<dyn ScreenStream>,
+        /// The monitors the desktop has, and the one in use (ADR 036).
+        pub monitors: Arc<dyn Monitors>,
         /// The native recorder (Windows.Graphics.Capture + Media Foundation), a second `Media` backend beside FFmpeg.
         pub native_recorder: Arc<dyn laqta_ports::Media>,
         pub clipboard: Arc<dyn Clipboard>,
@@ -209,6 +213,7 @@ mod imp {
         WindowsPorts {
             screen: Arc::new(WindowsScreen),
             stream: Arc::new(stream::WindowsStream),
+            monitors: Arc::new(monitors::WindowsMonitors),
             native_recorder: Arc::new(crate::wgc::NativeRecorder),
             clipboard: Arc::new(clipboard::WindowsClipboard),
             shell: Arc::new(shell::WindowsShell),
@@ -338,24 +343,6 @@ mod imp {
 
     /// The window `remember_foreground` stored, as a raw `HWND` value; 0 when there is none.
     static REMEMBERED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
-
-    /// A rect in physical desktop pixels as `[x, y, width, height]` in GPUI's logical pixels. GPUI lays
-    /// each display out at its physical origin divided by its own scale, so the rect is divided by the
-    /// scale of the monitor under its centre, not by the scale of whichever window is open.
-    pub fn logical_rect(rect: laqta_domain::geometry::PhysRect) -> Option<[f32; 4]> {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
-        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-        let centre = POINT { x: rect.x + (rect.width / 2) as i32, y: rect.y + (rect.height / 2) as i32 };
-        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        // SAFETY: plain Win32 queries with valid out-pointers.
-        unsafe {
-            let monitor = MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
-        }
-        let scale = dpi_x.max(1) as f32 / 96.0;
-        Some([rect.x as f32 / scale, rect.y as f32 / scale, rect.width as f32 / scale, rect.height as f32 / scale])
-    }
 
     /// Remembers the foreground window, to give the keyboard back to it with `restore_foreground`
     /// when a capture ends. A foreground window that belongs to Laqta's own process (or no

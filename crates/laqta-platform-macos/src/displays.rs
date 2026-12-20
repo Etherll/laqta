@@ -8,7 +8,8 @@
 //! leaves a gap after it, and no two pixel rects overlap, so a pixel names one display. AppKit's
 //! bottom-left coordinates never leave this crate.
 
-use laqta_domain::geometry::PhysRect;
+use laqta_domain::geometry::{Monitor, MonitorId, PhysRect};
+use laqta_ports::{LogicalRect, MonitorLayout};
 
 /// One display, as Core Graphics describes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +42,27 @@ impl Display {
 
     fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// The monitor a frame of this display carries: the same ID, name, pixel rect and scale.
+pub(crate) fn monitor(display: &Display) -> Monitor {
+    Monitor {
+        id: MonitorId(display.id.to_string()),
+        name: display.name.clone(),
+        rect: display.phys_rect(),
+        scale: display.scale as f32,
+        primary: display.primary,
+    }
+}
+
+/// The port's view of this display: its point rect as `logical`, and its pixel rect as `room`,
+/// which is the same until phase 2 (ADR 036).
+pub(crate) fn layout(display: &Display) -> MonitorLayout {
+    MonitorLayout {
+        monitor: monitor(display),
+        logical: LogicalRect { x: display.x as f32, y: display.y as f32, width: display.width as f32, height: display.height as f32 },
+        room: display.phys_rect(),
     }
 }
 
@@ -82,16 +104,6 @@ pub(crate) fn to_points(displays: &[Display], rect: PhysRect) -> Option<(&Displa
     let x = d.x + f64::from(rect.x - origin.x) / s;
     let y = d.y + f64::from(rect.y - origin.y) / s;
     Some((d, x, y, f64::from(rect.width) / s, f64::from(rect.height) / s))
-}
-
-/// `to_points`, cut to the display it picked, as `[x, y, width, height]`. A recording covers one
-/// display (ADR 030), so this is the part of a recording area that is in the file, and where its
-/// border and bar belong. `None` when no display is known or nothing of the rect is on the display.
-pub(crate) fn to_points_on_display(displays: &[Display], rect: PhysRect) -> Option<[f64; 4]> {
-    let (d, x, y, width, height) = to_points(displays, rect)?;
-    let (left, top) = (x.max(d.x), y.max(d.y));
-    let (right, bottom) = ((x + width).min(d.x + d.width), (y + height).min(d.y + d.height));
-    (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
 /// Turns premultiplied BGRA into straight alpha in place: Core Graphics draws premultiplied, and
@@ -182,18 +194,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_rect_across_two_displays_is_cut_to_the_one_under_its_centre() {
-        let displays = [retina(), external()];
-        // 2000 pixels wide, starting 600 pixels before the Retina display's right edge (3024):
-        // the centre is on the external display, whose pixels are one point each from 1512.
-        let across = PhysRect { x: 2424, y: 100, width: 2000, height: 400 };
-        assert_eq!(to_points_on_display(&displays, across), Some([1512.0, 100.0, 1400.0, 400.0]));
-        // A rect inside one display is unchanged.
-        let inside = PhysRect { x: 200, y: 100, width: 400, height: 200 };
-        assert_eq!(to_points_on_display(&displays, inside), Some([100.0, 50.0, 200.0, 100.0]));
-    }
-
     fn external() -> Display {
         Display {
             id: 2,
@@ -256,6 +256,16 @@ mod tests {
         let mut px = [1, 2, 3, 0, 4, 5, 6, 77];
         make_opaque_bgra(&mut px);
         assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn a_monitor_has_its_pixels_and_its_point_rect_as_logical() {
+        let got = layout(&external());
+        assert_eq!(got.monitor.id, MonitorId("2".into()));
+        assert_eq!(got.monitor.rect, PhysRect { x: 3024, y: 0, width: 1920, height: 1080 });
+        assert_eq!(got.monitor.scale, 1.0);
+        assert_eq!(got.logical, LogicalRect { x: 1512.0, y: 0.0, width: 1920.0, height: 1080.0 });
+        assert_eq!(got.room, got.monitor.rect);
     }
 
     #[test]

@@ -351,14 +351,10 @@ pub type NativeWindowHook = Arc<dyn Fn(&gpui::Window, NativeWindow) -> bool + Se
 /// does not, the bar is placed outside the recorded area.
 pub type ExcludesFromCaptureHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// `UiServices::wayland_outputs`: the compositor's outputs, read fresh. A quick round trip.
-pub type WaylandOutputsHook = Arc<dyn Fn() -> Vec<crate::presenters::monitor_placement::WaylandOutput> + Send + Sync>;
-
-/// `UiServices::logical_rect`: a rect in the ports' physical pixels as `[x, y, width, height]` in
-/// the desktop's logical pixels. Windows and X11 need none: there a rect divided by its display's
-/// scale is its logical rect. macOS has no physical desktop, so its adapter lays one out and is the
-/// only one that can map back (ADR 030).
-pub type LogicalRectHook = Arc<dyn Fn(laqta_domain::geometry::PhysRect) -> Option<[f32; 4]> + Send + Sync>;
+/// `UiServices::display_key`: the key GPUI gives the display of a monitor. `None` where it gives none
+/// that tells monitors apart (X11).
+pub type DisplayKeyHook =
+    Arc<dyn Fn(&laqta_domain::geometry::MonitorId) -> Option<crate::presenters::monitor_placement::DisplayKey> + Send + Sync>;
 
 /// `UiServices::permissions`: the OS's privacy permissions, where it has them (macOS).
 #[derive(Clone)]
@@ -526,10 +522,10 @@ pub struct UiServices {
     pub native_window: NativeWindowHook,
     /// Whether a recording leaves the recording windows out.
     pub excludes_from_capture: ExcludesFromCaptureHook,
-    /// The outputs' real layout on Wayland, for placing a window off an area. `None` elsewhere.
-    pub wayland_outputs: Option<WaylandOutputsHook>,
-    /// Maps a physical rect to logical desktop pixels where dividing by the scale is not enough.
-    pub logical_rect: Option<LogicalRectHook>,
+    /// The monitors and where the desktop puts them (ADR 036), for placing windows.
+    pub monitors: Arc<dyn laqta_ports::Monitors>,
+    /// Finds the GPUI display of a monitor.
+    pub display_key: DisplayKeyHook,
     /// Privacy permissions for the onboarding window. `None` where the OS has none to grant.
     pub permissions: Option<PermissionHooks>,
     /// Run at login.

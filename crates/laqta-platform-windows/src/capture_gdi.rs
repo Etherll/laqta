@@ -40,7 +40,7 @@ pub(crate) fn monitor_from_handle(handle: HMONITOR) -> Option<Monitor> {
     })
 }
 
-fn monitor_handles() -> Vec<HMONITOR> {
+pub(crate) fn monitor_handles() -> Vec<HMONITOR> {
     unsafe extern "system" fn push(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the `&mut Vec<HMONITOR>` passed below, alive for the whole call.
         let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };

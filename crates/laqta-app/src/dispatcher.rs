@@ -2,17 +2,18 @@ use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 
 use async_broadcast::{InactiveReceiver, Receiver};
 use futures_channel::oneshot;
-use laqta_domain::geometry::PhysRect;
+use laqta_domain::geometry::{MonitorId, PhysRect};
 use laqta_domain::region::{HoverTarget, SelectionAction, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettings};
 use laqta_domain::{Action, Settings, WorkflowId};
 use laqta_domain::{Bitmap, Frame};
 use laqta_ports::{
-    AppError, BoxFuture, CaptureRequest, Clipboard, ClipboardContent, Clock, HostInfo, HoverSource, Notifier, Overlay, PortError, Rng,
-    ScreenSource, Shell, Spawner, TaskEvent, TaskId, ToolHost, ToolWindow,
+    AppError, BoxFuture, CaptureRequest, Clipboard, ClipboardContent, Clock, HostInfo, HoverSource, Monitors, Notifier, Overlay, PortError,
+    Rng, ScreenSource, Shell, Spawner, TaskEvent, TaskId, ToolHost, ToolWindow,
 };
 
 use crate::files;
@@ -54,6 +55,8 @@ pub struct Ports {
     /// The visual search engines the Lens window sends an image to.
     pub visual_search: Arc<dyn laqta_ports::VisualSearch>,
     pub hover: Arc<dyn HoverSource>,
+    /// The connected monitors, and the one in use.
+    pub monitors: Arc<dyn Monitors>,
     pub notifier: Arc<dyn Notifier>,
     pub rng: Arc<dyn Rng>,
     /// Plain values `main` supplies, not ports.
@@ -73,9 +76,9 @@ impl Ports {
     pub fn fakes() -> Ports {
         use laqta_ports::fakes::{
             ClipboardBehaviour, CountingRng, FakeAnalyzer, FakeBackgroundRemover, FakeClipboard, FakeEditorHost, FakeFileWatcher,
-            FakeHighlighter, FakeHoverSource, FakeInpainter, FakeInputSynth, FakeMedia, FakeNotifier, FakeOcr, FakeOverlay, FakePrompt,
-            FakeScreen, FakeScreenStream, FakeShell, FakeToolHost, FakeUploaders, FakeVisualSearch, FakeWindowOps, InlineSpawner,
-            ManualClock,
+            FakeHighlighter, FakeHoverSource, FakeInpainter, FakeInputSynth, FakeMedia, FakeMonitors, FakeNotifier, FakeOcr, FakeOverlay,
+            FakePrompt, FakeScreen, FakeScreenStream, FakeShell, FakeToolHost, FakeUploaders, FakeVisualSearch, FakeWindowOps,
+            InlineSpawner, ManualClock,
         };
         Ports {
             screen: Arc::new(FakeScreen::new(Vec::new())),
@@ -100,6 +103,7 @@ impl Ports {
             uploaders: Arc::new(FakeUploaders::default()),
             visual_search: Arc::new(FakeVisualSearch::default()),
             hover: Arc::new(FakeHoverSource::new(Vec::new())),
+            monitors: Arc::new(FakeMonitors::default()),
             notifier: Arc::new(FakeNotifier::default()),
             rng: Arc::new(CountingRng::default()),
             host: HostInfo::default(),
@@ -281,22 +285,73 @@ impl App {
         self.settings.set(settings);
     }
 
-    pub(crate) async fn frames(&self, ts: &TaskSettings) -> Result<Vec<Frame>, AppError> {
+    /// The capture request for `ts`, made once the capture delay is over.
+    async fn capture_request(&self, ts: &TaskSettings) -> CaptureRequest {
         // Every capture that snaps to windows starts here, so the hover source follows the setting.
         self.ports.hover.set_include_own_windows(ts.capture.include_own_windows);
         if ts.capture.delay_ms > 0 {
             self.ports.clock.sleep(std::time::Duration::from_millis(ts.capture.delay_ms as u64)).await;
         }
-        self.ports
-            .screen
-            .capture(CaptureRequest {
-                show_cursor: ts.capture.show_cursor,
-                hdr_tonemap: ts.capture.hdr_tonemap,
-                include_own_windows: ts.capture.include_own_windows,
-                in_series: false,
-            })
-            .await
-            .map_err(AppError::from)
+        CaptureRequest {
+            show_cursor: ts.capture.show_cursor,
+            hdr_tonemap: ts.capture.hdr_tonemap,
+            include_own_windows: ts.capture.include_own_windows,
+            in_series: false,
+        }
+    }
+
+    pub(crate) async fn frames(&self, ts: &TaskSettings) -> Result<Vec<Frame>, AppError> {
+        let request = self.capture_request(ts).await;
+        self.ports.screen.capture(request).await.map_err(AppError::from)
+    }
+
+    /// The frames and the monitor in use. The lookup runs alongside the capture and is not waited for: one that has
+    /// not answered when the capture is ready gives `None`.
+    pub(crate) async fn frames_with_monitor(&self, ts: &TaskSettings) -> Result<(Vec<Frame>, Option<MonitorId>), AppError> {
+        let request = self.capture_request(ts).await;
+        let mut capture = self.ports.screen.capture(request);
+        let mut lookup = Some(self.ports.monitors.in_use());
+        let mut in_use = None;
+        let frames = futures_lite::future::poll_fn(|cx| {
+            if let Some(pending) = lookup.as_mut()
+                && let Poll::Ready(answer) = pending.as_mut().poll(cx)
+            {
+                in_use = answer.ok();
+                lookup = None;
+            }
+            capture.as_mut().poll(cx)
+        })
+        .await
+        .map_err(AppError::from)?;
+        Ok((frames, in_use))
+    }
+
+    /// The focused window and the monitor in use, each waited for up to 500 ms. A lookup still pending then counts as none.
+    async fn focus_and_monitor(&self) -> (Option<HoverTarget>, Option<MonitorId>) {
+        let mut window = Some(self.ports.hover.active_window());
+        let mut lookup = Some(self.ports.monitors.in_use());
+        let mut timer = self.ports.clock.sleep(std::time::Duration::from_millis(500));
+        let (mut focus, mut in_use) = (None, None);
+        futures_lite::future::poll_fn(|cx| {
+            if let Some(pending) = window.as_mut()
+                && let Poll::Ready(answer) = pending.as_mut().poll(cx)
+            {
+                focus = answer.ok().flatten();
+                window = None;
+            }
+            if let Some(pending) = lookup.as_mut()
+                && let Poll::Ready(answer) = pending.as_mut().poll(cx)
+            {
+                in_use = answer.ok();
+                lookup = None;
+            }
+            if window.is_none() && lookup.is_none() {
+                return Poll::Ready(());
+            }
+            timer.as_mut().poll(cx)
+        })
+        .await;
+        (focus, in_use)
     }
 
     pub(crate) fn submit(&self, image: CaptureImage, settings: TaskSettings, target: Option<&HoverTarget>) -> Dispatched {
@@ -337,8 +392,8 @@ impl App {
     }
 
     async fn region(&self, mut ts: TaskSettings) -> Result<Dispatched, AppError> {
-        let frames = self.frames(&ts).await?;
-        let sel = region::select(&self.ports, frames, &ts.capture.region).await?;
+        let (frames, in_use) = self.frames_with_monitor(&ts).await?;
+        let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
         if let Ok(mut last) = self.last_region.lock() {
             *last = Some((sel.rects.clone(), sel.target.clone()));
         }
@@ -548,25 +603,10 @@ impl App {
             }
             Action::ActiveMonitor => {
                 let frames = self.frames(&ts).await?;
-                // The monitor under the focused window's centre; else the primary monitor.
-                let anchor = self
-                    .ports
-                    .hover
-                    .active_window()
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|w| (w.rect.x + (w.rect.width / 2) as i32, w.rect.y + (w.rect.height / 2) as i32));
-                let contains = |f: &&Frame, (x, y): (i32, i32)| {
-                    let r = f.monitor.rect;
-                    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
-                };
-                let pick = anchor
-                    .and_then(|p| frames.iter().find(|f| contains(f, p)))
-                    .or_else(|| frames.iter().find(|f| f.monitor.primary))
-                    .or_else(|| frames.first())
-                    .cloned()
-                    .ok_or_else(|| AppError::Io("no monitors".into()))?;
+                let (focus, in_use) = self.focus_and_monitor().await;
+                // The monitor under the focused window's centre; else the monitor in use; else the fallback monitor.
+                let anchor = focus.map(|w| (w.rect.x + (w.rect.width / 2) as i32, w.rect.y + (w.rect.height / 2) as i32));
+                let pick = active_frame(&frames, anchor, in_use.as_ref()).ok_or_else(|| AppError::Io("no monitors".into()))?;
                 Ok(self.submit(CaptureImage::Frames(vec![pick]), ts, None))
             }
             Action::ActiveWindow => {
@@ -819,6 +859,20 @@ fn shown(content: &ClipboardContent) -> Option<(&'static str, String)> {
 
 fn not_a_url() -> AppError {
     AppError::Unsupported("not a URL".into())
+}
+
+/// The frame ActiveMonitor takes: the one under the focused window's centre, else the one of the monitor in use,
+/// else the fallback monitor's.
+fn active_frame(frames: &[Frame], anchor: Option<(i32, i32)>, in_use: Option<&MonitorId>) -> Option<Frame> {
+    let contains = |f: &Frame, (x, y): (i32, i32)| {
+        let r = f.monitor.rect;
+        x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+    };
+    anchor
+        .and_then(|p| frames.iter().find(|f| contains(f, p)))
+        .or_else(|| in_use.and_then(|id| frames.iter().find(|f| f.monitor.id == *id)))
+        .or_else(|| region::fallback_frame(frames))
+        .cloned()
 }
 
 #[cfg(test)]

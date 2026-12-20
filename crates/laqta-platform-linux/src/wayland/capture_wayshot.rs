@@ -1,26 +1,26 @@
 use std::sync::Arc;
 
-use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
+use laqta_domain::{Bitmap, Frame, PhysRect, PixelFormat};
 use laqta_ports::PortError;
 use libwayshot::WayshotConnection;
 
-use super::layout::{OutputLayout, max_scale, to_physical};
+use super::layout::{OutputLayout, max_scale, monitor_of, output_scale};
 
 fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("wayshot: {e}"))
 }
 
-/// The outputs' logical layout. wayshot reports no scale, so `scale` is 1.0 here; `capture_all`
-/// fills it in from the captured pixels.
+/// The outputs' logical layout and scale, read fresh from the compositor. An output's scale is its mode
+/// over its logical size (see output_scale).
 pub fn layout() -> Result<Vec<OutputLayout>, PortError> {
     let conn = WayshotConnection::new().map_err(fail)?;
     Ok(conn.get_all_outputs().iter().map(to_layout).collect())
 }
 
-/// Each output's name, logical rect and mode in pixels; empty when they cannot be read.
-pub fn outputs() -> Vec<(String, PhysRect, (u32, u32))> {
+/// Each output's logical rect and mode in pixels; empty when they cannot be read.
+pub(crate) fn outputs() -> Vec<(PhysRect, (u32, u32))> {
     let Ok(conn) = WayshotConnection::new() else { return Vec::new() };
-    conn.get_all_outputs().iter().map(|o| (o.name.clone(), to_layout(o).logical, (o.physical_size.width, o.physical_size.height))).collect()
+    conn.get_all_outputs().iter().map(|o| (to_layout(o).logical, (o.physical_size.width, o.physical_size.height))).collect()
 }
 
 /// Starts reading the outputs' layout on the blocking pool. A capture starts it first and awaits it
@@ -44,17 +44,13 @@ pub(crate) fn fits(w: u32, h: u32, layout: &[OutputLayout]) -> bool {
 
 fn to_layout(o: &libwayshot::output::OutputInfo) -> OutputLayout {
     let r = o.logical_region.inner;
-    OutputLayout {
-        name: o.name.clone(),
-        description: o.description.clone(),
-        logical: PhysRect { x: r.position.x, y: r.position.y, width: r.size.width, height: r.size.height },
-        scale: 1.0,
-    }
+    let logical = PhysRect { x: r.position.x, y: r.position.y, width: r.size.width, height: r.size.height };
+    let mode = (o.physical_size.width, o.physical_size.height);
+    OutputLayout { name: o.name.clone(), description: o.description.clone(), logical, scale: output_scale(mode, logical) }
 }
 
-/// Captures every output into physical virtual-desktop space. An output's scale is its
-/// captured width over its logical width. The space uses the largest scale, so a frame whose
-/// capture is smaller is resampled to its physical size.
+/// Captures every output into physical virtual-desktop space. The space uses the largest output scale,
+/// so each output is resized to its logical rect at that scale; a lower-scale output is upscaled.
 pub fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
     let started = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -67,35 +63,27 @@ pub fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
     let mut layouts = Vec::with_capacity(outputs.len());
     let mut images = Vec::with_capacity(outputs.len());
     for o in &outputs {
-        let mut layout = to_layout(o);
+        let layout = to_layout(o);
         let shot = std::time::Instant::now();
         let img = conn.screenshot_single_output(o, cursor).map_err(fail)?;
         tracing::debug!(target: "laqta::perf", ms = ms(shot), output = %o.name, "wayshot screenshot");
         let convert = std::time::Instant::now();
         let img = img.into_rgba8();
         tracing::debug!(target: "laqta::perf", ms = ms(convert), "wayshot into_rgba8");
-        layout.scale = if layout.logical.width > 0 { img.width() as f32 / layout.logical.width as f32 } else { 1.0 };
         layouts.push(layout);
         images.push(img);
     }
     let s_max = max_scale(&layouts);
     let mut frames = Vec::with_capacity(layouts.len());
-    for (i, (layout, img)) in layouts.iter().zip(images).enumerate() {
-        let rect = to_physical(layout.logical, s_max);
+    for (layout, img) in layouts.iter().zip(images) {
+        let monitor = monitor_of(layout, s_max);
+        let rect = monitor.rect;
         let (w, h) = (img.width(), img.height());
         let raw = img.into_raw();
         let rgba = if (w, h) == (rect.width, rect.height) { raw } else { scale_nearest(&raw, w, h, rect.width, rect.height) };
         let image = Bitmap::new(rect.width, rect.height, PixelFormat::Rgba8, Arc::from(rgba)).map_err(fail)?;
-        frames.push(Frame {
-            monitor: Monitor {
-                id: MonitorId(layout.name.clone()),
-                name: if layout.description.is_empty() { layout.name.clone() } else { layout.description.clone() },
-                rect,
-                scale: s_max,
-                primary: i == 0,
-            },
-            image,
-        });
+        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?rect, logical = ?layout.logical, scale = s_max, primary = monitor.primary, "wayshot monitor");
+        frames.push(Frame { monitor, image });
     }
     tracing::debug!(target: "laqta::perf", ms = ms(started), "wayshot capture_all");
     Ok(frames)
