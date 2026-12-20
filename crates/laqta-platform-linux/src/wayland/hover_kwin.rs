@@ -54,11 +54,12 @@ impl HoverSource for KwinHover {
 }
 
 /// The windows KWin lists, front to back, in physical pixels (see `parse`). The outputs' layout is read
-/// while KWin answers, so the wait for the script hides the wayshot round trip.
+/// while KWin answers, so the wait for the script hides the wayshot round trip. Without it the windows have no
+/// place in pixels, so a failed read is an error, as on sway.
 async fn windows() -> Result<Vec<(HoverTarget, bool)>, PortError> {
-    let layout = capture_wayshot::layout_soon();
+    let layout = blocking::unblock(capture_wayshot::layout);
     let text = query().await?;
-    Ok(parse(&text, &layout.await))
+    Ok(parse(&text, &layout.await?))
 }
 
 /// Whether this session is KDE Plasma, so KWin is the window source.
