@@ -1,6 +1,6 @@
 //! Which monitor a window goes on, and where on it: the capture overlay's windows and chrome, and the
 //! recording frame. The GPUI code converts its display list to [Screen]s or [Rect]s and asks here.
-//! Toasts and popups still place themselves (`placement::main_display`).
+//! Toasts and popups place themselves, on `placement::home`.
 //!
 //! Two coordinate spaces meet here. Frames, selections, cursor positions and recording areas are
 //! physical pixels in the virtual desktop ([PhysRect]). Screens are laid out by GPUI in logical

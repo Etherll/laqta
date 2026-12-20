@@ -25,17 +25,14 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     let pixels = (image.width().max(16) as f32, image.height().max(16) as f32);
     // Where the pin opens. On Wayland the compositor chooses that, so this is a first guess, and `PinView`
     // fits the pin again once its window knows its monitor.
-    let main = crate::placement::main_display(cx);
-    let monitor = main.as_ref().and_then(|display| crate::placement::monitor_of(display.as_ref(), cx));
-    let scale = match &monitor {
-        Some(monitor) => monitor.monitor.scale,
-        None => crate::recording_bar::open_scale(cx),
-    };
+    let home = crate::placement::home(cx);
+    let monitor = home.as_ref().and_then(|home| crate::placement::monitor_of(home.display.as_ref(), cx));
+    let scale = monitor.as_ref().map_or(1.0, |monitor| monitor.monitor.scale);
     let (w, h) = (pixels.0 / scale, pixels.1 / scale);
     // A capture as large as the screen starts small enough to be seen whole; scrolling zooms it.
     let room = match &monitor {
         Some(monitor) if is_wayland() => Some(room_on(monitor)),
-        _ => main.map(|display| room_in(display.visible_bounds().size)),
+        _ => home.map(|home| room_in(home.work.size)),
     };
     let zoom = room.map_or(1.0, |room| fit_zoom((w, h), room));
     let mut bounds = crate::chrome::centered(w * zoom, window_height(h * zoom), cx);
