@@ -202,16 +202,27 @@ impl App {
     /// stop or abort arrived first, so nothing started.
     async fn begin(&self, id: TaskId, mut commands: Commands, area: Area, gif: bool, ts: TaskSettings) -> Result<Option<Live>, AppError> {
         let (codec, fps) = if gif { (ts.recording.gif_codec, ts.recording.gif_fps) } else { (ts.recording.codec, ts.recording.fps) };
+        // Read once, so that what is decided here holds below when a monitor goes in between.
+        let last = if area == Area::LastRecording {
+            let Some(last) = unless_stopped(&mut commands, self.last_area()).await else {
+                return Ok(None);
+            };
+            last
+        } else {
+            None
+        };
         // Whether the area is drawn: a stop while choosing then has an overlay of this recording's to close.
         let draws = match area {
             Area::Region => true,
-            Area::LastRecording => self.last_area().await.is_none(),
+            Area::LastRecording => last.is_none(),
             Area::ActiveWindow | Area::CustomRegion => false,
         };
         // An area that is not drawn is the one at the moment of the request, so it is taken before the wait below; a
         // recording with none (no custom region is set) ends here, with nothing downloaded.
         let known = if draws {
             None
+        } else if let Some(last) = last {
+            Some(even(last)?)
         } else {
             let Some(chosen) = unless_stopped(&mut commands, self.choose_area(area, &ts)).await else {
                 return Ok(None);
@@ -421,10 +432,11 @@ impl App {
         on_monitors(&[rect], &monitors).first().copied()
     }
 
-    /// The area to record: a drawn one, the active window's rectangle, the custom region, or the last recording's.
+    /// The area to record: a drawn one, the active window's rectangle or the custom region.
     async fn choose_area(&self, area: Area, ts: &TaskSettings) -> Result<PhysRect, AppError> {
         let rect = match area {
-            Area::Region => self.drawn_area(ts).await?,
+            // The last recording's area, where it is still on a monitor, is taken in `begin`.
+            Area::Region | Area::LastRecording => self.drawn_area(ts).await?,
             Area::ActiveWindow => {
                 self.ports.hover.set_include_own_windows(ts.capture.include_own_windows);
                 let target = self.ports.hover.active_window().await.map_err(AppError::from)?;
@@ -437,10 +449,6 @@ impl App {
                     .ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".to_owned()))?;
                 self.custom_area(area, ts.capture.custom_region_monitor.as_deref()).await?
             }
-            Area::LastRecording => match self.last_area().await {
-                Some(rect) => rect,
-                None => self.drawn_area(ts).await?,
-            },
         };
         even(rect)
     }
