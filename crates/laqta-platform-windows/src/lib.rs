@@ -467,7 +467,8 @@ mod imp {
     /// the pointer.
     ///
     /// HDR monitors are always taken again through `wgc::still` with the pointer off, series included,
-    /// because their duplication frames may hold the pointer. The second value says, for each frame,
+    /// because their duplication frames may hold the pointer. A turned monitor was taken that way by
+    /// `capture_dxgi::capture` already and is not taken again. The second value says, for each frame,
     /// whether it is a duplication frame of an HDR output whose retake failed: it may hold the pointer,
     /// so `draw_onto` skips it rather than draw a second one.
     fn capture_frames(request: CaptureRequest) -> Result<(Vec<Frame>, Vec<bool>), PortError> {
@@ -479,18 +480,23 @@ mod imp {
                 Ok(captured) => {
                     tracing::debug!(path = "dxgi", show_cursor, pointer_visible = captured.pointer_visible, "screen capture");
                     let mut frames = captured.frames;
-                    let mut baked: Vec<bool> = captured.hdr_white.iter().map(Option::is_some).collect();
+                    // A turned monitor was taken through Windows.Graphics.Capture without the pointer, so it is
+                    // neither a duplication frame that may hold the pointer nor one to take again.
+                    let duplicated_white: Vec<Option<f32>> =
+                        captured.hdr_white.iter().zip(&captured.through_wgc).map(|(white, &wgc)| if wgc { None } else { *white }).collect();
+                    let mut baked: Vec<bool> = duplicated_white.iter().map(Option::is_some).collect();
                     baked.resize(frames.len(), false);
                     // Whether or not the cursor is wanted: duplication of an HDR output may or may not hold
                     // the pointer, and nothing per output says which. A frame taken again without it is
                     // known to be clean, so `capture` can draw the pointer once where it is wanted.
-                    let retaken = retake_hdr_without_pointer(&mut frames, &captured.hdr_white, hdr_tonemap);
+                    let retaken = retake_hdr_without_pointer(&mut frames, &duplicated_white, hdr_tonemap);
                     for (baked, retaken) in baked.iter_mut().zip(retaken) {
                         *baked &= !retaken;
                     }
-                    // An HDR monitor was just taken through Windows.Graphics.Capture already; a second try
-                    // in the same capture would see what the first saw.
-                    let tried: Vec<bool> = captured.hdr_white.iter().map(Option::is_some).collect();
+                    // An HDR monitor, and a turned one, was just taken through Windows.Graphics.Capture already;
+                    // a second try in the same capture would see what the first saw.
+                    let tried: Vec<bool> =
+                        captured.hdr_white.iter().zip(&captured.through_wgc).map(|(white, &wgc)| white.is_some() || wgc).collect();
                     let replaced = retake_black_frames(&mut frames, &tried);
                     for (baked, replaced) in baked.iter_mut().zip(replaced) {
                         *baked &= !replaced;
