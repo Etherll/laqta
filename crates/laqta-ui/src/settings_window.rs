@@ -3337,6 +3337,21 @@ impl SettingsWindow {
                             widgets::dropdown("full-screen-layout", layout, cx),
                             cx,
                         ))
+                    })
+                    // ScreenCaptureKit converts HDR itself on macOS (ADR 030).
+                    .when(!cfg!(target_os = "macos"), |section| {
+                        section.child(self.sw(
+                            "hdr-tonemap",
+                            "Correct colors on HDR screens",
+                            Some(if cfg!(target_os = "linux") {
+                                "Converts screenshots and recordings of a screen in HDR mode to normal colors, so they don't look gray. Skipped when your desktop already converts them."
+                            } else {
+                                "Laqta converts screenshots of a screen in HDR mode to normal colors. Off: Windows converts them."
+                            }),
+                            |s| s.defaults.capture.hdr_tonemap,
+                            |this, v| this.draft.defaults.capture.hdr_tonemap = v,
+                            cx,
+                        ))
                     }),
             )
             .child(

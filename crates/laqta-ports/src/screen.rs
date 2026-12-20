@@ -8,7 +8,8 @@ use crate::{BoxFuture, PortError};
 pub struct CaptureRequest {
     pub show_cursor: bool,
     /// HDR screens: Laqta tonemaps the HDR desktop to SDR itself (true), or takes the SDR copy the
-    /// OS makes (false). Only the Windows adapter reads it.
+    /// OS makes (false). Windows reads it, and Linux on compositors that make no SDR copy: there,
+    /// false keeps the HDR pixels as they are.
     pub hdr_tonemap: bool,
     /// Keep Laqta's own windows in the capture. Off, an adapter that can (macOS) leaves them out.
     pub include_own_windows: bool,

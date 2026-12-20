@@ -291,6 +291,7 @@ impl App {
                 .await
                 .map_err(|error| AppError::Io(error.to_string()))?;
         }
+        self.ports.stream.set_hdr_tonemap(ts.capture.hdr_tonemap);
         let opened = unless_stopped(&mut commands, async {
             let devices = self.audio_devices(&ts).await;
             let mut clipped = None;

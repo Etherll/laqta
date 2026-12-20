@@ -138,6 +138,11 @@ impl std::fmt::Debug for RecordingInput {
 pub trait ScreenStream: Send + Sync {
     /// Opens a source for `area` (physical desktop pixels) with the requested audio.
     fn open(&self, area: PhysRect, show_cursor: bool, fps: u32, audio: &[AudioDevice]) -> BoxFuture<'_, Result<RecordingInput, PortError>>;
+    /// Whether an HDR screen is recorded in normal colours (see `CaptureRequest::hdr_tonemap`). On by
+    /// default; set before each `open`. Only Linux acts on it.
+    fn set_hdr_tonemap(&self, on: bool) {
+        let _ = on;
+    }
     /// Microphones and loopback (system sound) devices.
     fn audio_devices(&self) -> BoxFuture<'_, Result<Vec<AudioDevice>, PortError>>;
     /// Camera names, the system's first camera first. `Unsupported` where the recorder opens the
