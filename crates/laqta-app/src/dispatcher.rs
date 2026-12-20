@@ -393,7 +393,7 @@ impl App {
 
     async fn region(&self, mut ts: TaskSettings) -> Result<Dispatched, AppError> {
         let (frames, in_use) = self.frames_with_monitor(&ts).await?;
-        let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
+        let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture).await?;
         if let Ok(mut last) = self.last_region.lock() {
             *last = Some((sel.rects.clone(), sel.target.clone()));
         }
@@ -599,7 +599,11 @@ impl App {
         match action {
             Action::PrintScreen => {
                 let frames = self.frames(&ts).await?;
-                Ok(self.submit(CaptureImage::Frames(frames), ts, None))
+                let image = match region::joined_places(&self.ports, &frames, ts.capture.full_screen_layout).await {
+                    Some(places) => CaptureImage::Placed { frames, places },
+                    None => CaptureImage::Frames(frames),
+                };
+                Ok(self.submit(image, ts, None))
             }
             Action::ActiveMonitor => {
                 let frames = self.frames(&ts).await?;

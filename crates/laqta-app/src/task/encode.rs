@@ -4,7 +4,7 @@
 
 use laqta_domain::workflow::ImageSettings;
 use laqta_domain::{Bitmap, ImageFormat};
-use laqta_imaging::{CodecError, Codecs, EncodeOptions, compose_monitors, thumbnail};
+use laqta_imaging::{CodecError, Codecs, EncodeOptions, compose_monitors, compose_placed, thumbnail};
 use laqta_ports::AppError;
 
 use super::CaptureImage;
@@ -45,6 +45,7 @@ pub(super) struct Prepared {
 pub(super) fn prepare(codecs: &Codecs, input: CaptureImage, plan: Plan, settings: &ImageSettings) -> Result<Prepared, AppError> {
     let image = match input {
         CaptureImage::Frames(frames) => compose_monitors(&frames),
+        CaptureImage::Placed { frames, places } => compose_placed(&frames, &places),
         CaptureImage::Image(image) => image,
     };
     let (encoded, warning) = if plan.encode {

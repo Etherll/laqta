@@ -16,6 +16,6 @@ pub mod stitch;
 pub mod tools;
 
 pub use codecs::{CodecError, CodecExtension, Codecs, EncodeOptions, sniff};
-pub use compose::compose_monitors;
+pub use compose::{compose_monitors, compose_placed};
 pub use ops::{bgra8_pixels, crop, flatten_alpha, resize, thumbnail, upscale_nearest};
 pub use png::{EncodeError, encode_png};

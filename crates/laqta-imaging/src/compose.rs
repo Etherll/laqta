@@ -5,9 +5,17 @@ use rayon::prelude::*;
 /// on a transparent canvas the size of the union. Converts BGRA to RGBA. Rects are always physical
 /// pixels, so frames are only placed, never scaled or re-laid out.
 pub fn compose_monitors(frames: &[Frame]) -> Bitmap {
-    debug_assert!(rayon::current_thread_index().is_some(), "compose_monitors must run inside the compute pool");
-    let placements = destinations(frames);
-    let Some(union) = placements.iter().map(|(r, _)| *r).reduce(PhysRect::union) else {
+    let places: Vec<PhysRect> = destinations(frames).iter().map(|(r, _)| *r).collect();
+    compose_placed(frames, &places)
+}
+
+/// Draws each frame at its place, one place per frame in the same order, on a transparent canvas the
+/// size of the union of the places. A frame whose image is not the size of its place is stretched to
+/// fit by nearest-neighbour sampling; a frame at its own size is copied as it is. Converts BGRA to RGBA.
+pub fn compose_placed(frames: &[Frame], places: &[PhysRect]) -> Bitmap {
+    debug_assert!(rayon::current_thread_index().is_some(), "compose_placed must run inside the compute pool");
+    let placements: Vec<(PhysRect, &Bitmap)> = places.iter().copied().zip(frames.iter().map(|f| &f.image)).collect();
+    let Some(union) = places.iter().copied().reduce(PhysRect::union) else {
         return empty();
     };
     let (w, h) = (union.width as usize, union.height as usize);
@@ -15,29 +23,47 @@ pub fn compose_monitors(frames: &[Frame]) -> Bitmap {
     canvas.par_chunks_mut(w * 4).enumerate().for_each(|(row, line)| {
         let y = union.y + row as i32;
         for (rect, image) in &placements {
-            if y < rect.y || y >= rect.bottom() {
+            if y < rect.y || y >= rect.bottom() || image.width() == 0 || image.height() == 0 {
                 continue;
             }
-            let sy = (y - rect.y) as usize;
             let iw = image.width() as usize;
-            let cols = iw.min(rect.width as usize);
-            let src = &image.pixels()[sy * iw * 4..sy * iw * 4 + cols * 4];
+            let sy = source_index((y - rect.y) as u32, rect.height, image.height());
+            let src_row = &image.pixels()[sy * iw * 4..(sy + 1) * iw * 4];
             let dx = (rect.x - union.x) as usize;
-            let dst = &mut line[dx * 4..dx * 4 + cols * 4];
-            match image.format() {
-                PixelFormat::Rgba8 => dst.copy_from_slice(src),
-                PixelFormat::Bgra8 => {
-                    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = s[3];
-                    }
+            let dst = &mut line[dx * 4..(dx + rect.width as usize) * 4];
+            if image.width() == rect.width {
+                copy_pixels(dst, src_row, image.format());
+            } else {
+                for (c, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let sx = source_index(c as u32, rect.width, image.width());
+                    copy_pixels(px, &src_row[sx * 4..sx * 4 + 4], image.format());
                 }
             }
         }
     });
     Bitmap::new(union.width, union.height, PixelFormat::Rgba8, canvas.into()).unwrap_or_else(|_| empty())
+}
+
+/// Copies whole pixels from `src` to `dst`, which hold the same number of pixels, converting BGRA to RGBA.
+fn copy_pixels(dst: &mut [u8], src: &[u8], format: PixelFormat) {
+    match format {
+        PixelFormat::Rgba8 => dst.copy_from_slice(src),
+        PixelFormat::Bgra8 => {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+    }
+}
+
+/// The source sample for destination sample `d` of `dst_len`, when `src_len` samples fill the same span:
+/// nearest neighbour, with the centres of the samples lined up.
+fn source_index(d: u32, dst_len: u32, src_len: u32) -> usize {
+    let s = (2 * u64::from(d) + 1) * u64::from(src_len) / (2 * u64::from(dst_len).max(1));
+    usize::try_from(s.min(u64::from(src_len).saturating_sub(1))).unwrap_or(0)
 }
 
 fn empty() -> Bitmap {
@@ -121,6 +147,37 @@ mod tests {
         assert_eq!(at(&out, 3, 1), [5, 5, 5, 255]);
         assert_eq!(at(&out, 4, 2), [7, 7, 7, 255]);
         assert_eq!(at(&out, 0, 5), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn compose_placed_enlarges_a_frame_and_leaves_gaps_transparent() {
+        // The 2x2 frame fills a 4x4 place, so each of its pixels covers a 2x2 block. The second frame
+        // sits two pixels past the first, and the gap between them stays clear.
+        let pixels: Vec<u8> = [[1, 1, 1, 255], [2, 2, 2, 255], [3, 3, 3, 255], [4, 4, 4, 255]].concat();
+        let base = frame(0, 0, 2, 2, 1.0, [0; 4], PixelFormat::Rgba8);
+        let quad = Frame { image: Bitmap::new(2, 2, PixelFormat::Rgba8, pixels.into()).unwrap(), ..base };
+        let right = frame(6, 0, 2, 2, 1.0, [9, 9, 9, 255], PixelFormat::Rgba8);
+        let places = [PhysRect { x: 0, y: 0, width: 4, height: 4 }, PhysRect { x: 6, y: 0, width: 2, height: 2 }];
+
+        let out = pool().install(|| compose_placed(&[quad, right], &places));
+        assert_eq!((out.width(), out.height()), (8, 4));
+        assert_eq!(at(&out, 0, 0), [1, 1, 1, 255]);
+        assert_eq!(at(&out, 1, 1), [1, 1, 1, 255]);
+        assert_eq!(at(&out, 2, 0), [2, 2, 2, 255]);
+        assert_eq!(at(&out, 0, 2), [3, 3, 3, 255]);
+        assert_eq!(at(&out, 3, 3), [4, 4, 4, 255]);
+        assert_eq!(at(&out, 4, 0), [0, 0, 0, 0]);
+        assert_eq!(at(&out, 5, 3), [0, 0, 0, 0]);
+        assert_eq!(at(&out, 6, 0), [9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn compose_placed_matches_compose_monitors_for_frames_at_their_own_size() {
+        let frames =
+            [frame(0, 0, 2, 2, 1.0, [1, 2, 3, 255], PixelFormat::Bgra8), frame(2, 0, 2, 2, 1.0, [4, 5, 6, 255], PixelFormat::Rgba8)];
+        let places: Vec<PhysRect> = frames.iter().map(|f| f.monitor.rect).collect();
+        let (own, placed) = pool().install(|| (compose_monitors(&frames), compose_placed(&frames, &places)));
+        assert_eq!(own.pixels(), placed.pixels());
     }
 
     #[test]

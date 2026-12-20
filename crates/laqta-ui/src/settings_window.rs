@@ -11,7 +11,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Root};
-use laqta_domain::capture::RegionMouseAction;
+use laqta_domain::capture::{FullScreenLayout, RegionMouseAction};
 use laqta_domain::hotkey::KeyChord;
 use laqta_domain::settings::Theme;
 use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastClickAction, ToastPlacement, Workflow};
@@ -3231,6 +3231,26 @@ impl SettingsWindow {
     fn capture(&self, cx: &mut Context<Self>) -> gpui::Div {
         let c = &self.draft.defaults.capture;
         let r = &c.region;
+        let layouts = [
+            (FullScreenLayout::MatchSizes, "Match sizes"),
+            (FullScreenLayout::KeepPositions, "Real size, keep positions"),
+            (FullScreenLayout::SideBySide, "Real size, side by side"),
+        ];
+        let layout_reset = self.value_reset(
+            "full-screen-layout-reset",
+            &layouts,
+            |s| s.defaults.capture.full_screen_layout,
+            |this, l, _| this.draft.defaults.capture.full_screen_layout = l,
+            cx,
+        );
+        let layout = layouts
+            .into_iter()
+            .map(|(l, label)| {
+                self.opt(label, c.full_screen_layout == l, move |this| this.draft.defaults.capture.full_screen_layout = l, cx)
+            })
+            .collect();
+        // On Windows and X11 monitors have no gaps between them in pixels, so every choice gives the same picture.
+        let has_layouts = cfg!(target_os = "macos") || crate::placement::is_wayland();
         page()
             .child(
                 widgets::section("Capture", cx)
@@ -3268,7 +3288,17 @@ impl SettingsWindow {
                         |s| s.defaults.capture.include_own_windows,
                         |this, v| this.draft.defaults.capture.include_own_windows = v,
                         cx,
-                    )),
+                    ))
+                    .when(has_layouts, |section| {
+                        section.child(widgets::row_full(
+                            "Full screen with different scales",
+                            Some("How “Capture entire screen” joins monitors. Match sizes enlarges the ones with a lower scale. Real size keeps every pixel as it is, with empty space where the monitors don't line up."),
+                            Slot::Field,
+                            layout_reset,
+                            widgets::dropdown("full-screen-layout", layout, cx),
+                            cx,
+                        ))
+                    }),
             )
             .child(
                 widgets::section("Selection screen", cx)

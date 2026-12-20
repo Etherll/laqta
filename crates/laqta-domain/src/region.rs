@@ -41,10 +41,11 @@ pub struct RegionConfig {
     pub min_size: u32,
     pub magnifier_pixels: u32,
     pub info_text: String,
-    /// The side of a handle's drawn dot, in physical pixels (`HANDLE_SIZE` at the display scale).
+    /// The side of a handle's drawn dot at a display scale of 1, in physical pixels (`HANDLE_SIZE`).
+    /// The session scales it to the monitor under the active region (`monitor_scales`).
     pub handle_size: u32,
-    /// The side of a handle's grab square and the width of an edge's grab strip, in physical
-    /// pixels. At least `handle_size`.
+    /// The side of a handle's grab square and the width of an edge's grab strip at a display scale of
+    /// 1, in physical pixels. At least `handle_size`. The session scales it like `handle_size`.
     pub grab_size: u32,
     /// What a right press does while idle.
     pub right_click: RegionMouseAction,
@@ -53,6 +54,9 @@ pub struct RegionConfig {
     /// The mode bar (with its Close button) is on screen. With it off and both clicks set to
     /// `None`, a right press cancels, so the user always has a mouse exit.
     pub mode_bar: bool,
+    /// Each monitor's rect in desktop pixels, with its scale. The handle and grab sizes follow the scale
+    /// of the monitor under the active region (see `handle_scale`).
+    pub monitor_scales: Vec<(PhysRect, f32)>,
 }
 
 /// The multi-region session's Capture and Cancel strip: how many regions are drawn, and whether
@@ -450,9 +454,15 @@ impl RegionState {
         self.cursor
     }
 
-    /// The side of the grab square at each corner and edge midpoint (`RegionConfig::grab_size`).
+    /// The side of the grab square at each corner and edge midpoint: `RegionConfig::grab_size` at the
+    /// scale of the monitor under the active region.
     pub fn grab_size(&self) -> u32 {
-        self.config.grab_size
+        scaled(self.config.grab_size, self.scale())
+    }
+
+    /// The scale that sizes the handles and grab squares (see [`handle_scale`]).
+    fn scale(&self) -> f32 {
+        handle_scale(&self.config.monitor_scales, self.active_region(), self.cursor)
     }
 
     /// The eight handles of the active region, centred on its corners and edge midpoints.
@@ -460,7 +470,7 @@ impl RegionState {
         let Some(r) = self.active_region() else {
             return Vec::new();
         };
-        let side = self.config.handle_size.max(1);
+        let side = scaled(self.config.handle_size.max(1), self.scale());
         let half = to_i32(side / 2);
         let left = r.x;
         let centre_x = r.x.saturating_add_unsigned(r.width / 2);
@@ -718,7 +728,7 @@ impl RegionState {
     /// A move or resize clears the hover, so the overlay shows no target while it is under way.
     fn start_gesture(&mut self) {
         let c = self.cursor;
-        let grab = self.config.grab_size;
+        let grab = self.grab_size();
         if let Some(i) = self.active {
             let original = self.regions[i];
             if let Some(handle) = grab_at(original, c, grab) {
@@ -977,6 +987,38 @@ fn to_i32(v: u32) -> i32 {
     i32::try_from(v).unwrap_or(i32::MAX)
 }
 
+/// `size` at `scale`, rounded up to whole pixels.
+fn scaled(size: u32, scale: f32) -> u32 {
+    (size as f32 * scale).ceil() as u32
+}
+
+/// The scale that sizes the handles and grab squares: the monitor under the centre of `region`, else the
+/// monitor `region` overlaps most, else the monitor under `cursor`. A scale below 1, or one that is not
+/// finite, counts as 1.
+fn handle_scale(scales: &[(PhysRect, f32)], region: Option<PhysRect>, cursor: (i32, i32)) -> f32 {
+    let by_region =
+        region.and_then(|r| scales.iter().find(|(m, _)| contains(*m, centre(r))).map(|(_, s)| *s).or_else(|| most_overlapped(scales, r)));
+    let scale = by_region.or_else(|| scales.iter().find(|(m, _)| contains(*m, cursor)).map(|(_, s)| *s));
+    match scale {
+        Some(s) if s.is_finite() && s > 1.0 => s,
+        _ => 1.0,
+    }
+}
+
+/// The scale of the monitor that `region` overlaps most (the first on a tie), or `None` when it overlaps none.
+fn most_overlapped(scales: &[(PhysRect, f32)], region: PhysRect) -> Option<f32> {
+    let mut best: Option<(u64, f32)> = None;
+    for (monitor, scale) in scales {
+        if let Some(part) = monitor.intersection(region) {
+            let area = u64::from(part.width) * u64::from(part.height);
+            if best.is_none_or(|(most, _)| area > most) {
+                best = Some((area, *scale));
+            }
+        }
+    }
+    best.map(|(_, scale)| scale)
+}
+
 /// The rect spanned by two corner points, inclusive of both. Never smaller than 1x1.
 pub fn rect_from_points(a: (i32, i32), b: (i32, i32)) -> PhysRect {
     PhysRect { x: a.0.min(b.0), y: a.1.min(b.1), width: a.0.abs_diff(b.0).saturating_add(1), height: a.1.abs_diff(b.1).saturating_add(1) }
@@ -1013,6 +1055,7 @@ mod tests {
             right_click: RegionMouseAction::RemoveShapeOrCancel,
             middle_click: RegionMouseAction::CancelCapture,
             mode_bar: true,
+            monitor_scales: Vec::new(),
         }
     }
 
@@ -1302,6 +1345,48 @@ mod tests {
 
         state.handle(press(150, 150));
         assert_eq!((state.resizing(), state.in_gesture()), (None, true), "a move is a gesture with no handle");
+    }
+
+    #[test]
+    fn handles_and_grab_squares_follow_the_scale_of_the_monitor_under_the_region() {
+        let scales = vec![(rect(0, 0, 100, 100), 1.0), (rect(100, 0, 100, 100), 2.0)];
+        let mut left = RegionState::new(RegionConfig { monitor_scales: scales.clone(), ..multi() });
+        drag(&mut left, (10, 10), (29, 29));
+        assert_eq!(left.grab_size(), 16);
+        assert!(left.handle_rects().contains(&(Handle::NW, rect(6, 6, 8, 8))));
+
+        let mut right = RegionState::new(RegionConfig { monitor_scales: scales, ..multi() });
+        drag(&mut right, (110, 10), (129, 29));
+        assert_eq!(right.grab_size(), 32);
+        assert!(right.handle_rects().contains(&(Handle::NW, rect(102, 2, 16, 16))));
+    }
+
+    #[test]
+    fn a_region_centred_in_a_gap_takes_the_scale_of_the_monitor_it_covers_most() {
+        // The region is rect(90, 10, 140, 20). Its centre (160, 20) is in the gap, and it covers 30 px
+        // of the 2x monitor against 10 px of the 1x one.
+        let scales = vec![(rect(0, 0, 100, 100), 1.0), (rect(200, 0, 100, 100), 2.0)];
+        let mut state = RegionState::new(RegionConfig { monitor_scales: scales, ..multi() });
+        drag(&mut state, (90, 10), (229, 29));
+        assert_eq!(state.grab_size(), 32);
+    }
+
+    #[test]
+    fn with_no_region_the_cursor_picks_the_scale() {
+        let scales = vec![(rect(0, 0, 100, 100), 1.0), (rect(100, 0, 100, 100), 2.0)];
+        let mut state = RegionState::new(RegionConfig { monitor_scales: scales, ..multi() });
+        assert_eq!(state.grab_size(), 16, "the cursor starts off both monitors");
+        state.handle(move_to(150, 50));
+        assert_eq!(state.grab_size(), 32);
+    }
+
+    #[test]
+    fn a_scale_below_one_or_not_finite_counts_as_one() {
+        for scale in [0.5, f32::NAN, f32::INFINITY] {
+            let mut state = RegionState::new(RegionConfig { monitor_scales: vec![(BOUNDS, scale)], ..multi() });
+            drag(&mut state, (100, 100), (199, 199));
+            assert_eq!(state.grab_size(), 16, "scale {scale}");
+        }
     }
 
     #[test]
@@ -1991,6 +2076,7 @@ mod command_tests {
     fn state() -> RegionState {
         RegionState::new(RegionConfig {
             bounds: PhysRect { x: 0, y: 0, width: 100, height: 100 },
+            monitor_scales: Vec::new(),
             start: None,
             multi_region: false,
             confirm_on_select: true,

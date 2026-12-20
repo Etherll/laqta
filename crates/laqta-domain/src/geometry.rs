@@ -1,5 +1,7 @@
 //! Physical-pixel geometry.
 
+use crate::capture::FullScreenLayout;
+
 /// A rectangle in physical pixels, in the virtual-desktop coordinate space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysRect {
@@ -52,6 +54,60 @@ pub fn largest_overlap(area: PhysRect, monitors: &[PhysRect]) -> Option<PhysRect
     best.map(|(_, part)| part)
 }
 
+/// Where each monitor goes in a full-screen capture. `own` holds each monitor's pixel rect and `room`
+/// its rect at the largest scale, in the same order. The picture is the union of the places.
+pub fn full_screen_places(own: &[PhysRect], room: &[PhysRect], layout: FullScreenLayout) -> Vec<PhysRect> {
+    match layout {
+        FullScreenLayout::MatchSizes => room.to_vec(),
+        FullScreenLayout::KeepPositions => own.to_vec(),
+        FullScreenLayout::SideBySide => side_by_side(own),
+    }
+}
+
+/// `own` with every column and row that no monitor covers removed. The first column and row keep
+/// their place; a monitor after a gap moves left or up by the size of the gaps before it.
+fn side_by_side(own: &[PhysRect]) -> Vec<PhysRect> {
+    let columns: Vec<(i64, i64)> = own.iter().map(|r| (i64::from(r.x), i64::from(r.x) + i64::from(r.width))).collect();
+    let rows: Vec<(i64, i64)> = own.iter().map(|r| (i64::from(r.y), i64::from(r.y) + i64::from(r.height))).collect();
+    let xs = packed_starts(&columns);
+    let ys = packed_starts(&rows);
+    own.iter()
+        .zip(xs.into_iter().zip(ys))
+        .map(|(r, (x, y))| PhysRect {
+            x: i32::try_from(x).unwrap_or(r.x),
+            y: i32::try_from(y).unwrap_or(r.y),
+            width: r.width,
+            height: r.height,
+        })
+        .collect()
+}
+
+/// Each span's start once the gaps between the spans are removed, in the order given. The first
+/// span keeps its start, because nothing lies before it.
+fn packed_starts(spans: &[(i64, i64)]) -> Vec<i64> {
+    // Merged runs of covered space as (start, end, gap removed before the run).
+    let mut sorted = spans.to_vec();
+    sorted.sort_unstable();
+    let mut runs: Vec<(i64, i64, i64)> = Vec::new();
+    for (start, end) in sorted {
+        match runs.last_mut() {
+            Some(run) if start <= run.1 => run.1 = run.1.max(end),
+            Some(run) => {
+                let removed = run.2 + (start - run.1);
+                runs.push((start, end, removed));
+            }
+            None => runs.push((start, end, 0)),
+        }
+    }
+    spans
+        .iter()
+        .map(|&(start, _)| {
+            let removed = runs.iter().rev().find(|run| run.0 <= start).map_or(0, |run| run.2);
+            start - removed
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct MonitorId(pub String);
@@ -102,5 +158,66 @@ mod tests {
         let r = PhysRect { x: -10, y: 5, width: 20, height: 30 };
         assert_eq!(r.right(), 10);
         assert_eq!(r.bottom(), 35);
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysRect {
+        PhysRect { x, y, width, height }
+    }
+
+    fn union_of(places: &[PhysRect]) -> PhysRect {
+        places.iter().copied().reduce(PhysRect::union).unwrap_or_default()
+    }
+
+    fn area(places: &[PhysRect]) -> u64 {
+        places.iter().map(|p| u64::from(p.width) * u64::from(p.height)).sum()
+    }
+
+    #[test]
+    fn decision_4_images_for_a_1080p_scale_1_and_a_4k_scale_2_pair() {
+        // The 1920x1080 monitor at scale 1 sits left of the 3840x2160 one at scale 2. Its room is the
+        // size it would have at scale 2.
+        let own = [rect(0, 0, 1920, 1080), rect(3840, 0, 3840, 2160)];
+        let room = [rect(0, 0, 3840, 2160), rect(3840, 0, 3840, 2160)];
+
+        let match_sizes = full_screen_places(&own, &room, FullScreenLayout::MatchSizes);
+        assert_eq!((union_of(&match_sizes), area(&match_sizes)), (rect(0, 0, 7680, 2160), 7680 * 2160));
+
+        let keep = full_screen_places(&own, &room, FullScreenLayout::KeepPositions);
+        assert_eq!((union_of(&keep), area(&keep)), (rect(0, 0, 7680, 2160), 1920 * 1080 + 3840 * 2160));
+
+        let side = full_screen_places(&own, &room, FullScreenLayout::SideBySide);
+        assert_eq!(side, vec![rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 2160)]);
+        assert_eq!((union_of(&side), area(&side)), (rect(0, 0, 5760, 2160), 1920 * 1080 + 3840 * 2160));
+    }
+
+    #[test]
+    fn side_by_side_removes_the_gap_column_and_moves_the_monitors_after_it() {
+        // Three monitors: a 1080p at the left, and a 1080p stacked over another one at the right.
+        let own = [rect(0, 0, 1920, 1080), rect(3840, 0, 1920, 1080), rect(3840, 1080, 1920, 1080)];
+        let room = own;
+
+        assert_eq!(
+            full_screen_places(&own, &room, FullScreenLayout::SideBySide),
+            vec![rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080), rect(1920, 1080, 1920, 1080),]
+        );
+        assert_eq!(full_screen_places(&own, &room, FullScreenLayout::KeepPositions), own.to_vec());
+    }
+
+    #[test]
+    fn side_by_side_removes_a_gap_row_above_a_monitor() {
+        let own = [rect(0, 0, 100, 100), rect(100, 300, 100, 100)];
+        assert_eq!(full_screen_places(&own, &own, FullScreenLayout::SideBySide), vec![rect(0, 0, 100, 100), rect(100, 100, 100, 100)]);
+    }
+
+    #[test]
+    fn equal_scales_give_the_same_image_in_every_layout() {
+        let side_by_side = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
+        let stacked = [rect(0, 0, 1920, 1080), rect(0, 1080, 1920, 1080)];
+        let negative = [rect(-1920, 0, 1920, 1080), rect(0, 0, 1920, 1080)];
+        for own in [side_by_side, stacked, negative] {
+            for layout in [FullScreenLayout::MatchSizes, FullScreenLayout::KeepPositions, FullScreenLayout::SideBySide] {
+                assert_eq!(full_screen_places(&own, &own, layout), own.to_vec(), "{layout:?}");
+            }
+        }
     }
 }

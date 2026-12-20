@@ -9,7 +9,7 @@ use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{block_on, poll_once};
-use laqta_domain::capture::{RegionCaptureOptions, RegionMouseAction};
+use laqta_domain::capture::{CaptureOptions, RegionCaptureOptions, RegionMouseAction};
 use laqta_domain::region::{
     Button, HoverTarget, KeyMods, RegionCommand, RegionConfig, RegionInput, RegionKey, RegionState, SelectionAction, TargetKind,
     TextCommand,
@@ -18,7 +18,7 @@ use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
 use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeHoverSource, FakeOverlay, InlineSpawner};
 use laqta_ports::{AppError, BoxFuture, HoverSource, Ocr, OcrLine, OcrResult, PortError, RegionView, TextLayer};
 
-use super::{Selection, crop_frames, pick, pick_color, pick_to_record, pixel_at, pixel_in_frames, read_text, select, view};
+use super::{Selection, crop_frames, pixel_at, pixel_in_frames, view};
 use crate::dispatcher::Ports;
 
 /// The left monitor's pixel as the frame holds it (BGRA), and as the composed image holds it (RGBA).
@@ -67,6 +67,56 @@ fn options() -> RegionCaptureOptions {
     // The monitors are 4 px wide. The default minimum of 5 would turn every drag into a click. Most tests
     // end the session with the drag; the selected-mode tests turn the tools back on.
     RegionCaptureOptions { min_size: 2, show_tools_after_select: false, ..RegionCaptureOptions::default() }
+}
+
+/// The whole capture options around these region options, for the entry points that take both.
+fn capture(region: &RegionCaptureOptions) -> CaptureOptions {
+    CaptureOptions { region: region.clone(), ..CaptureOptions::default() }
+}
+
+async fn select(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::select(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick_to_record(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick_to_record(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick_color(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick_color(ports, frames, in_use, &capture(options)).await
+}
+
+async fn read_text(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Option<Selection>, AppError> {
+    super::read_text(ports, frames, in_use, &capture(options)).await
 }
 
 fn test_ports(overlay: Arc<FakeOverlay>, hover: Arc<dyn HoverSource>) -> Ports {
@@ -335,17 +385,6 @@ fn moves_repaint_the_overlay() {
 }
 
 #[test]
-fn handles_grow_with_the_largest_display_scale() {
-    let mut frames = two_frames();
-    assert_eq!(super::handle_size(&frames), 8);
-    frames[1].monitor.scale = 1.5;
-    assert_eq!(super::handle_size(&frames), 12);
-    frames[0].monitor.scale = 0.5;
-    frames[1].monitor.scale = 0.75;
-    assert_eq!(super::handle_size(&frames), 8, "never smaller than at scale 1");
-}
-
-#[test]
 fn view_carries_the_magnifier_and_info_text_only_when_enabled() {
     let bounds = PhysRect { x: 0, y: 0, width: 8, height: 4 };
     let state = RegionState::new(RegionConfig {
@@ -359,6 +398,7 @@ fn view_carries_the_magnifier_and_info_text_only_when_enabled() {
         magnifier_pixels: 3,
         info_text: options().info_text,
         handle_size: laqta_domain::region::HANDLE_SIZE,
+        monitor_scales: Vec::new(),
         grab_size: laqta_domain::region::HANDLE_SIZE * 2,
         right_click: RegionMouseAction::RemoveShapeOrCancel,
         middle_click: RegionMouseAction::CancelCapture,
@@ -845,6 +885,7 @@ fn view_carries_the_selection_and_the_tools() {
         magnifier_pixels: 3,
         info_text: options().info_text,
         handle_size: laqta_domain::region::HANDLE_SIZE,
+        monitor_scales: Vec::new(),
         grab_size: laqta_domain::region::HANDLE_SIZE * 2,
         right_click: RegionMouseAction::RemoveShapeOrCancel,
         middle_click: RegionMouseAction::CancelCapture,

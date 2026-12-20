@@ -351,6 +351,7 @@ impl Job {
         let work = move || -> Result<Bitmap, AppError> {
             Ok(match input {
                 CaptureImage::Frames(frames) => laqta_imaging::compose_monitors(&frames),
+                CaptureImage::Placed { frames, places } => laqta_imaging::compose_placed(&frames, &places),
                 CaptureImage::Image(image) => image,
             })
         };
