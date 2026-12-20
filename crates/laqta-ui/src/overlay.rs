@@ -235,7 +235,7 @@ fn open_window(
     let options = WindowOptions {
         titlebar: None,
         window_bounds: Some(if matches!(kind, WindowKind::PopUp) {
-            WindowBounds::Windowed(crate::popup::placed(bounds))
+            WindowBounds::Windowed(crate::popup::placed(bounds, slot.scale))
         } else {
             WindowBounds::Fullscreen(bounds)
         }),
