@@ -17,6 +17,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 use super::capture_wayshot;
+use super::layout::{OutputLayout, to_logical};
 
 /// One wheel notch in wl_pointer axis units, what a mouse wheel sends on most compositors.
 const NOTCH: f64 = 15.0;
@@ -51,7 +52,7 @@ impl VirtualPointer {
 
     /// Moves the pointer to (`x`, `y`) in physical desktop pixels and turns the wheel down `notches` times.
     pub fn scroll_wheel(&mut self, x: i32, y: i32, notches: u32) -> Result<(), PortError> {
-        let outputs = capture_wayshot::outputs();
+        let outputs = capture_wayshot::layout().unwrap_or_default();
         let (px, py, width, height) = layout_point(x, y, &outputs).ok_or_else(|| unsupported("no output layout".into()))?;
         let time = now_ms();
         self.pointer.motion_absolute(time, px, py, width, height);
@@ -80,28 +81,16 @@ fn unsupported(why: String) -> PortError {
 }
 
 /// The point in the compositor's logical layout, as `motion_absolute` takes it: `(x, y)` from the layout's
-/// top left corner, and the layout's size. `outputs` holds each output's logical rect and its mode in pixels.
-/// The physical desktop is the logical one at the largest output scale (see `layout`), so the point is
-/// divided by that scale. `None` when there is no layout.
-fn layout_point(x: i32, y: i32, outputs: &[(PhysRect, (u32, u32))]) -> Option<(u32, u32, u32, u32)> {
-    let union = outputs.iter().map(|(logical, _)| *logical).reduce(PhysRect::union)?;
+/// top left corner, and the layout's size. The physical point is mapped through the output it lies on (see
+/// `to_logical`), so each output's own scale applies. `None` when there is no layout.
+fn layout_point(x: i32, y: i32, outputs: &[OutputLayout]) -> Option<(u32, u32, u32, u32)> {
+    let union = outputs.iter().map(|o| o.logical).reduce(PhysRect::union)?;
     if union.width == 0 || union.height == 0 {
         return None;
     }
-    // Width over width for an output turned 90 degrees compares its mode's width with its logical height,
-    // so the longer sides are compared.
-    let scale = outputs
-        .iter()
-        .filter(|(logical, _)| logical.width.max(logical.height) > 0)
-        .map(|(logical, (w, h))| f64::from((*w).max(*h)) / f64::from(logical.width.max(logical.height)))
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .reduce(f64::max)
-        .unwrap_or(1.0);
-    let local = |value: i32, origin: i32, extent: u32| {
-        let logical = (f64::from(value) / scale).round() - f64::from(origin);
-        logical.clamp(0.0, f64::from(extent - 1)) as u32
-    };
-    Some((local(x, union.x, union.width), local(y, union.y, union.height), union.width, union.height))
+    let (lx, ly) = to_logical(x, y, outputs)?;
+    let local = |value: f64, origin: i32, extent: u32| (value - f64::from(origin)).round().clamp(0.0, f64::from(extent - 1)) as u32;
+    Some((local(lx, union.x, union.width), local(ly, union.y, union.height), union.width, union.height))
 }
 
 /// Milliseconds on a clock of this process, for the events' timestamps.
@@ -131,34 +120,55 @@ wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
 #[cfg(test)]
 mod tests {
     use laqta_domain::PhysRect;
+    use wayland_client::protocol::wl_output::Transform;
 
+    use super::super::layout::OutputLayout;
     use super::layout_point;
 
     fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysRect {
         PhysRect { x, y, width, height }
     }
 
-    #[test]
-    fn a_point_on_one_output_is_its_pixel() {
-        assert_eq!(layout_point(960, 540, &[(rect(0, 0, 1920, 1080), (1920, 1080))]), Some((960, 540, 1920, 1080)));
+    fn output(logical: PhysRect, pixels: (u32, u32), transform: Transform) -> OutputLayout {
+        OutputLayout {
+            name: String::new(),
+            description: String::new(),
+            logical,
+            pixels,
+            scale: pixels.0 as f32 / logical.width as f32,
+            transform,
+        }
     }
 
     #[test]
-    fn a_physical_point_is_divided_by_the_largest_scale() {
-        // A 2x laptop panel left of a 1x monitor: the physical desktop is the logical one at 2x.
-        let outputs = [(rect(0, 0, 1440, 900), (2880, 1800)), (rect(1440, 0, 1920, 1080), (1920, 1080))];
-        assert_eq!(layout_point(3000, 400, &outputs), Some((1500, 200, 3360, 1080)));
+    fn a_point_on_one_output_is_its_pixel() {
+        let outputs = [output(rect(0, 0, 1920, 1080), (1920, 1080), Transform::Normal)];
+        assert_eq!(layout_point(960, 540, &outputs), Some((960, 540, 1920, 1080)));
+    }
+
+    #[test]
+    fn a_point_is_mapped_through_the_output_it_is_on() {
+        // A 2x laptop panel left of a 1x monitor: the monitor's pixels start at 2880, its logical 1440.
+        let outputs = [
+            output(rect(0, 0, 1440, 900), (2880, 1800), Transform::Normal),
+            output(rect(1440, 0, 1920, 1080), (1920, 1080), Transform::Normal),
+        ];
+        assert_eq!(layout_point(3000, 400, &outputs), Some((1560, 400, 3360, 1080)));
     }
 
     #[test]
     fn a_turned_output_keeps_its_scale() {
-        // Portrait at 1x: the mode is 1920x1080, the logical rect 1080x1920.
-        assert_eq!(layout_point(500, 1500, &[(rect(0, 0, 1080, 1920), (1920, 1080))]), Some((500, 1500, 1080, 1920)));
+        // Portrait at 2x: the mode shows 2160x3840 for a logical 1080x1920.
+        let outputs = [output(rect(0, 0, 1080, 1920), (2160, 3840), Transform::_90)];
+        assert_eq!(layout_point(1000, 2000, &outputs), Some((500, 1000, 1080, 1920)));
     }
 
     #[test]
     fn the_point_is_measured_from_the_layouts_corner_and_kept_inside_it() {
-        let outputs = [(rect(-1920, 0, 1920, 1080), (1920, 1080)), (rect(0, 0, 1920, 1080), (1920, 1080))];
+        let outputs = [
+            output(rect(-1920, 0, 1920, 1080), (1920, 1080), Transform::Normal),
+            output(rect(0, 0, 1920, 1080), (1920, 1080), Transform::Normal),
+        ];
         assert_eq!(layout_point(-1000, 100, &outputs), Some((920, 100, 3840, 1080)));
         assert_eq!(layout_point(5000, -50, &outputs), Some((3839, 0, 3840, 1080)));
     }
@@ -166,6 +176,6 @@ mod tests {
     #[test]
     fn no_outputs_is_no_point() {
         assert_eq!(layout_point(0, 0, &[]), None);
-        assert_eq!(layout_point(0, 0, &[(rect(0, 0, 0, 0), (0, 0))]), None);
+        assert_eq!(layout_point(0, 0, &[output(rect(0, 0, 0, 0), (0, 0), Transform::Normal)]), None);
     }
 }

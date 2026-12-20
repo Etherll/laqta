@@ -3,24 +3,18 @@ use std::sync::Arc;
 use laqta_domain::{Bitmap, Frame, PhysRect, PixelFormat};
 use laqta_ports::PortError;
 use libwayshot::WayshotConnection;
+use wayland_client::protocol::wl_output::Transform;
 
-use super::layout::{OutputLayout, max_scale, monitor_of, output_scale};
+use super::layout::{OutputLayout, placed};
 
 fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("wayshot: {e}"))
 }
 
-/// The outputs' logical layout and scale, read fresh from the compositor. An output's scale is its mode
-/// over its logical size (see output_scale).
+/// The outputs' logical layout and pixel modes, read fresh from the compositor (see to_layout).
 pub fn layout() -> Result<Vec<OutputLayout>, PortError> {
     let conn = WayshotConnection::new().map_err(fail)?;
     Ok(conn.get_all_outputs().iter().map(to_layout).collect())
-}
-
-/// Each output's logical rect and mode in pixels; empty when they cannot be read.
-pub(crate) fn outputs() -> Vec<(PhysRect, (u32, u32))> {
-    let Ok(conn) = WayshotConnection::new() else { return Vec::new() };
-    conn.get_all_outputs().iter().map(|o| (to_layout(o).logical, (o.physical_size.width, o.physical_size.height))).collect()
 }
 
 /// Starts reading the outputs' layout on the blocking pool. A capture starts it first and awaits it
@@ -31,8 +25,8 @@ pub fn layout_soon() -> blocking::Task<Vec<OutputLayout>> {
     blocking::unblock(|| layout().unwrap_or_default())
 }
 
-/// Whether a `w` x `h` picture is the layout's union at one uniform factor, which is what
-/// `capture_portal::split` assumes. Rounded logical sizes leave a little slack.
+/// Whether a w x h picture is the layout's union at one uniform factor, which is what
+/// capture_portal::split assumes. Rounded logical sizes leave a little slack.
 pub(crate) fn fits(w: u32, h: u32, layout: &[OutputLayout]) -> bool {
     let Some(union) = layout.iter().map(|o| o.logical).reduce(PhysRect::union) else { return false };
     if w == 0 || h == 0 || union.width == 0 || union.height == 0 {
@@ -42,15 +36,26 @@ pub(crate) fn fits(w: u32, h: u32, layout: &[OutputLayout]) -> bool {
     (fx - fy).abs() <= 0.02 * fx.max(fy)
 }
 
+/// An output as the layout sees it. The mode is listed unrotated, so a turned output swaps its sides;
+/// an output with no mode takes its logical size at scale 1.
 fn to_layout(o: &libwayshot::output::OutputInfo) -> OutputLayout {
     let r = o.logical_region.inner;
     let logical = PhysRect { x: r.position.x, y: r.position.y, width: r.size.width, height: r.size.height };
-    let mode = (o.physical_size.width, o.physical_size.height);
-    OutputLayout { name: o.name.clone(), description: o.description.clone(), logical, scale: output_scale(mode, logical) }
+    let turned = matches!(o.transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270);
+    let (w, h) = (o.physical_size.width, o.physical_size.height);
+    let mode = if turned { (h, w) } else { (w, h) };
+    let (pixels, scale) = if mode.0 == 0 || mode.1 == 0 {
+        ((logical.width, logical.height), 1.0)
+    } else if logical.width == 0 {
+        (mode, 1.0)
+    } else {
+        (mode, mode.0 as f32 / logical.width as f32)
+    };
+    OutputLayout { name: o.name.clone(), description: o.description.clone(), logical, pixels, scale, transform: o.transform }
 }
 
-/// Captures every output into physical virtual-desktop space. The space uses the largest output scale,
-/// so each output is resized to its logical rect at that scale; a lower-scale output is upscaled.
+/// Captures every output, each at its own pixel size: a frame is the size of its monitor's pixel rect
+/// (see layout::placed). A screenshot of another size is resampled to it.
 pub fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
     let started = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -73,34 +78,50 @@ pub fn capture_all(cursor: bool) -> Result<Vec<Frame>, PortError> {
         layouts.push(layout);
         images.push(img);
     }
-    let s_max = max_scale(&layouts);
+    let placements = placed(&layouts);
     let mut frames = Vec::with_capacity(layouts.len());
-    for (layout, img) in layouts.iter().zip(images) {
-        let monitor = monitor_of(layout, s_max);
+    for ((layout, img), (monitor, _room)) in layouts.iter().zip(images).zip(placements) {
         let rect = monitor.rect;
         let (w, h) = (img.width(), img.height());
         let raw = img.into_raw();
-        let rgba = if (w, h) == (rect.width, rect.height) { raw } else { scale_nearest(&raw, w, h, rect.width, rect.height) };
+        let rgba = if (w, h) == (rect.width, rect.height) { raw } else { resample(&raw, w, h, rect.width, rect.height) };
         let image = Bitmap::new(rect.width, rect.height, PixelFormat::Rgba8, Arc::from(rgba)).map_err(fail)?;
-        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?rect, logical = ?layout.logical, scale = s_max, primary = monitor.primary, "wayshot monitor");
+        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?rect, logical = ?layout.logical, scale = monitor.scale, primary = monitor.primary, "wayshot monitor");
         frames.push(Frame { monitor, image });
     }
     tracing::debug!(target: "laqta::perf", ms = ms(started), "wayshot capture_all");
     Ok(frames)
 }
 
-/// Nearest-neighbour resize of tightly packed RGBA8 pixels from `w` x `h` to `new_w` x `new_h`.
-pub(crate) fn scale_nearest(rgba: &[u8], w: u32, h: u32, new_w: u32, new_h: u32) -> Vec<u8> {
+/// Resizes tightly packed 4-byte pixels from w x h to new_w x new_h. Each new pixel is the mean of the
+/// source pixels it covers, channel by channel and rounded; a new pixel always covers at least one, so
+/// an enlargement repeats the nearest pixels.
+pub(crate) fn resample(rgba: &[u8], w: u32, h: u32, new_w: u32, new_h: u32) -> Vec<u8> {
     let (w, h, new_w, new_h) = (w as usize, h as usize, new_w as usize, new_h as usize);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || new_w == 0 || new_h == 0 {
         return vec![0; new_w * new_h * 4];
     }
+    // The source span covered by new index n, on an axis of src pixels resampled to dst.
+    let span = |n: usize, src: usize, dst: usize| {
+        let start = n * src / dst;
+        (start, ((n + 1) * src / dst).max(start + 1))
+    };
     let mut out = Vec::with_capacity(new_w * new_h * 4);
-    for y in 0..new_h {
-        let row = (y * h / new_h) * w;
-        for x in 0..new_w {
-            let i = (row + x * w / new_w) * 4;
-            out.extend_from_slice(&rgba[i..i + 4]);
+    for ny in 0..new_h {
+        let (y0, y1) = span(ny, h, new_h);
+        for nx in 0..new_w {
+            let (x0, x1) = span(nx, w, new_w);
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    for (total, channel) in sum.iter_mut().zip(&rgba[i..i + 4]) {
+                        *total += u32::from(*channel);
+                    }
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            out.extend(sum.iter().map(|total| ((total + count / 2) / count) as u8));
         }
     }
     out
@@ -111,7 +132,14 @@ mod tests {
     use super::*;
 
     fn output(x: i32, width: u32, height: u32) -> OutputLayout {
-        OutputLayout { name: String::new(), description: String::new(), logical: PhysRect { x, y: 0, width, height }, scale: 1.0 }
+        OutputLayout {
+            name: String::new(),
+            description: String::new(),
+            logical: PhysRect { x, y: 0, width, height },
+            pixels: (width, height),
+            scale: 1.0,
+            transform: Transform::Normal,
+        }
     }
 
     #[test]
@@ -133,24 +161,33 @@ mod tests {
     }
 
     #[test]
-    fn scale_nearest_upscales_by_integer_factor() {
+    fn resample_repeats_pixels_when_it_enlarges() {
         let px = [1, 2, 3, 255, 4, 5, 6, 255];
-        // 2x1 → 4x1: each pixel doubled.
-        assert_eq!(scale_nearest(&px, 2, 1, 4, 1), [1, 2, 3, 255, 1, 2, 3, 255, 4, 5, 6, 255, 4, 5, 6, 255]);
+        // 2x1 to 4x1: each pixel doubled.
+        assert_eq!(resample(&px, 2, 1, 4, 1), [1, 2, 3, 255, 1, 2, 3, 255, 4, 5, 6, 255, 4, 5, 6, 255]);
     }
 
     #[test]
-    fn scale_nearest_handles_non_integer_ratio() {
+    fn resample_handles_a_non_integer_ratio() {
         let px = [1, 1, 1, 255, 2, 2, 2, 255];
-        // 2x1 → 3x1: source columns 0, 0, 1.
-        assert_eq!(scale_nearest(&px, 2, 1, 3, 1), [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255]);
-        // 1x2 → 1x3: source rows 0, 0, 1.
-        assert_eq!(scale_nearest(&px, 1, 2, 1, 3), [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255]);
+        // 2x1 to 3x1: source columns 0, 0, 1.
+        assert_eq!(resample(&px, 2, 1, 3, 1), [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255]);
+        // 1x2 to 1x3: source rows 0, 0, 1.
+        assert_eq!(resample(&px, 1, 2, 1, 3), [1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255]);
     }
 
     #[test]
-    fn scale_nearest_identity() {
+    fn resample_averages_the_pixels_a_new_pixel_covers() {
+        // 3x1 to 2x1: the first new pixel covers source 0, the second covers 1 and 2.
+        let px = [10, 10, 10, 255, 20, 20, 20, 255, 40, 40, 40, 255];
+        assert_eq!(resample(&px, 3, 1, 2, 1), [10, 10, 10, 255, 30, 30, 30, 255]);
+        // 2x1 to 1x1: 1 and 2 average to 2, halves rounding up.
+        assert_eq!(resample(&[1, 0, 0, 255, 2, 0, 0, 255], 2, 1, 1, 1), [2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn resample_identity() {
         let px = [9, 8, 7, 255, 6, 5, 4, 255, 3, 2, 1, 255, 0, 0, 0, 0];
-        assert_eq!(scale_nearest(&px, 2, 2, 2, 2), px);
+        assert_eq!(resample(&px, 2, 2, 2, 2), px);
     }
 }

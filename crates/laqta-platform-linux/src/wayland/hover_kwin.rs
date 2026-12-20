@@ -14,7 +14,8 @@ use laqta_domain::PhysRect;
 use laqta_domain::region::{HoverTarget, TargetKind};
 use laqta_ports::{BoxFuture, HoverSource, PortError};
 
-use super::layout::to_physical;
+use super::capture_wayshot;
+use super::layout::{OutputLayout, to_pixels};
 
 /// How long one query may take, script load to callback.
 const BUDGET: Duration = Duration::from_secs(2);
@@ -24,14 +25,13 @@ const CALLBACK_IFACE: &str = "org.laqta.KWin";
 const CALLBACK_MEMBER: &str = "windows";
 
 /// Lists the visible windows front to back as tab-separated lines (`W`, x, y, width, height,
-/// active, class, title) after an `S` line with the largest screen scale.
+/// active, class, title) for each window.
 const SCRIPT: &str = r#"(function () {
   const clean = (s) => String(s || "").replace(/[\t\r\n]/g, " ");
   const shown = (w) => !w.minimized && (w.normalWindow || w.dialog)
     && (w.onAllDesktops || w.desktops.indexOf(workspace.currentDesktop) >= 0);
   const active = workspace.activeWindow;
-  const scales = workspace.screens.map((s) => s.devicePixelRatio).filter((s) => s > 0);
-  const lines = ["S\t" + (scales.length ? Math.max.apply(null, scales) : 1)];
+  const lines = [];
   workspace.stackingOrder.filter(shown).reverse().forEach((w) => {
     const g = w.frameGeometry;
     lines.push(["W", Math.round(g.x), Math.round(g.y), Math.round(g.width), Math.round(g.height),
@@ -46,11 +46,19 @@ pub struct KwinHover;
 
 impl HoverSource for KwinHover {
     fn targets(&self) -> BoxFuture<'_, Result<Vec<HoverTarget>, PortError>> {
-        Box::pin(async { Ok(parse(&query().await?).into_iter().map(|(target, _)| target).collect()) })
+        Box::pin(async { Ok(windows().await?.into_iter().map(|(target, _)| target).collect()) })
     }
     fn active_window(&self) -> BoxFuture<'_, Result<Option<HoverTarget>, PortError>> {
-        Box::pin(async { Ok(parse(&query().await?).into_iter().find_map(|(target, active)| active.then_some(target))) })
+        Box::pin(async { Ok(windows().await?.into_iter().find_map(|(target, active)| active.then_some(target))) })
     }
+}
+
+/// The windows KWin lists, front to back, in physical pixels (see `parse`). The outputs' layout is read
+/// while KWin answers, so the wait for the script hides the wayshot round trip.
+async fn windows() -> Result<Vec<(HoverTarget, bool)>, PortError> {
+    let layout = capture_wayshot::layout_soon();
+    let text = query().await?;
+    Ok(parse(&text, &layout.await))
 }
 
 /// Whether this session is KDE Plasma, so KWin is the window source.
@@ -136,35 +144,44 @@ pub(super) fn script_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
-/// The script's lines as targets in physical pixels, front to back, each with whether it is active.
-fn parse(text: &str) -> Vec<(HoverTarget, bool)> {
-    let mut scale = 1.0f32;
+/// The script's `W` lines as targets in physical pixels, front to back, each with whether it is active.
+fn parse(text: &str, layout: &[OutputLayout]) -> Vec<(HoverTarget, bool)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        match fields.as_slice() {
-            ["S", s] => scale = s.parse().ok().filter(|s: &f32| s.is_finite() && *s > 0.0).unwrap_or(1.0),
-            ["W", x, y, w, h, active, class, title] => {
-                let (Ok(x), Ok(y), Ok(width), Ok(height)) = (x.parse(), y.parse(), w.parse(), h.parse()) else { continue };
-                if width == 0 || height == 0 {
-                    continue;
-                }
-                let rect = PhysRect { x, y, width, height };
-                out.push((rect, *active == "1", (*class).to_owned(), (*title).to_owned()));
+        if let ["W", x, y, w, h, active, class, title] = fields.as_slice() {
+            let (Ok(x), Ok(y), Ok(width), Ok(height)) = (x.parse(), y.parse(), w.parse(), h.parse()) else { continue };
+            if width == 0 || height == 0 {
+                continue;
             }
-            _ => {}
+            let rect = PhysRect { x, y, width, height };
+            out.push((rect, *active == "1", (*class).to_owned(), (*title).to_owned()));
         }
     }
     out.into_iter()
         .map(|(rect, active, process, title)| {
-            (HoverTarget { handle: 0, rect: to_physical(rect, scale), title, process, kind: TargetKind::Window }, active)
+            (HoverTarget { handle: 0, rect: to_pixels(rect, layout), title, process, kind: TargetKind::Window }, active)
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use wayland_client::protocol::wl_output::Transform;
+
     use super::*;
+
+    /// One output at the origin: 2048x1120 logical, 2560x1400 pixels at 1.25.
+    fn one_output() -> Vec<OutputLayout> {
+        vec![OutputLayout {
+            name: "DP-1".into(),
+            description: String::new(),
+            logical: PhysRect { x: 0, y: 0, width: 2048, height: 1120 },
+            pixels: (2560, 1400),
+            scale: 1.25,
+            transform: Transform::Normal,
+        }]
+    }
 
     #[test]
     fn kde_is_found_in_the_desktop_list() {
@@ -176,8 +193,8 @@ mod tests {
 
     #[test]
     fn lines_become_physical_targets_front_to_back() {
-        let text = "S\t1.25\nW\t0\t0\t2048\t1120\t1\torg.gnome.TextEditor\tNotes\nW\t100\t40\t800\t600\t0\tkitty\tshell\nW\t1\t2\t0\t5\t0\tx\tempty";
-        let found = parse(text);
+        let text = "W\t0\t0\t2048\t1120\t1\torg.gnome.TextEditor\tNotes\nW\t100\t40\t800\t600\t0\tkitty\tshell\nW\t1\t2\t0\t5\t0\tx\tempty";
+        let found = parse(text, &one_output());
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].0.rect, PhysRect { x: 0, y: 0, width: 2560, height: 1400 });
         assert!(found[0].1);
@@ -187,8 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_scale_or_line_is_ignored() {
-        let found = parse("S\tNaN\nW\t1\t2\t3\nW\t-10\t5\t20\t30\t0\t\t");
+    fn a_bad_line_is_ignored() {
+        let found = parse("S\tNaN\nW\t1\t2\t3\nW\t-10\t5\t20\t30\t0\t\t", &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.rect, PhysRect { x: -10, y: 5, width: 20, height: 30 });
     }
@@ -207,7 +224,7 @@ mod tests {
             return;
         }
         let text = future::block_on(query()).expect("KWin answers");
-        let found = parse(&text);
+        let found = parse(&text, &capture_wayshot::layout().unwrap_or_default());
         assert!(!found.is_empty(), "{text}");
         eprintln!("{found:#?}");
     }

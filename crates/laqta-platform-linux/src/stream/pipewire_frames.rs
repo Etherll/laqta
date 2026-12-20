@@ -21,14 +21,16 @@ use pipewire::context::ContextRc;
 use pipewire::main_loop::{MainLoopRc, MainLoopWeak};
 use pipewire::properties::properties;
 use pipewire::spa::buffer::ChunkFlags;
+use pipewire::spa::buffer::meta::Metadata;
 use pipewire::spa::param::ParamType;
 use pipewire::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pipewire::spa::param::format_utils;
 use pipewire::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pipewire::spa::pod::serialize::PodSerializer;
-use pipewire::spa::pod::{Pod, Value};
-use pipewire::spa::utils::{Direction, SpaTypes};
+use pipewire::spa::pod::{Object, Pod, Property, Value};
+use pipewire::spa::utils::{Direction, Id, SpaTypes};
 use pipewire::stream::{StreamFlags, StreamRc, StreamState};
+use wayland_client::protocol::wl_output::Transform;
 
 use super::screencast::Cast;
 
@@ -72,15 +74,11 @@ impl From<StartError> for PortError {
 
 impl PipeWireFrames {
     /// Connects to the node of `cast` and starts pumping frames. `area` has even dimensions and is
-    /// in physical pixels. The stream's position (zero when the portal gives none) is subtracted from
-    /// it to find the crop. When the portal did give a position, `start` waits for the stream's size
-    /// and fails with `StartError::AreaOffStream` if the crop does not lie inside the stream.
-    pub fn start(cast: Cast, area: PhysRect, fps: u32) -> Result<Self, StartError> {
-        let (ox, oy) = cast.position.unwrap_or((0, 0));
-        let crop =
-            Crop { x: i64::from(area.x) - i64::from(ox), y: i64::from(area.y) - i64::from(oy), width: area.width, height: area.height };
-        let check_area = cast.position.is_some();
-        let placement = Placement { area, position: cast.position, logical_width: cast.size.map(|(w, _)| w) };
+    /// in physical pixels, and `monitor` is the one that holds it, when the monitors could be listed.
+    /// When the portal gave the stream's position, `start` waits for the stream's size and fails with
+    /// `StartError::AreaOffStream` if the stream shows another monitor or does not hold the area.
+    pub fn start(cast: Cast, area: PhysRect, monitor: Option<Shown>, fps: u32) -> Result<Self, StartError> {
+        let placement = Placement { area, monitor, position: cast.position, logical_width: cast.size.map(|(w, _)| w) };
         let Cast { session, node_id, fd, .. } = cast;
         let shared = Arc::new(Shared::default());
         let (quit_tx, quit_rx) = pipewire::channel::channel();
@@ -95,7 +93,7 @@ impl PipeWireFrames {
             session: Some(session.into_inner()),
             last: None,
         };
-        let job = Job { crop, placement, fps, check_area };
+        let job = Job { placement, fps };
         let thread = thread::Builder::new()
             .name("laqta-pipewire".into())
             .spawn({
@@ -243,11 +241,17 @@ fn poisoned() -> PortError {
 
 /// What the PipeWire thread needs besides the socket and the node.
 struct Job {
-    crop: Crop,
     placement: Placement,
     fps: u32,
-    /// Whether to fail when the crop is not inside the stream (the portal gave a position).
-    check_area: bool,
+}
+
+/// The monitor a stream should show: its pixels on the desktop, its logical position, and how the
+/// compositor turns the picture for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub rect: PhysRect,
+    pub logical: (i32, i32),
+    pub transform: Transform,
 }
 
 /// Where the recording area sits on the stream, to place the crop once the stream's pixel size is
@@ -256,26 +260,74 @@ struct Job {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placement {
     pub area: PhysRect,
+    pub monitor: Option<Shown>,
     pub position: Option<(i32, i32)>,
     pub logical_width: Option<i32>,
 }
 
 impl Placement {
-    /// The crop for a stream `pixel_width` wide: the area minus the stream's origin in pixels.
-    pub(crate) fn crop(&self, pixel_width: u32) -> Crop {
-        let (ox, oy) = self.position.unwrap_or((0, 0));
-        let scale = match self.logical_width {
-            Some(w) if w > 0 && pixel_width > 0 => f64::from(pixel_width) / f64::from(w),
-            _ => 1.0,
+    /// The area on the picture of a stream that is `stream` pixels as shown (after any turn). With a
+    /// known monitor the area is measured from that monitor's corner, in that monitor's pixels, whatever
+    /// the stream's own size is. Without one the stream's position and width stand in for it.
+    pub(crate) fn shot(&self, stream: (u32, u32)) -> Shot {
+        let (origin, monitor) = match self.monitor {
+            Some(m) => ((i64::from(m.rect.x), i64::from(m.rect.y)), (m.rect.width, m.rect.height)),
+            None => {
+                let (ox, oy) = self.position.unwrap_or((0, 0));
+                let scale = match self.logical_width {
+                    Some(w) if w > 0 && stream.0 > 0 => f64::from(stream.0) / f64::from(w),
+                    _ => 1.0,
+                };
+                let origin = |v: i32| (f64::from(v) * scale).round() as i64;
+                ((origin(ox), origin(oy)), stream)
+            }
         };
-        let origin = |v: i32| (f64::from(v) * scale).round() as i64;
-        Crop {
-            x: i64::from(self.area.x) - origin(ox),
-            y: i64::from(self.area.y) - origin(oy),
+        let crop = Crop {
+            x: i64::from(self.area.x) - origin.0,
+            y: i64::from(self.area.y) - origin.1,
             width: self.area.width,
             height: self.area.height,
-        }
+        };
+        Shot { crop, monitor }
     }
+
+    /// Whether the stream, `stream` pixels as shown, holds the area: `Err` with the message for the user
+    /// when it shows another monitor or the area reaches past it. A portal that gives no position leaves
+    /// nothing to check.
+    fn check(&self, stream: (u32, u32)) -> Result<(), String> {
+        let Some(position) = self.position else { return Ok(()) };
+        let elsewhere = |m: Shown| m.logical.0.abs_diff(position.0) > 1 || m.logical.1.abs_diff(position.1) > 1;
+        if self.monitor.is_some_and(elsewhere) {
+            return Err(off_stream(stream));
+        }
+        let shot = self.shot(stream);
+        check_area(shot.crop, shot.monitor).map_err(|()| off_stream(stream))
+    }
+
+    /// How to turn the stream's buffers, `size` pixels each: what the buffer says about itself. One that
+    /// says nothing is turned as the monitor is when its sides are the monitor's the other way round.
+    fn transform(&self, said: Option<Transform>, size: (u32, u32)) -> Transform {
+        let swapped = |m: &Shown| size != (m.rect.width, m.rect.height) && quarter(m.transform);
+        said.or_else(|| self.monitor.filter(swapped).map(|m| m.transform)).unwrap_or(Transform::Normal)
+    }
+}
+
+/// The part of a monitor that is recorded: the area in the monitor's own pixels, and the monitor's size.
+/// A stream of another size shows the same picture, scaled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shot {
+    pub crop: Crop,
+    pub monitor: (u32, u32),
+}
+
+/// Whether a transform swaps width and height.
+fn quarter(transform: Transform) -> bool {
+    matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270)
+}
+
+/// A buffer's size as it is shown after `transform`.
+fn as_shown((width, height): (u32, u32), transform: Transform) -> (u32, u32) {
+    if quarter(transform) { (height, width) } else { (width, height) }
 }
 
 /// The rectangle to keep, in source pixels. `x` and `y` may lie outside the frame, and the pixels
@@ -368,6 +420,63 @@ pub(crate) fn crop_bgra(src: &Source<'_>, crop: Crop) -> Arc<[u8]> {
     out
 }
 
+/// As `crop_bgra`, for a stream that is turned or has another size than its monitor: each pixel of the area is
+/// the source pixel shown at that place, the nearest one where the sizes differ.
+fn sample_bgra(src: &Source<'_>, shot: Shot, transform: Transform) -> Arc<[u8]> {
+    let (width, height) = (shot.crop.width as usize, shot.crop.height as usize);
+    let mut out: Arc<[u8]> = std::iter::repeat_n(0u8, width * height * 4).collect();
+    let Some(pixels) = Arc::get_mut(&mut out) else { return out };
+    let shown = as_shown((src.width, src.height), transform);
+    // A shown column reads one source column, or one source row when the picture is turned by a quarter. So
+    // a pixel's place in the buffer is the sum of one offset for its column and one for its row.
+    let (w, h) = (src.width as usize, src.height as usize);
+    let (step, stride) = (src.order.bytes, src.stride);
+    let column = |x: usize| match transform {
+        Transform::_90 => (h - 1 - x) * stride,
+        Transform::_180 | Transform::Flipped => (w - 1 - x) * step,
+        Transform::_270 | Transform::Flipped90 => x * stride,
+        Transform::Flipped270 => (h - 1 - x) * stride,
+        _ => x * step,
+    };
+    let row = |y: usize| match transform {
+        Transform::_90 | Transform::Flipped90 => y * step,
+        Transform::_180 | Transform::Flipped180 => (h - 1 - y) * stride,
+        Transform::_270 | Transform::Flipped270 => (w - 1 - y) * step,
+        _ => y * stride,
+    };
+    let columns: Vec<Option<usize>> =
+        (0..width).map(|x| shown_index(shot.crop.x + x as i64, shot.monitor.0, shown.0).map(column)).collect();
+    let Channels { blue, green, red, .. } = src.order;
+    if width > 0 {
+        for (y, line) in pixels.chunks_exact_mut(width * 4).enumerate() {
+            let Some(row) = shown_index(shot.crop.y + y as i64, shot.monitor.1, shown.1).map(row) else { continue };
+            for (dst, column) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                let Some(px) = column.and_then(|column| src.bytes.get(row + column..row + column + step)) else { continue };
+                if let (Some(&b), Some(&g), Some(&r)) = (px.get(blue), px.get(green), px.get(red)) {
+                    *dst = [b, g, r, 0];
+                }
+            }
+        }
+    }
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    out
+}
+
+/// The pixel of a side `shown` pixels long that shows pixel `at` of the monitor's side, `monitor` long.
+fn shown_index(at: i64, monitor: u32, shown: u32) -> Option<usize> {
+    if !(0..i64::from(monitor)).contains(&at) || shown == 0 {
+        return None;
+    }
+    if monitor == shown {
+        return usize::try_from(at).ok();
+    }
+    // The middle of the monitor's pixel, on the shown side.
+    let index = (2 * at + 1) * i64::from(shown) / (2 * i64::from(monitor));
+    usize::try_from(index.min(i64::from(shown) - 1)).ok()
+}
+
 /// The destination columns (`0..len`) whose source column `origin + column` lies in `0..limit`.
 fn visible(origin: i64, len: usize, limit: u32) -> std::ops::Range<usize> {
     let len = i64::try_from(len).unwrap_or(i64::MAX);
@@ -396,11 +505,13 @@ struct BufferInfo {
     size: usize,
     stride: i32,
     corrupted: bool,
+    /// How the picture in the buffer is turned, when the buffer says so.
+    transform: Option<Transform>,
 }
 
-/// The crop of one buffer, or `None` when the buffer should not become a frame: the producer flagged
+/// The recorded part of one buffer, or `None` when the buffer should not become a frame: the producer flagged
 /// it corrupted, it does not fit the negotiated format, or it holds fewer bytes than the frame needs.
-fn crop_buffer(format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
+fn crop_buffer(format: Negotiated, placement: &Placement, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
     if buffer.corrupted {
         return None;
     }
@@ -422,30 +533,35 @@ fn crop_buffer(format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo
     }
     let bytes = mapped.get(buffer.offset..buffer.offset.checked_add(buffer.size)?)?;
     let src = Source { bytes, stride, width: format.width, height: format.height, order: format.order };
-    Some(crop_bgra(&src, crop))
+    let transform = placement.transform(buffer.transform, (format.width, format.height));
+    let shown = as_shown((format.width, format.height), transform);
+    let shot = placement.shot(shown);
+    if transform == Transform::Normal && shot.monitor == shown {
+        return Some(crop_bgra(&src, shot.crop));
+    }
+    Some(sample_bgra(&src, shot, transform))
 }
 
-/// Whether `crop` lies inside a stream of `stream` pixels, as `Err` with the message for the user
-/// when it does not. The crop is in the stream's own pixel space.
-fn check_area(crop: Crop, stream: (u32, u32)) -> Result<(), String> {
+/// Whether `crop` lies inside a monitor of `size` pixels.
+fn check_area(crop: Crop, size: (u32, u32)) -> Result<(), ()> {
     let right = crop.x + i64::from(crop.width);
     let bottom = crop.y + i64::from(crop.height);
-    if crop.x >= 0 && crop.y >= 0 && right <= i64::from(stream.0) && bottom <= i64::from(stream.1) {
-        return Ok(());
-    }
-    Err(format!(
+    if crop.x >= 0 && crop.y >= 0 && right <= i64::from(size.0) && bottom <= i64::from(size.1) { Ok(()) } else { Err(()) }
+}
+
+/// What the user is told when the stream, `stream` pixels large, does not show the area.
+fn off_stream(stream: (u32, u32)) -> String {
+    format!(
         "the area is not on the shared screen ({}x{}); record an area on that screen, or pick the screen the area is on when asked what to share",
         stream.0, stream.1
-    ))
+    )
 }
 
 /// The data the stream listener carries on the PipeWire thread.
 struct Frames {
     shared: Arc<Shared>,
     mainloop: MainLoopWeak,
-    crop: Crop,
     placement: Placement,
-    check_area: bool,
     format: Option<Negotiated>,
     /// Answers `start` once the stream has a usable format, or has failed before it got one.
     ready: Option<mpsc::Sender<Result<(), StartError>>>,
@@ -495,11 +611,11 @@ impl Frames {
         };
         let size = info.size();
         self.format = Some(Negotiated { order, width: size.width, height: size.height });
-        self.crop = self.placement.crop(size.width);
-        // The first format is the stream's size. Later ones (a mode change) only update the crop.
+        // The first format is the stream's size. Later ones (a mode change) only change the crop.
         if self.ready.is_some() {
-            let area = if self.check_area { check_area(self.crop, (size.width, size.height)) } else { Ok(()) };
-            match area {
+            // No buffer has come yet to say how it is turned, so the monitor's own turn is assumed.
+            let size = (size.width, size.height);
+            match self.placement.check(as_shown(size, self.placement.transform(None, size))) {
                 Ok(()) => self.settle(Ok(())),
                 Err(message) => {
                     self.settle(Err(StartError::AreaOffStream(message.clone())));
@@ -512,7 +628,7 @@ impl Frames {
 
     /// The crop of one buffer, or `None` when the buffer does not become a frame.
     fn frame(&self, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
-        crop_buffer(self.format?, self.crop, mapped, buffer)
+        crop_buffer(self.format?, &self.placement, mapped, buffer)
     }
 }
 
@@ -561,13 +677,15 @@ fn run(
             }
         }
     });
+    let meta = match meta_pod() {
+        Ok(bytes) => bytes,
+        Err(e) => return fail(&ready, format!("PipeWire metadata: {e}")),
+    };
     let _listener = match stream
         .add_local_listener_with_user_data(Frames {
             shared: Arc::clone(&shared),
             mainloop: mainloop.downgrade(),
-            crop: job.crop,
             placement: job.placement,
-            check_area: job.check_area,
             format: None,
             ready: Some(ready.clone()),
         })
@@ -579,9 +697,20 @@ fn run(
                 _ => {}
             }
         })
-        .param_changed(|_, frames, id, param| frames.negotiate(id, param))
+        .param_changed(move |stream, frames, id, param| {
+            frames.negotiate(id, param);
+            // Asked for with every format: the buffers made for it then say how their picture is turned.
+            if id == ParamType::Format.as_raw()
+                && param.is_some()
+                && let Some(meta) = Pod::from_bytes(&meta)
+                && let Err(e) = stream.update_params(&mut [meta])
+            {
+                tracing::debug!(error = %e, "the screen stream takes no buffer metadata");
+            }
+        })
         .process(|stream, frames| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let transform = buffer.find_meta::<VideoTransform>().and_then(|meta| Transform::try_from(meta.0).ok());
             let Some(data) = buffer.datas_mut().first_mut() else { return };
             // `chunk()` asserts that the pointer is set, and a panic here would abort the process.
             if data.as_raw().chunk.is_null() {
@@ -594,6 +723,7 @@ fn run(
                     size: chunk.size() as usize,
                     stride: chunk.stride(),
                     corrupted: chunk.flags().contains(ChunkFlags::CORRUPTED),
+                    transform,
                 }
             };
             let Some(mapped) = data.data() else { return };
@@ -630,6 +760,29 @@ fn run(
 
 fn fail(ready: &mpsc::Sender<Result<(), StartError>>, message: String) {
     let _ = ready.send(Err(StartError::Other(PortError::Failed(message))));
+}
+
+/// The turn of a buffer's picture (`SPA_META_VideoTransform`). Its values are those of `wl_output`'s transform.
+#[repr(transparent)]
+struct VideoTransform(u32);
+
+impl Metadata for VideoTransform {
+    // Written out: PipeWire older than 0.3.62 has no name for it, and never sends it.
+    const META_TYPE: u32 = 8;
+}
+
+/// The `Meta` pod that asks for `VideoTransform` on each buffer.
+fn meta_pod() -> Result<Vec<u8>, String> {
+    let size = i32::try_from(std::mem::size_of::<VideoTransform>()).unwrap_or(4);
+    let object = Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        // SPA_PARAM_META_type and SPA_PARAM_META_size.
+        properties: vec![Property::new(1, Value::Id(Id(VideoTransform::META_TYPE))), Property::new(2, Value::Int(size))],
+    };
+    PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .map(|(cursor, _)| cursor.into_inner())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// The `EnumFormat` pod the stream asks for: raw video in any 8-bit RGB layout `Channels` reads, at
@@ -711,10 +864,99 @@ mod tests {
     fn the_crop_scales_the_logical_stream_origin_to_pixels() {
         // A 125% monitor right of a 2048-wide one: logical origin 2048, 2560 pixels into the desktop.
         let area = PhysRect { x: 2660, y: 50, width: 640, height: 400 };
-        let placement = Placement { area, position: Some((2048, 0)), logical_width: Some(2048) };
-        assert_eq!(placement.crop(2560), Crop { x: 100, y: 50, width: 640, height: 400 });
-        let unscaled = Placement { area, position: Some((2048, 0)), logical_width: None };
-        assert_eq!(unscaled.crop(2560).x, 612);
+        let placement = Placement { area, monitor: None, position: Some((2048, 0)), logical_width: Some(2048) };
+        let crop = Crop { x: 100, y: 50, width: 640, height: 400 };
+        assert_eq!(placement.shot((2560, 1440)), Shot { crop, monitor: (2560, 1440) });
+        let unscaled = Placement { logical_width: None, ..placement };
+        assert_eq!(unscaled.shot((2560, 1440)).crop.x, 612);
+    }
+
+    /// A monitor whose corner is at 3840,0 on the desktop and at 1920,0 in the logical layout.
+    fn monitor(width: u32, height: u32, transform: Transform) -> Shown {
+        Shown { rect: PhysRect { x: 3840, y: 0, width, height }, logical: (1920, 0), transform }
+    }
+
+    fn on(monitor: Shown, x: i32, y: i32, width: u32, height: u32) -> Placement {
+        let area = PhysRect { x: monitor.rect.x + x, y: monitor.rect.y + y, width, height };
+        Placement { area, monitor: Some(monitor), position: Some(monitor.logical), logical_width: Some(1920) }
+    }
+
+    #[test]
+    fn the_area_is_measured_from_its_monitor_whatever_the_streams_size() {
+        // The largest scale puts this monitor at 3840, twice its logical place, so the stream's own scale says nothing.
+        let placement = on(monitor(1920, 1080, Transform::Normal), 100, 50, 640, 400);
+        let shot = Shot { crop: Crop { x: 100, y: 50, width: 640, height: 400 }, monitor: (1920, 1080) };
+        assert_eq!(placement.shot((1920, 1080)), shot);
+        assert_eq!(placement.shot((960, 540)), shot);
+        assert!(placement.check((1920, 1080)).is_ok() && placement.check((960, 540)).is_ok());
+    }
+
+    #[test]
+    fn a_stream_of_another_monitor_is_refused() {
+        let placement = on(monitor(1920, 1080, Transform::Normal), 100, 50, 640, 400);
+        let other = Placement { position: Some((0, 0)), ..placement };
+        assert!(other.check((1920, 1080)).expect_err("the left monitor").starts_with("the area is not on the shared screen"));
+        assert!(Placement { position: None, ..placement }.check((1920, 1080)).is_ok(), "no position, nothing to check");
+        assert!(on(monitor(1920, 1080, Transform::Normal), 1800, 0, 640, 400).check((1920, 1080)).is_err(), "past its edge");
+    }
+
+    /// A 4x2 BGRx picture whose pixel (x, y) holds [x, y, 0, 0].
+    fn grid() -> Vec<u8> {
+        (0..2u8).flat_map(|y| (0..4u8).flat_map(move |x| [x, y, 0, 0])).collect()
+    }
+
+    /// The source pixel (x, y) at each place of the area, row by row.
+    fn sources(frame: &[u8]) -> Vec<(u8, u8)> {
+        frame.as_chunks::<4>().0.iter().map(|px| (px[0], px[1])).collect()
+    }
+
+    #[test]
+    fn a_stream_at_half_the_monitors_size_is_enlarged_to_the_area() {
+        let placement = on(monitor(8, 4, Transform::Normal), 2, 0, 4, 2);
+        let out = crop_buffer(negotiated(4, 2), &placement, &grid(), buffer(32)).expect("a frame");
+        assert_eq!(sources(&out), [(1, 0), (1, 0), (2, 0), (2, 0), (1, 0), (1, 0), (2, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn a_larger_stream_is_reduced_to_the_area() {
+        let placement = on(monitor(2, 1, Transform::Normal), 0, 0, 2, 1);
+        let out = crop_buffer(negotiated(4, 2), &placement, &grid(), buffer(32)).expect("a frame");
+        assert_eq!(sources(&out), [(1, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn a_turned_picture_is_shown_upright() {
+        // The same corners as wl_output's transforms: where the buffer's first pixel is shown.
+        let whole = |transform, (w, h)| {
+            let placement = on(monitor(w, h, transform), 0, 0, w, h);
+            let said = BufferInfo { transform: Some(transform), ..buffer(32) };
+            let silent = crop_buffer(negotiated(4, 2), &placement, &grid(), buffer(32)).expect("a frame");
+            let out = crop_buffer(negotiated(4, 2), &placement, &grid(), said).expect("a frame");
+            if quarter(transform) {
+                assert_eq!(out, silent, "the monitor's own turn stands in for a buffer that says nothing");
+            }
+            sources(&out)
+        };
+        assert_eq!(whole(Transform::_90, (2, 4)), [(0, 1), (0, 0), (1, 1), (1, 0), (2, 1), (2, 0), (3, 1), (3, 0)]);
+        assert_eq!(whole(Transform::_270, (2, 4)), [(3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0), (0, 1)]);
+        assert_eq!(whole(Transform::_180, (4, 2)), [(3, 1), (2, 1), (1, 1), (0, 1), (3, 0), (2, 0), (1, 0), (0, 0)]);
+        assert_eq!(whole(Transform::Flipped, (4, 2)), [(3, 0), (2, 0), (1, 0), (0, 0), (3, 1), (2, 1), (1, 1), (0, 1)]);
+        assert_eq!(whole(Transform::Flipped90, (2, 4)), [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]);
+        assert_eq!(whole(Transform::Flipped180, (4, 2)), [(0, 1), (1, 1), (2, 1), (3, 1), (0, 0), (1, 0), (2, 0), (3, 0)]);
+        assert_eq!(whole(Transform::Flipped270, (2, 4)), [(3, 1), (3, 0), (2, 1), (2, 0), (1, 1), (1, 0), (0, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn a_stream_the_compositor_turned_already_is_left_alone() {
+        // KWin sends a turned monitor's picture upright, at the monitor's size.
+        let placement = on(monitor(4, 2, Transform::_90), 1, 0, 2, 1);
+        let out = crop_buffer(negotiated(4, 2), &placement, &grid(), buffer(32)).expect("a frame");
+        assert_eq!(sources(&out), [(1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn meta_pod_serializes() {
+        assert!(Pod::from_bytes(&meta_pod().expect("the meta pod serializes")).is_some());
     }
 
     #[test]
@@ -917,10 +1159,15 @@ mod tests {
     }
 
     fn buffer(size: usize) -> BufferInfo {
-        BufferInfo { offset: 0, size, stride: 0, corrupted: false }
+        BufferInfo { offset: 0, size, stride: 0, corrupted: false, transform: None }
     }
 
-    const WHOLE: Crop = Crop { x: 0, y: 0, width: 2, height: 2 };
+    /// An area at 0,0 of a stream whose monitor is not known.
+    const fn at_origin(width: u32, height: u32) -> Placement {
+        Placement { area: PhysRect { x: 0, y: 0, width, height }, monitor: None, position: None, logical_width: None }
+    }
+
+    const WHOLE: &Placement = &at_origin(2, 2);
 
     #[test]
     fn a_corrupted_buffer_is_skipped() {
@@ -946,8 +1193,7 @@ mod tests {
     fn the_crop_of_a_buffer_reads_at_its_offset() {
         let mut bytes = vec![0xEE; 4];
         bytes.extend([1, 2, 3, 0]);
-        let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
-        let out = crop_buffer(negotiated(1, 1), crop, &bytes, BufferInfo { offset: 4, ..buffer(4) });
+        let out = crop_buffer(negotiated(1, 1), &at_origin(1, 1), &bytes, BufferInfo { offset: 4, ..buffer(4) });
         assert_eq!(out.as_deref(), Some(&[1, 2, 3, 255][..]));
     }
 
@@ -958,10 +1204,9 @@ mod tests {
     }
 
     #[test]
-    fn an_area_on_another_screen_fails_with_a_message_for_the_user() {
+    fn an_area_past_the_streams_edges_does_not_pass() {
         // A stream at (1920, 0), and an area on the monitor to its left: the crop is at x = -1920.
-        let message = check_area(Crop { x: -1920, y: 0, width: 800, height: 600 }, (1920, 1080)).expect_err("outside");
-        assert!(message.starts_with("the area is not on the shared screen"), "{message}");
+        assert!(check_area(Crop { x: -1920, y: 0, width: 800, height: 600 }, (1920, 1080)).is_err());
         // Past the right and bottom edges, and partly outside.
         assert!(check_area(Crop { x: 1920, y: 0, width: 800, height: 600 }, (1920, 1080)).is_err());
         assert!(check_area(Crop { x: 0, y: 1000, width: 800, height: 600 }, (1920, 1080)).is_err());

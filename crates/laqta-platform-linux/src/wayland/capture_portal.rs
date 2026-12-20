@@ -6,7 +6,7 @@ use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
 use laqta_ports::PortError;
 
 use super::capture_wayshot;
-use super::layout::{OutputLayout, monitor_of};
+use super::layout::{OutputLayout, placed};
 
 fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("screenshot portal: {e}"))
@@ -77,10 +77,11 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), PortError> {
     Ok((info.width, info.height, rgba))
 }
 
-/// Splits the composed image into one frame per output. The image covers the union of the
-/// logical rects at one uniform factor (image width / union width), which is every output's scale,
-/// so physical rects are the logical rects times that factor. Without a layout, one frame. The
-/// pixels stay in `format`; only whole rows are copied.
+/// Splits the composed image into one frame per output. The image covers the union of the logical rects at
+/// one uniform factor (image width / union width), so an output's part of it is its logical rect times that
+/// factor. A part within one factor of the output's pixel size is cut to that size; a part that differs more
+/// (an output at another scale) is averaged down or up to it. Without a layout, one frame. The pixels stay
+/// in `format`.
 pub(crate) fn split(w: u32, h: u32, format: PixelFormat, rgba: Vec<u8>, layout: &[OutputLayout]) -> Vec<Frame> {
     let whole = |rgba: Vec<u8>| Frame {
         monitor: Monitor {
@@ -99,39 +100,66 @@ pub(crate) fn split(w: u32, h: u32, format: PixelFormat, rgba: Vec<u8>, layout: 
     if !capture_wayshot::fits(w, h, layout) {
         tracing::warn!(w, h, ?union, "the outputs' layout does not match the picture; its frames may be cut wrongly");
     }
-    let f = w as f64 / union.width as f64;
+    let f = f64::from(w) / f64::from(union.width);
     let mut frames = Vec::new();
-    for o in layout {
-        let x0 = (((o.logical.x - union.x) as f64) * f).round() as u32;
-        let y0 = (((o.logical.y - union.y) as f64) * f).round() as u32;
-        let cw = ((o.logical.width as f64 * f).round() as u32).min(w.saturating_sub(x0));
-        let ch = ((o.logical.height as f64 * f).round() as u32).min(h.saturating_sub(y0));
+    for (o, (monitor, _room)) in layout.iter().zip(placed(layout)) {
+        let x0 = ((o.logical.x - union.x) as f64 * f).round() as u32;
+        let y0 = ((o.logical.y - union.y) as f64 * f).round() as u32;
+        if x0 >= w || y0 >= h {
+            continue;
+        }
+        let cw = ((f64::from(o.logical.width) * f).round() as u32).min(w - x0);
+        let ch = ((f64::from(o.logical.height) * f).round() as u32).min(h - y0);
         if cw == 0 || ch == 0 {
             continue;
         }
-        let (cw_px, w_px) = (cw as usize, w as usize);
-        let mut px = Vec::with_capacity(cw_px * ch as usize * 4);
-        for row in y0..y0 + ch {
-            let s = (row as usize * w_px + x0 as usize) * 4;
-            px.extend_from_slice(&rgba[s..s + cw_px * 4]);
-        }
-        let Ok(image) = Bitmap::new(cw, ch, format, Arc::from(px)) else { continue };
-        // The output gives the ID, name, position and primary flag; the picture gives the size.
-        let mut monitor = monitor_of(o, f as f32);
-        monitor.rect.width = cw;
-        monitor.rect.height = ch;
-        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?monitor.rect, logical = ?o.logical, scale = monitor.scale, primary = monitor.primary, "portal monitor");
+        let (pw, ph) = o.pixels;
+        let exact = pw <= w && ph <= h && (f64::from(cw) - f64::from(pw)).abs() <= f && (f64::from(ch) - f64::from(ph)).abs() <= f;
+        let px = if exact {
+            crop(&rgba, w, x0.min(w - pw), y0.min(h - ph), pw, ph)
+        } else {
+            capture_wayshot::resample(&crop(&rgba, w, x0, y0, cw, ch), cw, ch, pw, ph)
+        };
+        let rect = monitor.rect;
+        let Ok(image) = Bitmap::new(rect.width, rect.height, format, Arc::from(px)) else { continue };
+        tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?rect, logical = ?o.logical, scale = monitor.scale, primary = monitor.primary, exact = exact, "portal monitor");
         frames.push(Frame { monitor, image });
     }
     if frames.is_empty() { vec![whole(rgba)] } else { frames }
 }
 
+/// The pw x ph block of tightly packed 4-byte pixels at (x, y) in a picture w pixels wide.
+fn crop(rgba: &[u8], w: u32, x: u32, y: u32, pw: u32, ph: u32) -> Vec<u8> {
+    let (stride, x, row_len) = (w as usize * 4, x as usize * 4, pw as usize * 4);
+    let mut px = Vec::with_capacity(row_len * ph as usize);
+    for row in y..y + ph {
+        let s = row as usize * stride + x;
+        px.extend_from_slice(&rgba[s..s + row_len]);
+    }
+    px
+}
+
 #[cfg(test)]
 mod tests {
+    use wayland_client::protocol::wl_output::Transform;
+
     use super::*;
 
-    fn out(name: &str, x: i32, width: u32, height: u32) -> OutputLayout {
-        OutputLayout { name: name.into(), description: name.to_lowercase(), logical: PhysRect { x, y: 0, width, height }, scale: 1.0 }
+    /// An output at logical x, logical size width x height, showing the given pixels.
+    fn out(name: &str, x: i32, width: u32, height: u32, pixels: (u32, u32)) -> OutputLayout {
+        OutputLayout {
+            name: name.into(),
+            description: name.to_lowercase(),
+            logical: PhysRect { x, y: 0, width, height },
+            pixels,
+            scale: pixels.0 as f32 / width as f32,
+            transform: Transform::Normal,
+        }
+    }
+
+    /// A w x h picture whose red channel is ten times the column, so each column is recognisable.
+    fn ramp(w: u32, h: u32) -> Vec<u8> {
+        (0..w * h).flat_map(|i| [((i % w) * 10) as u8, 0, 0, 255]).collect()
     }
 
     #[test]
@@ -142,7 +170,7 @@ mod tests {
 
     #[test]
     fn split_two_outputs_at_scale_two() {
-        let layout = [out("A", 0, 2, 1), out("B", 2, 1, 1)];
+        let layout = [out("A", 0, 2, 1, (4, 2)), out("B", 2, 1, 1, (2, 2))];
         let (w, h) = (6, 2);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
         let frames = split(w, h, PixelFormat::Rgba8, rgba, &layout);
@@ -158,7 +186,7 @@ mod tests {
     #[test]
     fn split_places_frames_from_the_logical_origin() {
         // Union (-2, 0, 3, 1) at factor 6 / 3 = 2: A starts left of the origin.
-        let layout = [out("A", -2, 2, 1), out("B", 0, 1, 1)];
+        let layout = [out("A", -2, 2, 1, (4, 2)), out("B", 0, 1, 1, (2, 2))];
         let frames = split(6, 2, PixelFormat::Rgba8, vec![0; 6 * 2 * 4], &layout);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].monitor.rect, PhysRect { x: -4, y: 0, width: 4, height: 2 });
@@ -167,14 +195,14 @@ mod tests {
 
     #[test]
     fn split_marks_the_output_at_the_origin_as_primary() {
-        let layout = [out("B", 2, 1, 1), out("A", 0, 2, 1)];
+        let layout = [out("B", 2, 1, 1, (2, 2)), out("A", 0, 2, 1, (4, 2))];
         let frames = split(6, 2, PixelFormat::Rgba8, vec![0; 6 * 2 * 4], &layout);
         assert_eq!(frames.iter().map(|f| f.monitor.primary).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]
     fn split_keeps_the_pixel_format_and_bytes() {
-        let layout = [out("A", 0, 1, 1), out("B", 1, 1, 1)];
+        let layout = [out("A", 0, 1, 1, (1, 1)), out("B", 1, 1, 1, (1, 1))];
         let bgra = vec![3, 2, 1, 255, 6, 5, 4, 255];
         let frames = split(2, 1, PixelFormat::Bgra8, bgra, &layout);
         assert_eq!(frames.len(), 2);
@@ -183,5 +211,25 @@ mod tests {
         assert_eq!(frames[1].image.pixels(), [6, 5, 4, 255]);
         let whole = split(2, 1, PixelFormat::Bgra8, vec![0; 8], &[]);
         assert_eq!((whole.len(), whole[0].image.format()), (1, PixelFormat::Bgra8));
+    }
+
+    #[test]
+    fn split_cuts_a_part_one_pixel_over_at_its_pixel_size() {
+        // A is 5 units at factor 1 but shows 4 pixels: its part is cut to 4, from the left.
+        let layout = [out("A", 0, 5, 1, (4, 1)), out("B", 5, 1, 1, (1, 1))];
+        let frames = split(6, 1, PixelFormat::Rgba8, ramp(6, 1), &layout);
+        assert_eq!(frames[0].image.width(), 4);
+        assert_eq!(frames[0].image.pixels().chunks(4).map(|p| p[0]).collect::<Vec<_>>(), [0, 10, 20, 30]);
+        assert_eq!(frames[1].image.pixels()[0], 50);
+    }
+
+    #[test]
+    fn split_averages_a_part_reduced_to_its_pixels() {
+        // A covers 5 picture pixels but shows 3: the columns average as 0, (1, 2), (3, 4).
+        let layout = [out("A", 0, 5, 1, (3, 1)), out("B", 5, 1, 1, (1, 1))];
+        let frames = split(6, 1, PixelFormat::Rgba8, ramp(6, 1), &layout);
+        assert_eq!(frames[0].image.width(), 3);
+        assert_eq!(frames[0].image.pixels().chunks(4).map(|p| p[0]).collect::<Vec<_>>(), [0, 15, 35]);
+        assert_eq!(frames[1].image.pixels()[0], 50);
     }
 }

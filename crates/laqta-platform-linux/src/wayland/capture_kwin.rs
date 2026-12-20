@@ -160,6 +160,7 @@ fn to_packed(format: u32, w: u32, h: u32, stride: u32, mut bytes: Vec<u8>) -> Op
 mod tests {
     #![allow(clippy::unwrap_used)]
     use laqta_domain::PhysRect;
+    use wayland_client::protocol::wl_output::Transform;
 
     use super::super::layout::OutputLayout;
     use super::*;
@@ -196,7 +197,9 @@ mod tests {
             name: name.into(),
             description: String::new(),
             logical: PhysRect { x, y: 0, width: 1, height: 1 },
+            pixels: (1, 1),
             scale: 1.0,
+            transform: Transform::Normal,
         };
         let frames = capture_portal::split(2, 1, format, pixels, &[layout("A", 0), layout("B", 1)]);
         assert_eq!(frames.len(), 2);

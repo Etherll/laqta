@@ -6,7 +6,7 @@ use laqta_ports::{BoxFuture, LogicalRect, MonitorLayout, Monitors, PortError};
 
 use super::capture_wayshot;
 use super::hover_kwin;
-use super::layout::{OutputLayout, max_scale, monitor_of};
+use super::layout::{OutputLayout, placed};
 
 /// The outputs the compositor lays out, and the one in use.
 #[derive(Debug, Default)]
@@ -27,19 +27,18 @@ pub(crate) fn read() -> Result<Vec<MonitorLayout>, PortError> {
     Ok(monitor_layouts(&capture_wayshot::layout()?))
 }
 
-/// Each output as a monitor at the largest scale of any of them. `room` is the pixel rect at that scale,
-/// and `logical` is where the desktop places the output.
+/// Each output as a monitor, its pixel rect at its own scale. `room` is its logical area at the largest scale
+/// from the same origin, and `logical` is where the desktop places the output (see layout::placed).
 fn monitor_layouts(outputs: &[OutputLayout]) -> Vec<MonitorLayout> {
-    let s_max = max_scale(outputs);
     outputs
         .iter()
-        .map(|o| {
-            let monitor = monitor_of(o, s_max);
-            tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?monitor.rect, scale = s_max, primary = monitor.primary, "monitor listed");
+        .zip(placed(outputs))
+        .map(|(o, (monitor, room))| {
+            tracing::debug!(target: "laqta::monitors", id = %monitor.id.0, rect = ?monitor.rect, room = ?room, scale = monitor.scale, primary = monitor.primary, "monitor listed");
             let l = o.logical;
             MonitorLayout {
                 logical: LogicalRect { x: l.x as f32, y: l.y as f32, width: l.width as f32, height: l.height as f32 },
-                room: monitor.rect,
+                room,
                 monitor,
             }
         })
@@ -94,11 +93,19 @@ async fn kwin_active() -> Result<MonitorId, PortError> {
 mod tests {
     use laqta_domain::PhysRect;
     use laqta_ports::fallback_monitor;
+    use wayland_client::protocol::wl_output::Transform;
 
     use super::*;
 
     fn output(name: &str, x: i32, y: i32) -> OutputLayout {
-        OutputLayout { name: name.into(), description: String::new(), logical: PhysRect { x, y, width: 1920, height: 1080 }, scale: 1.0 }
+        OutputLayout {
+            name: name.into(),
+            description: String::new(),
+            logical: PhysRect { x, y, width: 1920, height: 1080 },
+            pixels: (1920, 1080),
+            scale: 1.0,
+            transform: Transform::Normal,
+        }
     }
 
     fn primary_ids(outputs: &[OutputLayout]) -> Vec<String> {
