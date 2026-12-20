@@ -2,6 +2,8 @@
 //! buffer, PQ-encoded BT.2020, with nothing saying so; read as sRGB it is grey and dim. `hdr_probe`
 //! finds out which outputs are captured that way.
 
+use std::sync::Mutex;
+
 /// Linear BT.2020 to linear BT.709, the primaries of sRGB.
 const BT2020_TO_BT709: [[f32; 3]; 3] =
     [[1.660_491, -0.587_641, -0.072_850], [-0.124_550, 1.132_9, -0.008_349], [-0.018_151, -0.100_579, 1.118_73]];
@@ -88,25 +90,34 @@ pub fn unpack10(px: [u8; 4]) -> [u16; 3] {
 
 /// Calls `f` with each row of `pixels` and its index, on several threads when there are many pixels.
 pub fn each_row(pixels: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+    let threads = if pixels.len() / 4 < SMALL { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2).min(8) };
+    share_rows(pixels, row_bytes, threads, threads - 1, f);
+}
+
+/// Splits `pixels` into `bands` runs of rows and calls `f` with each row and its index, on this
+/// thread and up to `helpers` more. The threads take the bands from one pile, so the rows of a
+/// thread that could not start are done by the others.
+fn share_rows(pixels: &mut [u8], row_bytes: usize, bands: usize, helpers: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
     if row_bytes == 0 {
         return;
     }
-    let rows = pixels.len() / row_bytes;
-    let threads = if pixels.len() / 4 < SMALL { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2).min(8) };
-    let band = rows.div_ceil(threads).max(1);
-    let work = |(i, part): (usize, &mut [u8])| {
-        for (row, line) in part.chunks_exact_mut(row_bytes).enumerate() {
-            f(i * band + row, line);
+    let band = (pixels.len() / row_bytes).div_ceil(bands.max(1)).max(1);
+    let pile = Mutex::new(pixels.chunks_mut(band * row_bytes).enumerate());
+    let work = || {
+        // The lock is let go before the rows are done.
+        let next = || pile.lock().ok()?.next();
+        while let Some((i, part)) = next() {
+            for (row, line) in part.chunks_exact_mut(row_bytes).enumerate() {
+                f(i * band + row, line);
+            }
         }
     };
     std::thread::scope(|scope| {
-        let mut bands = pixels.chunks_mut(band * row_bytes).enumerate();
-        let first = bands.next();
-        for part in bands {
-            // A thread that cannot start leaves its rows as they are, which beats a panic here.
-            let _ = std::thread::Builder::new().name("laqta-hdr".into()).spawn_scoped(scope, || work(part));
+        for _ in 0..helpers {
+            // No panic when a thread cannot start: recordings come through here inside a PipeWire callback.
+            let _ = std::thread::Builder::new().name("laqta-hdr".into()).spawn_scoped(scope, work);
         }
-        first.map(work);
+        work();
     });
 }
 
@@ -219,6 +230,17 @@ mod tests {
             let mut pixels = vec![0u8; width * 4 * height];
             each_row(&mut pixels, width * 4, |row, line| line.iter_mut().for_each(|b| *b += (row % 251) as u8 + 1));
             assert!(pixels.chunks_exact(width * 4).enumerate().all(|(row, line)| line.iter().all(|b| *b == (row % 251) as u8 + 1)));
+        }
+    }
+
+    #[test]
+    fn rows_are_not_left_out_when_fewer_threads_start_than_there_are_bands() {
+        // 0 helpers is what a machine that cannot start another thread gives.
+        for helpers in [0, 1, 3, 7] {
+            let (width, height) = (16, 37);
+            let mut pixels = vec![0u8; width * 4 * height];
+            share_rows(&mut pixels, width * 4, 4, helpers, |row, line| line.iter_mut().for_each(|b| *b += row as u8 + 1));
+            assert!(pixels.chunks_exact(width * 4).enumerate().all(|(row, line)| line.iter().all(|b| *b == row as u8 + 1)), "{helpers}");
         }
     }
 }

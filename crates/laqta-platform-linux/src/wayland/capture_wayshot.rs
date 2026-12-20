@@ -172,10 +172,10 @@ pub(super) fn raw_frame(conn: &WayshotConnection, o: &OutputInfo, cursor: bool) 
 }
 
 /// The luminance of SDR white, in cd/m², when the output that holds the middle of `area` (physical
-/// desktop pixels) is captured as raw HDR pixels. `retry` is as for `hdr_probe::raw_outputs`.
-pub fn raw_hdr_white_at(area: PhysRect, retry: bool) -> Option<f32> {
+/// desktop pixels) is captured as raw HDR pixels. `dot` is as for `hdr_probe::raw_outputs`.
+pub fn raw_hdr_white_at(area: PhysRect, dot: bool) -> Option<f32> {
     let conn = WayshotConnection::new().ok()?;
-    let raw = hdr_probe::raw_outputs(&conn, retry);
+    let raw = hdr_probe::raw_outputs(&conn, dot);
     if raw.is_empty() {
         return None;
     }

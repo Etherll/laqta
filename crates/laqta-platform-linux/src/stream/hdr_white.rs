@@ -29,7 +29,7 @@ impl HdrWhite {
             loop {
                 thread::sleep(CHECK_EVERY);
                 let Some(level) = level.upgrade() else { return };
-                // A failed measurement is not tried again here: its dot would be in the recording.
+                // Nothing is measured here: the dot would be in the recording.
                 Self(level).set(capture_wayshot::raw_hdr_white_at(area, false));
             }
         };

@@ -75,14 +75,15 @@ struct Known {
 static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
 
 /// The outputs whose captures hold raw PQ pixels, by name, with the luminance of SDR white in cd/m².
-/// With `retry`, an output whose measurement failed `RETRY` ago is measured again, which shows the dot.
-pub fn raw_outputs(conn: &WayshotConnection, retry: bool) -> HashMap<String, f32> {
+/// Measuring one shows the dot, so it is done only with `dot`. Without it an output that is new, or
+/// whose measurement failed, stays unmeasured until a call that has it.
+pub fn raw_outputs(conn: &WayshotConnection, dot: bool) -> HashMap<String, f32> {
     // Held while measuring, so that two captures at once do not both show a dot.
     let Ok(mut known) = KNOWN.lock() else { return HashMap::new() };
     match hdr_outputs() {
         Ok(hdr) => {
             let sway = std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty());
-            update(&mut known, hdr, retry.then(Instant::now), sway, |name| measure(conn, name));
+            update(&mut known, hdr, dot.then(Instant::now), sway, |name| measure(conn, name));
         }
         // A compositor too busy to answer still has the outputs it had.
         Err(e) => tracing::debug!("cannot tell which outputs are in HDR mode ({e}); taking them as they were"),
@@ -94,10 +95,10 @@ pub fn raw_outputs(conn: &WayshotConnection, retry: bool) -> HashMap<String, f32
     raw.collect()
 }
 
-/// Brings `known` in line with the outputs in HDR mode. It measures the new ones, the ones the
-/// compositor describes differently, and the ones whose failed measurement is due again at `now`;
-/// without a `now` a failed measurement stands. `sway` says the compositor is sway, which is known
-/// to hand over raw pixels.
+/// Brings `known` in line with the outputs in HDR mode. With a `now` it measures the new ones, the
+/// ones the compositor describes differently, and the ones whose failed measurement is due again.
+/// Without one it measures nothing: a new output is unmeasured, and due as soon as there is a `now`.
+/// `sway` says the compositor is sway, which is known to hand over raw pixels.
 fn update(
     known: &mut Vec<Known>,
     hdr: Vec<HdrOutput>,
@@ -110,7 +111,8 @@ fn update(
         if known.iter().any(|k| k.output == output) {
             continue;
         }
-        let (capture, retry) = match measure(&output.name) {
+        let measured = if now.is_some() { measure(&output.name) } else { Err("the dot may not show now".into()) };
+        let (capture, retry) = match measured {
             Ok(capture) => {
                 tracing::info!(output = %output.name, ?capture, "measured an HDR output");
                 (capture, None)
@@ -120,7 +122,7 @@ fn update(
                 // converted only where the pixels are known to be raw.
                 let capture = if sway { Capture::Raw(WLROOTS_WHITE_NITS) } else { Capture::Converted };
                 tracing::info!(output = %output.name, ?capture, "could not measure an HDR output ({e})");
-                (capture, Some(Instant::now() + RETRY))
+                (capture, Some(Instant::now() + if now.is_some() { RETRY } else { Duration::ZERO }))
             }
         };
         known.push(Known { output, capture, retry });
@@ -528,6 +530,18 @@ mod tests {
         assert!(updated(&mut known, &hdr, None, false, None).is_empty(), "never where the dot may not show again");
         assert_eq!(updated(&mut known, &hdr, Some(later), false, Some(Capture::Converted)), ["DP-1"]);
         assert!(updated(&mut known, &hdr, Some(later + RETRY), false, None).is_empty(), "a measurement that worked stands");
+    }
+
+    #[test]
+    fn an_output_that_turns_hdr_while_the_dot_may_not_show_is_measured_later() {
+        let mut known = Vec::new();
+        let hdr = [output("DP-1", 203)];
+        let captures = |known: &[Known]| known.iter().map(|k| k.capture).collect::<Vec<_>>();
+        let measured = Some(Capture::Raw(250.0));
+        assert!(updated(&mut known, &hdr, None, true, measured).is_empty(), "no dot in a running recording");
+        assert_eq!(captures(&known), [Capture::Raw(WLROOTS_WHITE_NITS)]);
+        assert_eq!(updated(&mut known, &hdr, Some(Instant::now()), true, measured), ["DP-1"], "at the next capture");
+        assert_eq!(captures(&known), [Capture::Raw(250.0)]);
     }
 
     #[test]
