@@ -455,6 +455,7 @@ mod tests {
             height: 48,
             desktop_x: 0,
             desktop_y: 0,
+            unrotated: None,
         });
         let input = RecordingInput {
             video: VideoSource::Target(screen),

@@ -17,10 +17,43 @@ pub struct OsScreenRef(OsScreen);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OsScreen {
     /// A DXGI output: the adapter (enumeration index) that owns it and its index on that adapter,
-    /// and the area to capture relative to the output's top-left corner.
-    Windows { adapter_index: u32, output_index: u32, offset_x: i32, offset_y: i32, width: u32, height: u32, desktop_x: i32, desktop_y: i32 },
+    /// and the area to capture relative to the output's top-left corner. `unrotated` is set when DXGI
+    /// turns the output: the same area in the picture before the turn.
+    Windows {
+        adapter_index: u32,
+        output_index: u32,
+        offset_x: i32,
+        offset_y: i32,
+        width: u32,
+        height: u32,
+        desktop_x: i32,
+        desktop_y: i32,
+        unrotated: Option<Unrotated>,
+    },
     /// An X11 display (`:0`) and the area in root-window pixels.
     X11 { display: String, x: i32, y: i32, width: u32, height: u32 },
+}
+
+/// The clockwise turn DXGI applies to a rotated output: `DXGI_MODE_ROTATION_ROTATE90`, `ROTATE180` and
+/// `ROTATE270`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+/// A rotated output's area in the picture before the turn: the offset and size as the picture holds them.
+/// `turn` is the turn that shows that picture the way the output does.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unrotated {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub turn: Turn,
 }
 
 impl OsScreenRef {

@@ -6,7 +6,7 @@ use std::path::Path;
 use laqta_domain::record::{
     AudioSource, Effort, EncodeOptions, GifDither, HwVendor, Quality, QualityLevel, RecordSpec, VideoCodec, VideoFormat,
 };
-use laqta_ports::recording::{OsScreen, TranscodeSpec};
+use laqta_ports::recording::{OsScreen, TranscodeSpec, Turn};
 
 /// Every run starts with these: overwrite the output, and print only errors.
 const COMMON: [&str; 5] = ["-y", "-hide_banner", "-loglevel", "error", "-nostats"];
@@ -625,10 +625,15 @@ fn device_options(a: &mut Argv, codec: VideoCodec, video: &VideoInputDesc, captu
     }
 }
 
-/// The `ddagrab` filter that captures the screen. Empty for a screen that is not a Windows one.
+/// The `ddagrab` filter that captures the screen. Empty for a screen that is not a Windows one. A rotated monitor
+/// is read in its unrotated picture, so the area is the one `unrotated` gives.
 fn ddagrab(spec: &RecordSpec, video: &VideoInputDesc) -> String {
-    let VideoInputDesc::Target(OsScreen::Windows { output_index, offset_x, offset_y, width, height, .. }) = video else {
+    let VideoInputDesc::Target(OsScreen::Windows { output_index, offset_x, offset_y, width, height, unrotated, .. }) = video else {
         return String::new();
+    };
+    let (offset_x, offset_y, width, height) = match unrotated {
+        Some(area) => (area.x, area.y, area.width, area.height),
+        None => (*offset_x, *offset_y, *width, *height),
     };
     let cursor = u8::from(spec.show_cursor);
     format!(
@@ -705,10 +710,22 @@ fn audio_input(a: &mut Argv, host: Host, input: &AudioInputDesc) {
     }
 }
 
-/// Filters that bring a frame from the OS capture to the encoder.
+/// Filters that bring a frame from the OS capture to the encoder. A rotated monitor is turned back after the
+/// download, so that the frame has the shape the monitor shows.
 fn input_filters(video: &VideoInputDesc, capture: WindowsCapture) -> Vec<&'static str> {
     match (video, capture) {
-        (VideoInputDesc::Target(OsScreen::Windows { .. }), WindowsCapture::Ddagrab) => vec!["hwdownload", "format=bgra"],
+        (VideoInputDesc::Target(OsScreen::Windows { unrotated, .. }), WindowsCapture::Ddagrab) => {
+            let mut filters = vec!["hwdownload", "format=bgra"];
+            if let Some(area) = unrotated {
+                let turn: &[&'static str] = match area.turn {
+                    Turn::Quarter => &["transpose=1"],
+                    Turn::Half => &["hflip", "vflip"],
+                    Turn::ThreeQuarters => &["transpose=2"],
+                };
+                filters.extend_from_slice(turn);
+            }
+            filters
+        }
         _ => Vec::new(),
     }
 }
@@ -1299,7 +1316,7 @@ mod tests {
     use std::path::PathBuf;
 
     use laqta_domain::geometry::PhysRect;
-    use laqta_ports::recording::OsScreenRef;
+    use laqta_ports::recording::{OsScreenRef, Unrotated};
 
     use super::*;
 
@@ -1329,6 +1346,7 @@ mod tests {
             height: 480,
             desktop_x: 1930,
             desktop_y: -50,
+            unrotated: None,
         });
         VideoInputDesc::Target(screen.screen().clone())
     }
@@ -1459,6 +1477,63 @@ mod tests {
         let first_input = args.iter().position(|arg| arg == "-i").unwrap_or(usize::MAX);
         let device = args.iter().position(|arg| arg == "-init_hw_device").unwrap_or(usize::MAX);
         assert!(device < first_input);
+    }
+
+    /// A 1080x1920 monitor shown in portrait, with the area 100 px in and 300 px down, 640 wide and 480 high. The
+    /// tests give the area in its unrotated picture.
+    fn rotated_target(unrotated: Unrotated) -> VideoInputDesc {
+        VideoInputDesc::Target(OsScreen::Windows {
+            adapter_index: 0,
+            output_index: 2,
+            offset_x: 100,
+            offset_y: 300,
+            width: 640,
+            height: 480,
+            desktop_x: 1930,
+            desktop_y: -50,
+            unrotated: Some(unrotated),
+        })
+    }
+
+    /// Each turn of that monitor, with the area `ddagrab` reads for it and the filter that turns the frame back.
+    fn turned_cases() -> [(Unrotated, &'static str); 3] {
+        [
+            (Unrotated { x: 300, y: 340, width: 480, height: 640, turn: Turn::Quarter }, "transpose=1"),
+            (Unrotated { x: 340, y: 1140, width: 640, height: 480, turn: Turn::Half }, "hflip,vflip"),
+            (Unrotated { x: 1140, y: 100, width: 480, height: 640, turn: Turn::ThreeQuarters }, "transpose=2"),
+        ]
+    }
+
+    #[test]
+    fn a_rotated_monitor_is_read_unrotated_and_turned_back() {
+        for (area, turn_filter) in turned_cases() {
+            let Unrotated { x, y, width, height, turn } = area;
+            let video = rotated_target(area);
+            let args = record(Host::Windows, WindowsCapture::Ddagrab, &spec(VideoCodec::X264, Quality::Default), &video, &[]);
+            let lavfi = format!("ddagrab=output_idx=2:framerate=30:offset_x={x}:offset_y={y}:video_size={width}x{height}:draw_mouse=1");
+            assert!(seq(&args, &["-f", "lavfi", "-i", lavfi.as_str()]), "{turn:?}: {args:?}");
+            let filters = format!(
+                "hwdownload,format=bgra,{turn_filter},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+            );
+            assert!(seq(&args, &["-vf", filters.as_str()]), "{turn:?}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn a_rotated_monitor_on_a_second_gpu_is_turned_in_the_graph() {
+        for (area, turn_filter) in turned_cases() {
+            let Unrotated { x, y, width, height, turn } = area;
+            let mut video = rotated_target(area);
+            if let VideoInputDesc::Target(OsScreen::Windows { adapter_index, .. }) = &mut video {
+                *adapter_index = 1;
+            }
+            let args = record(Host::Windows, WindowsCapture::Ddagrab, &spec(VideoCodec::X264, Quality::Default), &video, &[]);
+            let graph = args.iter().skip_while(|arg| *arg != "-filter_complex").nth(1).expect("a filter graph");
+            let source = format!(
+                "ddagrab=output_idx=2:framerate=30:offset_x={x}:offset_y={y}:video_size={width}x{height}:draw_mouse=1,hwdownload,format=bgra,{turn_filter},"
+            );
+            assert!(graph.starts_with(source.as_str()), "{turn:?}: {graph}");
+        }
     }
 
     /// A `lavfi` input takes no device, so it would capture a monitor of the first GPU.

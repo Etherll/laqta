@@ -5,7 +5,7 @@
 
 use laqta_domain::geometry::PhysRect;
 use laqta_ports::PortError;
-use laqta_ports::recording::OsScreen;
+use laqta_ports::recording::{OsScreen, Turn, Unrotated};
 
 #[cfg(windows)]
 use laqta_domain::record::AudioDevice;
@@ -14,20 +14,26 @@ use laqta_ports::recording::{AudioInput, OsScreenRef, RecordingInput, VideoSourc
 #[cfg(windows)]
 use laqta_ports::{BoxFuture, ScreenStream};
 #[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 #[cfg(windows)]
 use crate::loopback::{WasapiLoopback, list_devices};
 
-/// The screen the area is on, as an OS reference. `outputs` holds `(adapter index, output index,
-/// desktop rect)` for each attached display. The display is the one that holds the area's top-left
+/// An attached display: its adapter's index, its own index on that adapter, its desktop rect, and the turn DXGI
+/// gives it, if any.
+type Output = (u32, u32, PhysRect, Option<Turn>);
+
+/// The screen the area is on, as an OS reference. The display is the one that holds the area's top-left
 /// corner. An area that runs past that display is `Unsupported`: one stream records one display, and the
 /// Recording session clips the area to a display itself. Each side is rounded down to an even count.
-pub(crate) fn screen_for_area(outputs: &[(u32, u32, PhysRect)], area: PhysRect) -> Result<OsScreen, PortError> {
+pub(crate) fn screen_for_area(outputs: &[Output], area: PhysRect) -> Result<OsScreen, PortError> {
     let spans = || PortError::Unsupported("the area spans more than one display".into());
-    let Some(&(adapter_index, output_index, output)) = outputs.iter().find(|(_, _, rect)| holds_point(*rect, area.x, area.y)) else {
+    let Some(&(adapter_index, output_index, output, turn)) = outputs.iter().find(|(_, _, rect, _)| holds_point(*rect, area.x, area.y))
+    else {
         // A corner in a gap between displays: the area is on displays still, so the session can clip it.
-        if outputs.iter().any(|(_, _, rect)| overlaps(*rect, area)) {
+        if outputs.iter().any(|(_, _, rect, _)| overlaps(*rect, area)) {
             return Err(spans());
         }
         return Err(PortError::Failed(format!("no display holds the point ({}, {})", area.x, area.y)));
@@ -36,7 +42,7 @@ pub(crate) fn screen_for_area(outputs: &[(u32, u32, PhysRect)], area: PhysRect) 
     if area.right() > output.right() || area.bottom() > output.bottom() {
         // Past this display's edge onto another one: the session clips it. Past it onto nothing (off the
         // desktop), there is only this display's part to record.
-        if outputs.iter().any(|(_, _, rect)| *rect != output && overlaps(*rect, area)) {
+        if outputs.iter().any(|(_, _, rect, _)| *rect != output && overlaps(*rect, area)) {
             return Err(spans());
         }
         area.width = u32::try_from(i64::from(area.right().min(output.right())) - i64::from(area.x)).unwrap_or(0);
@@ -47,15 +53,20 @@ pub(crate) fn screen_for_area(outputs: &[(u32, u32, PhysRect)], area: PhysRect) 
     if width == 0 || height == 0 {
         return Err(PortError::Failed("the area is smaller than two pixels on its display".into()));
     }
+    let offset_x = offset(area.x, output.x)?;
+    let offset_y = offset(area.y, output.y)?;
+    let unrotated =
+        turn.map(|turn| unrotated_area((output.width, output.height), PhysRect { x: offset_x, y: offset_y, width, height }, turn));
     Ok(OsScreen::Windows {
         adapter_index,
         output_index,
-        offset_x: offset(area.x, output.x)?,
-        offset_y: offset(area.y, output.y)?,
+        offset_x,
+        offset_y,
         width,
         height,
         desktop_x: area.x,
         desktop_y: area.y,
+        unrotated,
     })
 }
 
@@ -74,16 +85,36 @@ fn even_extent(from: i32, to: i32) -> u32 {
     u32::try_from(i64::from(to) - i64::from(from)).unwrap_or(0) & !1
 }
 
+/// The area `ddagrab` reads for a display that DXGI turns: the offset and size of `area` in the picture before the
+/// turn. `output` is the display's size as it is shown, and `area` lies inside it, measured from its top-left corner
+/// as shown. The turn that shows the picture as the display does is applied after the download.
+fn unrotated_area(output: (u32, u32), area: PhysRect, turn: Turn) -> Unrotated {
+    let (shown_width, shown_height) = (i64::from(output.0), i64::from(output.1));
+    let (x, y) = (i64::from(area.x), i64::from(area.y));
+    let (w, h) = (i64::from(area.width), i64::from(area.height));
+    // A turn is clockwise, so for a quarter turn the picture is as wide as the display is high. The offsets lie inside
+    // the display, so they always fit an i32.
+    let (left, top) = match turn {
+        Turn::Quarter => (y, shown_width - x - w),
+        Turn::Half => (shown_width - x - w, shown_height - y - h),
+        Turn::ThreeQuarters => (shown_height - y - h, x),
+    };
+    let (width, height) = match turn {
+        Turn::Half => (area.width, area.height),
+        Turn::Quarter | Turn::ThreeQuarters => (area.height, area.width),
+    };
+    Unrotated { x: i32::try_from(left).unwrap_or(0), y: i32::try_from(top).unwrap_or(0), width, height, turn }
+}
+
 /// `from - origin`, the offset of a point inside a display.
 fn offset(from: i32, origin: i32) -> Result<i32, PortError> {
     i32::try_from(i64::from(from) - i64::from(origin)).map_err(|_| PortError::Failed("area offset is out of range".into()))
 }
 
-/// Every attached display as `(adapter index, output index, desktop rect)`. The indexes follow DXGI
-/// enumeration (`EnumAdapters1`, then `EnumOutputs` on each adapter), which is what `ddagrab` takes.
-/// An adapter with no outputs still uses up its index.
+/// Every attached display. The indexes follow DXGI enumeration (`EnumAdapters1`, then `EnumOutputs` on each
+/// adapter), which is what `ddagrab` takes. An adapter with no outputs still uses up its index.
 #[cfg(windows)]
-fn enumerate_outputs() -> Result<Vec<(u32, u32, PhysRect)>, PortError> {
+fn enumerate_outputs() -> Result<Vec<Output>, PortError> {
     // SAFETY: plain DXGI calls on objects this function owns.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| PortError::Failed(format!("DXGI factory: {e}")))?;
@@ -102,7 +133,13 @@ fn enumerate_outputs() -> Result<Vec<(u32, u32, PhysRect)>, PortError> {
                         width: edges.right.abs_diff(edges.left),
                         height: edges.bottom.abs_diff(edges.top),
                     };
-                    outputs.push((adapter_index, output_index, rect));
+                    let turn = match desc.Rotation {
+                        DXGI_MODE_ROTATION_ROTATE90 => Some(Turn::Quarter),
+                        DXGI_MODE_ROTATION_ROTATE180 => Some(Turn::Half),
+                        DXGI_MODE_ROTATION_ROTATE270 => Some(Turn::ThreeQuarters),
+                        _ => None,
+                    };
+                    outputs.push((adapter_index, output_index, rect, turn));
                 }
                 output_index += 1;
             }
@@ -163,8 +200,52 @@ mod tests {
 
     /// Adapter 0 has a 1920x1080 display at the origin and a 1280x1024 display to its right, one
     /// 200 px higher. Adapter 1 has a 2560x1440 display to the left of the origin.
-    fn desktop() -> Vec<(u32, u32, PhysRect)> {
-        vec![(0, 0, rect(0, 0, 1920, 1080)), (0, 1, rect(1920, -200, 1280, 1024)), (1, 0, rect(-2560, 0, 2560, 1440))]
+    fn desktop() -> Vec<Output> {
+        vec![(0, 0, rect(0, 0, 1920, 1080), None), (0, 1, rect(1920, -200, 1280, 1024), None), (1, 0, rect(-2560, 0, 2560, 1440), None)]
+    }
+
+    #[test]
+    fn quarter_turn_reads_the_area_from_the_unrotated_picture() {
+        // A 1080x1920 display shown in portrait, with the area 100 px in and 300 px down, 400 wide and 200 high.
+        assert_eq!(
+            unrotated_area((1080, 1920), rect(100, 300, 400, 200), Turn::Quarter),
+            Unrotated { x: 300, y: 580, width: 200, height: 400, turn: Turn::Quarter }
+        );
+    }
+
+    #[test]
+    fn half_turn_reads_the_area_from_the_unrotated_picture() {
+        assert_eq!(
+            unrotated_area((1080, 1920), rect(100, 300, 400, 200), Turn::Half),
+            Unrotated { x: 580, y: 1420, width: 400, height: 200, turn: Turn::Half }
+        );
+    }
+
+    #[test]
+    fn three_quarter_turn_reads_the_area_from_the_unrotated_picture() {
+        assert_eq!(
+            unrotated_area((1080, 1920), rect(100, 300, 400, 200), Turn::ThreeQuarters),
+            Unrotated { x: 1420, y: 100, width: 200, height: 400, turn: Turn::ThreeQuarters }
+        );
+    }
+
+    #[test]
+    fn rotated_display_gives_the_area_in_its_unrotated_picture() {
+        let outputs = vec![(0, 0, rect(0, 0, 1080, 1920), Some(Turn::ThreeQuarters))];
+        assert_eq!(
+            screen_for_area(&outputs, rect(100, 300, 400, 200)).ok(),
+            Some(OsScreen::Windows {
+                adapter_index: 0,
+                output_index: 0,
+                offset_x: 100,
+                offset_y: 300,
+                width: 400,
+                height: 200,
+                desktop_x: 100,
+                desktop_y: 300,
+                unrotated: Some(Unrotated { x: 1420, y: 100, width: 200, height: 400, turn: Turn::ThreeQuarters }),
+            })
+        );
     }
 
     #[test]
@@ -179,7 +260,8 @@ mod tests {
                 width: 800,
                 height: 600,
                 desktop_x: 100,
-                desktop_y: 200
+                desktop_y: 200,
+                unrotated: None
             })
         );
     }
@@ -196,7 +278,8 @@ mod tests {
                 width: 640,
                 height: 480,
                 desktop_x: 2000,
-                desktop_y: -100
+                desktop_y: -100,
+                unrotated: None
             })
         );
     }
@@ -213,7 +296,8 @@ mod tests {
                 width: 1000,
                 height: 500,
                 desktop_x: -2000,
-                desktop_y: 10
+                desktop_y: 10,
+                unrotated: None
             })
         );
     }
@@ -249,7 +333,8 @@ mod tests {
                 width: 800,
                 height: 600,
                 desktop_x: 0,
-                desktop_y: 0
+                desktop_y: 0,
+                unrotated: None
             })
         );
     }
@@ -267,7 +352,8 @@ mod tests {
                 width: 100,
                 height: 100,
                 desktop_x: 1920,
-                desktop_y: 0
+                desktop_y: 0,
+                unrotated: None
             })
         );
     }

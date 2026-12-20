@@ -1035,6 +1035,7 @@ mod tests {
             height: 480,
             desktop_x: 0,
             desktop_y: 0,
+            unrotated: None,
         });
         let paths = FfmpegPaths { ffmpeg: ffmpeg.clone(), ffprobe: ffmpeg };
         let mut recorder =
