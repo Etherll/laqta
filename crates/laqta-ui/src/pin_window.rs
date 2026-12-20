@@ -148,7 +148,8 @@ impl PinView {
         if self.seeks
             && let Some(display) = display
         {
-            if self.found.is_none_or(|(id, _)| id != display.id()) {
+            // A new scale on the same display is a new room too.
+            if self.scale != before.0 || self.found.is_none_or(|(id, _)| id != display.id()) {
                 self.found = crate::placement::monitor_of(display.as_ref(), cx).map(|m| (display.id(), room_on(&m)));
             }
             if let Some((_, room)) = self.found {
