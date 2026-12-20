@@ -138,10 +138,15 @@ impl PinView {
     /// Takes the window's own scale, and the zoom that fits its monitor while it `seeks` one. True when the
     /// pin's size changed.
     fn settle(&mut self, window: &Window, cx: &App) -> bool {
+        let display = window.display(cx);
+        // A Wayland window is on no monitor when it first draws, and its scale is then not the monitor's.
+        if display.is_none() && is_wayland() {
+            return false;
+        }
         let before = (self.scale, self.zoom);
         self.scale = window.scale_factor();
         if self.seeks
-            && let Some(display) = window.display(cx)
+            && let Some(display) = display
         {
             if self.found.is_none_or(|(id, _)| id != display.id()) {
                 self.found = crate::placement::monitor_of(display.as_ref(), cx).map(|m| (display.id(), room_on(&m)));
