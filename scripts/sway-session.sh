@@ -40,5 +40,6 @@ trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
 mkdir -p "$SESSION_OUT/home"
 export XDG_RUNTIME_DIR HOME=$SESSION_OUT/home XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
 export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share XDG_CACHE_HOME=$HOME/.cache XDG_STATE_HOME=$HOME/.local/state
-unset WAYLAND_DISPLAY DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+# I3SOCK too: swayipc reads it before SWAYSOCK, and would ask the desktop's own sway.
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS
 dbus-run-session -- "$0" --inside "$@"

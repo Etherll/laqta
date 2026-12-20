@@ -88,6 +88,7 @@ class Wayland:
         self.shm = self.bind(one("wl_shm"), 1)
         self.layer_shell = self.bind(one("zwlr_layer_shell_v1"), 1)
         self.viewporter = self.bind(one("wp_viewporter"), 1)
+        self.screencopy = self.bind(one("zwlr_screencopy_manager_v1"), 1)
         manager = self.bind(one("zwlr_virtual_pointer_manager_v1"), 1)
         self.outputs_by_name = {}
         for g in [g for g in self.globals if g[1] == "wl_output"]:
@@ -203,6 +204,36 @@ class Wayland:
         black = np.zeros((h, w, 3), np.uint8)
         return surface, self.make_buffer(pattern(output)), self.make_buffer(black)
 
+    def shot(self, output):
+        """The pixels of an output that is not turned, as they are. grim resamples at a fractional scale."""
+        import numpy as np
+
+        told = {}
+        frame = self.new(lambda op, body: told.setdefault(("buffer", "flags", "ready", "failed")[op], body))
+        self.send(self.screencopy, 0, struct.pack("<IiI", frame, 0, self.outputs_by_name[output.name]))
+        self.sync()
+        form, w, h, stride = struct.unpack("<IIII", told["buffer"])
+        blue_first = {0: True, 1: True, 0x34324241: False, 0x34324258: False}[form]  # ARGB, XRGB, ABGR, XBGR
+        fd = os.memfd_create("shot")
+        os.ftruncate(fd, stride * h)
+        pool, buffer = self.new(), self.new()
+        self.send(self.shm, 0, struct.pack("<Ii", pool, stride * h), [fd])
+        self.send(pool, 0, struct.pack("<IiiiiI", buffer, 0, w, h, stride, form))
+        self.send(frame, 0, struct.pack("<I", buffer))
+        while "ready" not in told:
+            if "failed" in told:
+                raise RuntimeError(f"no picture of {output.name}")
+            self.sync()
+            time.sleep(0.002)
+        with mmap.mmap(fd, stride * h) as m:
+            rows = np.frombuffer(m.read(), np.uint8).reshape(h, stride // 4, 4)[:, :w]
+        os.close(fd)
+        for target, destroy in ((frame, 1), (buffer, 0), (pool, 1)):
+            self.send(target, destroy)
+        if struct.unpack("<I", told.get("flags", bytes(4)))[0] & 1:
+            rows = rows[::-1]
+        return np.ascontiguousarray(rows[..., 2::-1] if blue_first else rows[..., :3])
+
     def show(self, patterned):
         for surface, pattern_buffer, black in self.walls:
             self.send(surface, 1, struct.pack("<Iii", pattern_buffer if patterned else black, 0, 0))
@@ -309,6 +340,8 @@ class Run:
     def grim(self, output):
         import numpy as np
 
+        if output.scale % 1 and not output.transform:
+            return self.way.shot(output)
         raw = subprocess.run(["grim", "-t", "ppm", "-o", output.name, "-"], check=True, capture_output=True).stdout
         head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
         w, h = int(head[1]), int(head[2])
@@ -524,7 +557,8 @@ class Run:
         self.action("print-screen")
         image = self.saved_image()
         self.stop()
-        # As 0.6.0 does: every output at the largest scale, with the nearest pixel.
+        # Every output at the largest scale, with the nearest pixel, measured between pixel centres.
+        nearest = lambda size, source: (2 * np.arange(size) + 1) * source // (2 * size)
         largest = max(o.pixels[0] / o.w for o in self.outputs)
         left, top = min(o.x for o in self.outputs), min(o.y for o in self.outputs)
         places = []
@@ -534,7 +568,7 @@ class Run:
             places.append((round((o.x - left) * largest), round((o.y - top) * largest), w, h, shot))
         want = np.zeros((max(p[1] + p[3] for p in places), max(p[0] + p[2] for p in places), 3), np.uint8)
         for x, y, w, h, shot in places:
-            want[y : y + h, x : x + w] = shot[(np.arange(h) * shot.shape[0] // h)[:, None], np.arange(w) * shot.shape[1] // w]
+            want[y : y + h, x : x + w] = shot[nearest(h, shot.shape[0])[:, None], nearest(w, shot.shape[1])]
         self.compare("fullscreen", image, want, None)
 
     def lit(self):
