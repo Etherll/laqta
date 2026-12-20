@@ -305,9 +305,10 @@ impl Placement {
     }
 
     /// How to turn the stream's buffers, `size` pixels each: what the buffer says about itself. One that
-    /// says nothing is turned as the monitor is when its sides are the monitor's the other way round.
+    /// says nothing is turned as the monitor is when one of the two is upright and the other lies flat. The
+    /// sizes themselves say nothing: a stream may be a scaled picture of its monitor.
     fn transform(&self, said: Option<Transform>, size: (u32, u32)) -> Transform {
-        let swapped = |m: &Shown| size != (m.rect.width, m.rect.height) && quarter(m.transform);
+        let swapped = |m: &Shown| quarter(m.transform) && (size.0 > size.1) != (m.rect.width > m.rect.height);
         said.or_else(|| self.monitor.filter(swapped).map(|m| m.transform)).unwrap_or(Transform::Normal)
     }
 }
@@ -889,6 +890,16 @@ mod tests {
         assert_eq!(placement.shot((1920, 1080)), shot);
         assert_eq!(placement.shot((960, 540)), shot);
         assert!(placement.check((1920, 1080)).is_ok() && placement.check((960, 540)).is_ok());
+    }
+
+    #[test]
+    fn a_silent_stream_is_turned_only_when_it_lies_across_its_monitor() {
+        let placement = on(monitor(1080, 1920, Transform::_90), 100, 50, 640, 400);
+        assert_eq!(placement.transform(None, (1920, 1080)), Transform::_90);
+        assert_eq!(placement.transform(None, (960, 540)), Transform::_90, "scaled, and still turned");
+        assert_eq!(placement.transform(None, (1080, 1920)), Transform::Normal);
+        assert_eq!(placement.transform(None, (540, 960)), Transform::Normal, "scaled, and already upright");
+        assert_eq!(placement.transform(Some(Transform::Normal), (1920, 1080)), Transform::Normal, "the buffer knows best");
     }
 
     #[test]
