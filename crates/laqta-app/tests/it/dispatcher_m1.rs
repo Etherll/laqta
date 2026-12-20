@@ -650,7 +650,7 @@ fn a_custom_area_whose_monitor_is_not_connected_captures_nothing() {
 #[test]
 fn a_last_region_on_a_monitor_that_is_gone_asks_for_a_new_one() {
     let tmp = TempDir::new().unwrap();
-    let h = harness(tmp.path(), |_| {});
+    let h = harness(tmp.path(), |s| s.defaults.capture.delay_ms = 3000);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     // The first region is drawn on the second monitor, which is unplugged afterwards.
     pool.install(|| {
@@ -692,7 +692,12 @@ fn a_last_region_on_a_monitor_that_is_gone_asks_for_a_new_one() {
         })
     });
     run(&h, async {});
-    assert_eq!(std::fs::read_dir(tmp.path().join("2026-11")).unwrap().count(), 2);
+    let files = std::fs::read_dir(tmp.path().join("2026-11")).unwrap();
+    let mut names: Vec<String> = files.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    let seconds: Vec<u32> = names.iter().map(|n| n.trim_end_matches(".png").rsplit('-').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(seconds.len(), 2);
+    assert_eq!(seconds[1] - seconds[0], 3, "the capture delay passes once: {names:?}");
 }
 
 /// The routing table: every action returns without hanging or panicking. Region-selecting actions

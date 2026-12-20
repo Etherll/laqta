@@ -669,7 +669,14 @@ impl App {
                         let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
                         // A rect on no monitor any more is dropped; with none left the user draws a new one.
                         let rects = on_monitors(&rects, &monitors);
-                        if rects.is_empty() { self.region(ts).await } else { self.crop(frames, rects, target, ts).await }
+                        if rects.is_empty() {
+                            // The delay has passed already.
+                            let mut ts = ts;
+                            ts.capture.delay_ms = 0;
+                            self.region(ts).await
+                        } else {
+                            self.crop(frames, rects, target, ts).await
+                        }
                     }
                     None => self.region(ts).await,
                 }
