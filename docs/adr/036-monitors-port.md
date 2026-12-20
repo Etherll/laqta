@@ -1,6 +1,6 @@
 # ADR 036: Monitors port and per-monitor pixels
 
-Status: accepted (2026-12-19). Decision 1 is built in phase 1 of `specs/multi-monitor.md`. Decisions 2 and 3 are phase 2 and are not built yet.
+Status: accepted (2026-12-19). Decision 1 is built in phase 1 of `specs/multi-monitor.md`, and decisions 2 and 3 in phase 2.
 
 **Context.** Laqta guesses which display is which from its geometry. GPUI reports every display at 0,0 on sway and macOS. On Windows, two displays with different scales can have overlapping logical positions. So overlays swap, and windows open on the wrong monitor.
 
