@@ -52,6 +52,8 @@ impl OverlayWindows {
 
 struct MonitorImage {
     rect: PhysRect,
+    /// The key of the monitor's display.
+    key: Option<crate::presenters::monitor_placement::DisplayKey>,
     /// Where the desktop puts the monitor, where all monitors share one logical space.
     logical: Option<laqta_ports::LogicalRect>,
     image: Arc<RenderImage>,
@@ -106,6 +108,13 @@ pub(crate) struct OverlayModel {
     pub(crate) resized: bool,
     /// Holding Space lends the Pointer (`None`) while a drawing tool is out.
     pub(crate) space: crate::presenters::space_lend::SpaceLend<Option<laqta_editor::Tool>>,
+}
+
+impl OverlayModel {
+    /// The index of the monitor that is this display.
+    fn shown_on(&self, display: &dyn gpui::PlatformDisplay) -> Option<usize> {
+        self.monitors.iter().position(|m| m.key.is_some_and(|key| crate::placement::names(key, display)))
+    }
 }
 
 /// Converts each frame for GPUI, off the GPUI thread: `UiHandle::show` calls this on the caller's
@@ -168,7 +177,8 @@ pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, vi
         .zip(images)
         .zip(match_displays(&frames, cx))
         .filter_map(|((f, image), slot)| {
-            Some((MonitorImage { rect: f.monitor.rect, logical: logical(f), image: image?, bitmap: f.image.clone() }, slot))
+            let key = crate::placement::key_of(&f.monitor.id, cx);
+            Some((MonitorImage { rect: f.monitor.rect, key, logical: logical(f), image: image?, bitmap: f.image.clone() }, slot))
         })
         .unzip();
     let marks = cx.global::<UiState>().services.app.settings().capture_marks;
@@ -229,6 +239,7 @@ fn open_window(
     // A frame with no display keeps its physical rect (`pair` gives it scale 1).
     let bounds = crate::placement::bounds(slot.logical);
     let wanted_y = matches!(kind, WindowKind::PopUp).then_some(bounds.origin.y);
+    let unplaced = is_wayland() && matches!(kind, WindowKind::PopUp);
     // macOS opens the overlay hidden: `NativeWindow::CoverScreen` restyles it and then shows it and
     // gives it the keyboard. Restyling a window that already has the keyboard crashes AppKit later
     // (its Touch Bar observer still watches the frame view the restyle threw away).
@@ -263,7 +274,7 @@ fn open_window(
                 let native = cx.global::<UiState>().services.native_window.clone();
                 native(window, crate::runtime::NativeWindow::RememberForeground);
             }
-            let view = cx.new(|cx| OverlayView::new(model, index, wanted_y, cx));
+            let view = cx.new(|cx| OverlayView::new(model, index, wanted_y, unplaced, cx));
             // Space let go in another window never comes back as a key-up here: losing activation
             // gives the lent tool back.
             view.update(cx, |_, cx| {
@@ -402,6 +413,9 @@ struct OverlayView {
     wheel: f32,
     /// Where a popup overlay was meant to open, until its first render checked it.
     wanted_y: Option<Pixels>,
+    /// The compositor chose the window's monitor (Wayland without layer-shell), so the window shows
+    /// whichever it landed on.
+    unplaced: bool,
     /// Whether the window was brought to the front after it opened.
     raised: bool,
     /// Where the pointer last moved over this window, in desktop pixels. The hover cursor reads it
@@ -436,7 +450,7 @@ fn color(rgb: u32, alpha: f32) -> Hsla {
 }
 
 impl OverlayView {
-    fn new(model: Entity<OverlayModel>, index: usize, wanted_y: Option<Pixels>, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<OverlayModel>, index: usize, wanted_y: Option<Pixels>, unplaced: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         OverlayView {
             model,
@@ -444,6 +458,7 @@ impl OverlayView {
             focus: cx.focus_handle(),
             wheel: 0.0,
             wanted_y,
+            unplaced,
             raised: false,
             pointer: None,
             pointer_from: (0, 0),
@@ -514,6 +529,12 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(wanted_y) = self.wanted_y.take() {
             crate::popup::observe(window, wanted_y);
+        }
+        if self.unplaced
+            && let Some(display) = window.display(cx)
+            && let Some(index) = self.model.read(cx).shown_on(display.as_ref())
+        {
+            self.index = index;
         }
         // Once, when the overlay is on screen: Esc and the tool keys must reach it. Only the window
         // under the pointer takes the keyboard; each one raising itself left it on whichever came last.
