@@ -30,7 +30,7 @@ use crate::task::compute;
 
 /// What a Region session returns. `rects` are desktop pixels. `image` covers the bounding box of
 /// `rects`; with several rects, pixels outside every rect are transparent. When the overlay sent an
-/// annotated crop of the selection, `image` is that crop.
+/// annotated crop of the selection, `image` is that crop. A `fullscreen` one can have another size than `rects`.
 #[derive(Clone, Debug)]
 pub struct Selection {
     pub rects: Vec<PhysRect>,
@@ -42,6 +42,8 @@ pub struct Selection {
     pub action: SelectionAction,
     /// A text capture ended with the selection's text already on the overlay, read or failed.
     pub text_shown: bool,
+    /// The whole screen was taken, so `image` can be joined at other places than `rects` (`joined_places`).
+    pub fullscreen: bool,
 }
 
 /// Picks an area for a tool that acts on it straight away (scrolling capture, OCR, QR; a recording
@@ -364,13 +366,14 @@ async fn session(
                 drop(open.take());
                 let annotate = state.annotate_requested();
                 let text_shown = matches!(text, Some(TextLayer::Read { .. } | TextLayer::Failed(_)));
+                let fullscreen = matches!(outcome, RegionOutcome::Fullscreen);
                 let selection = match outcome {
                     RegionOutcome::Fullscreen => fullscreen_selection(ports, &joined_frames, layout, &composed, bounds).await,
                     outcome => {
                         outcome_selection(ports.spawner.as_ref(), outcome, &composed, bounds, &monitors, state.cursor(), annotated).await
                     }
                 };
-                return selection.map(|s| Selection { annotate, text_shown, ..s });
+                return selection.map(|s| Selection { annotate, text_shown, fullscreen, ..s });
             }
             // Crop on a change of the selection only: moving the pointer over it is not one. A move,
             // resize or new draw crops once it ends, not on every step; a click that changes nothing
@@ -466,7 +469,7 @@ pub(crate) async fn crop_frames(
     }
     let composed = compose(ports.spawner.as_ref(), frames).await?;
     let image = crop_on_pool(ports.spawner.as_ref(), &composed, bounds, rects.clone()).await?;
-    Ok(Selection { rects, target, image, annotate: false, action: SelectionAction::Default, text_shown: false })
+    Ok(Selection { rects, target, image, annotate: false, action: SelectionAction::Default, text_shown: false, fullscreen: false })
 }
 
 /// The places that join frames into one full-screen picture when the layout moves them, in the order of
@@ -521,7 +524,15 @@ async fn fullscreen_selection(
     };
     let frames = frames.to_vec();
     let image = compute(ports.spawner.as_ref(), move || Ok(compose_placed(&frames, &places))).await?;
-    Ok(Selection { rects: vec![bounds], target: None, image, annotate: false, action: SelectionAction::Default, text_shown: false })
+    Ok(Selection {
+        rects: vec![bounds],
+        target: None,
+        image,
+        annotate: false,
+        action: SelectionAction::Default,
+        text_shown: false,
+        fullscreen: false,
+    })
 }
 
 /// The overlay's view of `state`. `pixel` is the RGB under the cursor, and `bounds` is the desktop
@@ -577,7 +588,7 @@ async fn outcome_selection(
                 Some(image) => image,
                 None => crop_on_pool(spawner, composed, bounds, rects.clone()).await?,
             };
-            Ok(Selection { rects, target, image, annotate: false, action, text_shown: false })
+            Ok(Selection { rects, target, image, annotate: false, action, text_shown: false, fullscreen: false })
         }
         RegionOutcome::Fullscreen => whole_rect(spawner, composed, bounds, bounds).await,
         RegionOutcome::ActiveMonitor => {
@@ -592,7 +603,7 @@ async fn outcome_selection(
 async fn whole_rect(spawner: &dyn Spawner, composed: &Bitmap, bounds: PhysRect, rect: PhysRect) -> Result<Selection, AppError> {
     let rects = vec![rect];
     let image = crop_on_pool(spawner, composed, bounds, rects.clone()).await?;
-    Ok(Selection { rects, target: None, image, annotate: false, action: SelectionAction::Default, text_shown: false })
+    Ok(Selection { rects, target: None, image, annotate: false, action: SelectionAction::Default, text_shown: false, fullscreen: false })
 }
 
 /// The rect of the monitor under `at`. A point in a gap of a non-rectangular layout falls back to the

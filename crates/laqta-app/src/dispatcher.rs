@@ -162,12 +162,20 @@ impl SettingsCell {
     }
 }
 
+/// A confirmed region selection.
+#[derive(Clone)]
+struct LastRegion {
+    rects: Vec<PhysRect>,
+    target: Option<HoverTarget>,
+    fullscreen: bool,
+}
+
 pub struct App {
     pub(crate) ports: Arc<Ports>,
     pub(crate) settings: Arc<SettingsCell>,
     pub(crate) task: Task,
     /// The last confirmed region selection, for `LastRegion`.
-    last_region: std::sync::Mutex<Option<(Vec<PhysRect>, Option<HoverTarget>)>>,
+    last_region: std::sync::Mutex<Option<LastRegion>>,
     /// The recording that is starting or running (one at a time). Its driver clears it when the recording ends.
     pub(crate) recording: std::sync::Mutex<Option<ActiveRecording>>,
     /// How many stopped recordings have a file that is being made or is not a task yet.
@@ -401,11 +409,20 @@ impl App {
         self.crop(frames, vec![target.rect], Some(target), ts).await
     }
 
+    /// A capture of every monitor, joined as the full-screen layout says.
+    async fn full_screen(&self, frames: Vec<Frame>, ts: TaskSettings) -> Dispatched {
+        let image = match region::joined_places(&self.ports, &frames, ts.capture.full_screen_layout).await {
+            Some(places) => CaptureImage::Placed { frames, places },
+            None => CaptureImage::Frames(frames),
+        };
+        self.submit(image, ts, None)
+    }
+
     async fn region(&self, mut ts: TaskSettings) -> Result<Dispatched, AppError> {
         let (frames, in_use) = self.frames_with_monitor(&ts).await?;
         let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture).await?;
         if let Ok(mut last) = self.last_region.lock() {
-            *last = Some((sel.rects.clone(), sel.target.clone()));
+            *last = Some(LastRegion { rects: sel.rects.clone(), target: sel.target.clone(), fullscreen: sel.fullscreen });
         }
         // Lens takes the selection, marks and all, to its own window instead of the after-capture steps.
         if sel.action == SelectionAction::Lens {
@@ -609,11 +626,7 @@ impl App {
         match action {
             Action::PrintScreen => {
                 let frames = self.frames(&ts).await?;
-                let image = match region::joined_places(&self.ports, &frames, ts.capture.full_screen_layout).await {
-                    Some(places) => CaptureImage::Placed { frames, places },
-                    None => CaptureImage::Frames(frames),
-                };
-                Ok(self.submit(image, ts, None))
+                Ok(self.full_screen(frames, ts).await)
             }
             Action::ActiveMonitor => {
                 let frames = self.frames(&ts).await?;
@@ -664,8 +677,11 @@ impl App {
             Action::LastRegion => {
                 let last = self.last_region.lock().ok().and_then(|l| l.clone());
                 match last {
-                    Some((rects, target)) => {
+                    Some(LastRegion { rects, target, fullscreen }) => {
                         let frames = self.frames(&ts).await?;
+                        if fullscreen {
+                            return Ok(self.full_screen(frames, ts).await);
+                        }
                         let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
                         // A rect on no monitor any more is dropped; with none left the user draws a new one.
                         let rects = on_monitors(&rects, &monitors);

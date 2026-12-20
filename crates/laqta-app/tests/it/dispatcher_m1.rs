@@ -597,6 +597,32 @@ fn print_screen_joins_monitors_of_different_scales_as_the_layout_setting_says() 
 }
 
 #[test]
+fn a_last_region_that_was_the_full_screen_is_joined_the_same_way_again() {
+    let tmp = TempDir::new().unwrap();
+    let h = harness_with(tmp.path(), |_| {}, mixed_scale_frames());
+    *h.monitors.list.lock().unwrap() = Ok(mixed_scale_layouts());
+    run(&h, async {
+        let mut fut = h.app.dispatch(Action::RectangleRegion, None);
+        while !h.overlay.is_open() {
+            assert!(poll_once(&mut fut).await.is_none());
+        }
+        h.overlay.send(RegionInput::Command(RegionCommand::Fullscreen));
+        fut.await.unwrap()
+    });
+    run(&h, h.app.dispatch(Action::LastRegion, None)).unwrap();
+
+    let files: Vec<_> = std::fs::read_dir(tmp.path().join("2026-11")).unwrap().map(|f| f.unwrap().path()).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    let read = |path: &Path| {
+        let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        buf
+    };
+    assert!(read(&files[0]) == read(&files[1]), "the repeated capture is the same picture");
+}
+
+#[test]
 fn print_screen_keeps_the_positions_when_the_monitor_list_fails() {
     let tmp = TempDir::new().unwrap();
     let h = harness_with(tmp.path(), |_| {}, mixed_scale_frames());
