@@ -116,7 +116,7 @@ an outer crate and passed in. The CI guard enforces this with allow-lists (§3, 
 | Module | Contents |
 | - | - |
 | `image` | `Bitmap` (straight-alpha RGBA or BGRA pixels shared through `Arc`) and `Frame` (one monitor's captured image) |
-| `geometry` | Physical-pixel rects (`PhysRect`, with their union), monitors (`MonitorId`, `Monitor`) and where each one goes in a full-screen capture (`full_screen_places`). DPI conversion happens in platform code |
+| `geometry` | Physical-pixel rects (`PhysRect`, with their union), monitors (`MonitorId`, `Monitor`) and where each one goes in a full-screen capture (`full_screen_places`), and where an area saved for a monitor is now (`resolve_area`). DPI conversion happens in platform code |
 | `capture` | Capture modes and options (delay, cursor, transparency, HDR) |
 | `region` | The region-selection state machine: hover target, drag, resize handles, multi-region, keyboard nudge, the selected state behind the capture toolbar (tools shown or hidden, the selection as a frame over its marks, `Finish(SelectionAction)`; ADR 029, ADR 032), magnifier sample rect, info text. `RegionInput` also carries what the overlay asks of the app and the state ignores: the annotated crop, and `TextCommand` for text read in place (ADR 031). Used only by the Region session |
 | `workflow` | Workflows, task settings and their sections, the after-capture and after-upload flags (listed in FEATURES.md), destination choices, and the merge of a workflow's overrides onto defaults (ADR 008) |
