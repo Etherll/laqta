@@ -277,7 +277,11 @@ impl SettingsWindow {
         crate::close_guard::install(Self::close_guard, window, cx);
         // Nor must a window left mid-recording: the keys pressed now are meant for another app.
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.recording.take().is_some() {
+            if window.is_window_active() {
+                // One can have been plugged in or moved since.
+                this.monitors = Self::read_monitors(cx);
+                cx.notify();
+            } else if this.recording.take().is_some() {
                 this.rec_error = None;
                 this.sync_key_hook(window, cx);
                 cx.notify();
@@ -289,6 +293,10 @@ impl SettingsWindow {
         this.refresh_models(cx);
         this.refresh_integration(cx);
         this
+    }
+
+    fn read_monitors(cx: &App) -> Vec<laqta_domain::Monitor> {
+        crate::placement::layouts(cx).into_iter().map(|layout| layout.monitor).collect()
     }
 
     /// The window's state for `draft`, with every input showing the draft's values.
@@ -345,7 +353,7 @@ impl SettingsWindow {
             min_size,
             custom_region,
             picked_monitor: None,
-            monitors: crate::placement::layouts(cx).into_iter().map(|layout| layout.monitor).collect(),
+            monitors: Self::read_monitors(cx),
             window_title,
             sound_capture,
             sound_task,
@@ -714,6 +722,9 @@ impl SettingsWindow {
         let theme = self.draft.theme;
         settings_reset::reset(scope, &mut self.draft, &self.defaults);
         settings_reset::claim_reset(scope, &mut self.claimed);
+        if matches!(scope, Scope::Capture | Scope::All) {
+            self.picked_monitor = None;
+        }
         if matches!(scope, Scope::Models | Scope::All) {
             let (models, background) = (self.draft.models.clone(), self.draft.cloud.background);
             self.apply_now(
@@ -921,6 +932,8 @@ impl SettingsWindow {
         fresh.opened = std::mem::take(&mut self.opened);
         fresh.stored = std::mem::take(&mut self.stored);
         fresh.claimed = self.claimed;
+        // The draft holds no monitor for an empty area, so a pick made before the area is typed is kept here.
+        fresh.picked_monitor = self.picked_monitor.take();
         *self = fresh;
         // A reset mid-recording ends the recording: let the global hotkeys run again.
         self.sync_key_hook(window, cx);
@@ -4254,5 +4267,33 @@ fn page_header(page: Page) -> (&'static str, &'static str) {
         Page::Models => ("AI features", "Text recognition, background removal and image descriptions."),
         Page::Integration => ("Integration", "Start-up, the file manager menu and the browser extension."),
         Page::Data => ("Backup and import", "Back up your settings or bring them over from ShareX."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    #[gpui::test]
+    fn a_monitor_picked_for_an_empty_area_outlives_the_reset_of_another_page(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        install(cx, services(QueuedSpawner::default(), dir.path()));
+        cx.update(open);
+        let window = *cx.windows().last().expect("the settings window");
+        let mut vcx = VisualTestContext::from_window(window, cx);
+        vcx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().expect("the root view");
+            let view = root.read(cx).view().clone().downcast::<SettingsWindow>().expect("the settings view");
+            view.update(cx, |this, cx| {
+                this.picked_monitor = Some(Some("DP-2".into()));
+                this.reset(Scope::Naming, window, cx);
+                assert_eq!(this.area_monitor().as_deref(), Some("DP-2"));
+                this.reset(Scope::Capture, window, cx);
+                assert_eq!(this.picked_monitor, None, "a reset of the area resets its monitor");
+            });
+        });
     }
 }
