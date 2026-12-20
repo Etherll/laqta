@@ -5,7 +5,7 @@ use laqta_ports::PortError;
 use libwayshot::WayshotConnection;
 use wayland_client::protocol::wl_output::Transform;
 
-use super::layout::{OutputLayout, placed};
+use super::layout::{OutputLayout, output_scale, placed};
 
 fn fail(e: impl std::fmt::Display) -> PortError {
     PortError::Failed(format!("wayshot: {e}"))
@@ -44,13 +44,8 @@ fn to_layout(o: &libwayshot::output::OutputInfo) -> OutputLayout {
     let turned = matches!(o.transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270);
     let (w, h) = (o.physical_size.width, o.physical_size.height);
     let mode = if turned { (h, w) } else { (w, h) };
-    let (pixels, scale) = if mode.0 == 0 || mode.1 == 0 {
-        ((logical.width, logical.height), 1.0)
-    } else if logical.width == 0 {
-        (mode, 1.0)
-    } else {
-        (mode, mode.0 as f32 / logical.width as f32)
-    };
+    let pixels = if mode.0 == 0 || mode.1 == 0 { (logical.width, logical.height) } else { mode };
+    let scale = output_scale(mode, logical);
     OutputLayout { name: o.name.clone(), description: o.description.clone(), logical, pixels, scale, transform: o.transform }
 }
 

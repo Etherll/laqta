@@ -128,9 +128,9 @@ Settled on 2026-12-19: B6, B7, B15 and B29 stay in scope, and bugs nobody has re
 The Wayland adapters adopt the rule ADR 030 already sets for macOS, with one rounding correction. In order:
 
 1.  **Size**: a monitor's pixel size is its mode, with width and height swapped when it is turned by 90 or 270 degrees. It is never worked out from logical units. This fixes B15.
-2.  **Scale**: pixel width over logical width. Every Wayland adapter takes it from the same function.
+2.  **Scale**: pixel width over logical width, taken to the nearest step of 1/120 when both logical sides agree with that step. Compositors round or cut logical sizes to whole numbers, so the plain ratio is a little off. Every Wayland adapter takes it from the same function.
 3.  **Origin**: the logical origin times the largest scale among the monitors, rounded.
-4.  **Correction**: monitors are placed left to right for x, and top to bottom for y. If an origin lands less than one logical pixel (at the largest scale) from the far edge of a monitor it touches in the logical layout, it takes that edge. This removes rounding errors only. It never closes a real gap.
+4.  **Correction**: monitors are placed left to right for x, and top to bottom for y. An origin takes the far edge of a monitor it touches in the logical layout, if that monitor's pixels fill its logical size at the largest scale to within one logical pixel. This removes rounding errors only. It never closes a real gap.
 
 No frame is enlarged and no two monitor rectangles overlap, so a pixel names one monitor. Expected results, which are also the unit tests:
 

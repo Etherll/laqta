@@ -40,6 +40,7 @@ LAYOUTS = {
     "same": [((1920, 1080), 1, 0, (0, 0)), ((1920, 1080), 1, 0, (1920, 0))],
     "mixed": [((1920, 1080), 1, 0, (0, 0)), ((3840, 2160), 2, 0, (1920, 0))],
     "fractional": [((2560, 1440), 1.5, 0, (0, 0)), ((1920, 1080), 1, 0, (1707, 0))],
+    "same-fractional": [((3840, 2160), 1.5, 0, (0, 0)), ((2560, 1440), 1.5, 0, (2560, 0))],
     "rotated": [((1920, 1080), 1, 0, (0, 0)), ((1920, 1080), 1, 90, (1920, 0))],
     "left": [((3840, 2160), 2, 0, (0, 0)), ((1920, 1080), 1, 0, (-1920, 0))],
     "above": [((1920, 1080), 1, 0, (0, 0)), ((1920, 1080), 1, 0, (0, -1080))],
@@ -559,13 +560,15 @@ class Run:
         self.stop()
         # Every output at the largest scale, with the nearest pixel, measured between pixel centres.
         nearest = lambda size, source: (2 * np.arange(size) + 1) * source // (2 * size)
-        largest = max(o.pixels[0] / o.w for o in self.outputs)
+        # A half rounds up, as in Laqta. Python's own round takes it to the even number.
+        whole = lambda value: int(value + 0.5)
+        largest = max(o.scale for o in self.outputs)
         left, top = min(o.x for o in self.outputs), min(o.y for o in self.outputs)
         places = []
         for o, shot in zip(self.outputs, self.expected):
-            same = abs(o.pixels[0] / o.w - largest) < 0.01
-            w, h = o.pixels if same else (round(o.w * largest), round(o.h * largest))
-            places.append((round((o.x - left) * largest), round((o.y - top) * largest), w, h, shot))
+            same = o.scale == largest
+            w, h = o.pixels if same else (whole(o.w * largest), whole(o.h * largest))
+            places.append((whole((o.x - left) * largest), whole((o.y - top) * largest), w, h, shot))
         want = np.zeros((max(p[1] + p[3] for p in places), max(p[0] + p[2] for p in places), 3), np.uint8)
         for x, y, w, h, shot in places:
             want[y : y + h, x : x + w] = shot[nearest(h, shot.shape[0])[:, None], nearest(w, shot.shape[1])]

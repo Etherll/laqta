@@ -14,9 +14,9 @@ On Wayland, frames use one scale for the whole desktop, the largest. The overlay
 
 2. **Each monitor keeps its own pixels on Wayland (phase 2).** The Wayland adapters follow the rule ADR 030 sets for macOS, with one rounding correction. In order:
    - **Size.** The mode, with width and height swapped when the monitor is turned by 90 or 270 degrees. Never worked out from logical units.
-   - **Scale.** Pixel width over logical width. Every Wayland adapter takes it from one function.
+   - **Scale.** Pixel width over logical width, taken to the nearest step of 1/120 when both logical sides agree with that step, because compositors round logical sizes. Every Wayland adapter takes it from one function.
    - **Origin.** The logical origin times the largest scale among the monitors, rounded.
-   - **Correction.** An origin less than one logical pixel (at the largest scale) from the far edge of a monitor it touches in the logical layout takes that edge. This removes rounding error only. It never closes a real gap.
+   - **Correction.** An origin takes the far edge of a monitor it touches in the logical layout, if that monitor's pixels fill its logical size at the largest scale to within one logical pixel. This removes rounding error only. It never closes a real gap.
 
    Conversion is per monitor. A rectangle takes the scale of the monitor under its centre, as on macOS. No frame is enlarged, and no two monitor rectangles overlap, so a pixel names one monitor.
 

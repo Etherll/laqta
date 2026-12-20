@@ -78,6 +78,21 @@ pub fn to_logical(x: i32, y: i32, outputs: &[OutputLayout]) -> Option<(f64, f64)
     Some((f64::from(o.logical.x) + (f64::from(x) - f64::from(r.x)) / kx, f64::from(o.logical.y) + (f64::from(y) - f64::from(r.y)) / ky))
 }
 
+/// The scale of an output that shows `pixels` on `logical`. Compositors round a logical side or cut it to a whole
+/// number, so the ratio of the two is a little off: 2560 over 1706 for 1.5. They set scales in steps of 1/120
+/// (wp_fractional_scale_v1), so the nearest step is the scale where both sides agree with it, and the ratio
+/// elsewhere. 1.0 where a size is empty.
+pub fn output_scale(pixels: (u32, u32), logical: PhysRect) -> f32 {
+    if pixels.0 == 0 || pixels.1 == 0 || logical.width == 0 {
+        return 1.0;
+    }
+    let ratio = f64::from(pixels.0) / f64::from(logical.width);
+    let step = (ratio * 120.0).round() / 120.0;
+    let agrees = |pixels: u32, logical: u32| (f64::from(pixels) / step - f64::from(logical)).abs() < 1.0;
+    let stepped = step > 0.0 && agrees(pixels.0, logical.width) && agrees(pixels.1, logical.height);
+    (if stepped { step } else { ratio }) as f32
+}
+
 /// The largest output scale that is finite and positive, or 1.0 when none is.
 fn largest_scale(outputs: &[OutputLayout]) -> f64 {
     outputs.iter().map(|o| o.scale).filter(|s| s.is_finite() && *s > 0.0).reduce(f32::max).map_or(1.0, f64::from)
@@ -115,15 +130,15 @@ fn distance(r: &PhysRect, x: f64, y: f64) -> f64 {
 /// One side of a room: the logical side at the largest scale, unless it is within one largest-scale unit
 /// of the pixel side. Then the pixel side is used, so equal scales give room == rect.
 fn room_side(logical: u32, pixels: u32, s_max: f64) -> u32 {
-    let at_scale = (f64::from(logical) * s_max).round();
-    if (at_scale - f64::from(pixels)).abs() < s_max { pixels } else { at_scale as u32 }
+    let at_scale = f64::from(logical) * s_max;
+    if (at_scale - f64::from(pixels)).abs() < s_max { pixels } else { at_scale.round() as u32 }
 }
 
 /// Each output's pixel origin along one axis (x when horizontal). An output starts at its logical origin
 /// times s_max, and is pushed past the pixel far edge of every output placed before it that ends at or
-/// before its origin. Where one of those ends exactly at the origin and the two meet across the axis, the
-/// start is that edge when the start is less than s_max past it, which closes a rounding overshoot. A gap
-/// of one s_max or more is kept, and so is the gap mixed scales leave.
+/// before its origin. Where one of those ends exactly at the origin, the two meet across the axis and its pixels
+/// fill its room, the start is that edge: logical sizes are rounded, so the origin at s_max can lie a little past
+/// it, and more so further along a row. Any other gap is kept, and so is the gap mixed scales leave.
 fn place_axis(outputs: &[OutputLayout], s_max: f64, horizontal: bool) -> Vec<i64> {
     // Along the axis: (origin, length) in logical units. Across it: the same.
     let along = |o: &OutputLayout| -> (i64, i64) {
@@ -140,7 +155,7 @@ fn place_axis(outputs: &[OutputLayout], s_max: f64, horizontal: bool) -> Vec<i64
             (i64::from(o.logical.x), i64::from(o.logical.width))
         }
     };
-    let pixels = |o: &OutputLayout| -> i64 { i64::from(if horizontal { o.pixels.0 } else { o.pixels.1 }) };
+    let pixels = |o: &OutputLayout| -> u32 { if horizontal { o.pixels.0 } else { o.pixels.1 } };
     let mut order: Vec<usize> = (0..outputs.len()).collect();
     order.sort_by_key(|&i| (along(&outputs[i]).0, across(&outputs[i]).0));
     let mut start = vec![0i64; outputs.len()];
@@ -148,7 +163,7 @@ fn place_axis(outputs: &[OutputLayout], s_max: f64, horizontal: bool) -> Vec<i64
         let (origin, _) = along(&outputs[i]);
         let (cross, cross_len) = across(&outputs[i]);
         // The largest pixel far edge among earlier outputs ending at or before the origin, and the largest
-        // among those that end exactly at it and meet this output across the axis.
+        // among those that end exactly at it, meet this output across the axis and leave no gap of their own.
         let mut far: Option<i64> = None;
         let mut touch: Option<i64> = None;
         for &j in &order[..k] {
@@ -156,18 +171,20 @@ fn place_axis(outputs: &[OutputLayout], s_max: f64, horizontal: bool) -> Vec<i64
             if j_origin + j_len > origin {
                 continue;
             }
-            let j_far = start[j] + pixels(&outputs[j]);
+            let j_pixels = pixels(&outputs[j]);
+            let j_far = start[j] + i64::from(j_pixels);
             far = far.max(Some(j_far));
             let (j_cross, j_cross_len) = across(&outputs[j]);
             let meet = j_cross <= cross + cross_len && cross <= j_cross + j_cross_len;
-            if j_origin + j_len == origin && meet {
+            let fills = u32::try_from(j_len).is_ok_and(|len| room_side(len, j_pixels, s_max) == j_pixels);
+            if j_origin + j_len == origin && meet && fills {
                 touch = touch.max(Some(j_far));
             }
         }
         let at_scale = (origin as f64 * s_max).round() as i64;
         start[i] = match far {
             None => at_scale,
-            Some(f) if touch == Some(f) && (at_scale as f64) < f as f64 + s_max => f,
+            Some(f) if touch == Some(f) => f,
             Some(f) => at_scale.max(f),
         };
     }
@@ -317,6 +334,54 @@ mod tests {
                 "{window:?} origin came back at {ox}, {oy}"
             );
         }
+    }
+
+    #[test]
+    fn outputs_of_one_fractional_scale_touch_and_fill_their_rooms() {
+        // sway cuts a logical side to a whole number: 1440p at 1.5 is 1706 wide, and 2160p at 1.5 is 2560 wide.
+        let sizes = [((3840, 2160), (2560, 1440)), ((2560, 1440), (1706, 960)), ((2560, 1440), (1706, 960))];
+        for order in [[0, 1, 2], [1, 2, 0], [1, 0, 2]] {
+            let mut x = 0;
+            let mut outputs = Vec::new();
+            for i in order {
+                let (pixels, (width, height)) = sizes[i];
+                let logical = rect(x, 0, width, height);
+                outputs.push(OutputLayout { scale: output_scale(pixels, logical), ..output("", logical, pixels) });
+                x += width as i32;
+            }
+            assert!(outputs.iter().all(|o| o.scale == 1.5), "{outputs:?}");
+            let mut edge = 0;
+            for (monitor, room) in placed(&outputs) {
+                assert_eq!((monitor.rect.x, room), (edge, monitor.rect), "{order:?}");
+                edge += monitor.rect.width as i32;
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_rounded_up_outputs_has_no_gap() {
+        // 2560 / 1.5 rounded up is 1707, so each logical origin is half a pixel more past the pixels before it.
+        let row: Vec<OutputLayout> =
+            (0..6).map(|i| OutputLayout { scale: 1.5, ..output("", rect(i * 1707, 0, 1707, 960), (2560, 1440)) }).collect();
+        assert_eq!(origins(&row), (0..6).map(|i| (i * 2560, 0)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_room_side_is_compared_before_it_is_rounded() {
+        // 1440 / 1.9 is cut to 757, which is 1438.3 px at 1.9.
+        assert_eq!(room_side(757, 1440, 1.9), 1440);
+        assert_eq!(room_side(1080, 1080, 2.0), 2160);
+    }
+
+    #[test]
+    fn a_scale_is_the_step_of_a_120th_its_sizes_allow() {
+        assert_eq!(output_scale((2560, 1440), rect(0, 0, 1706, 960)), 1.5);
+        assert_eq!(output_scale((1440, 2560), rect(0, 0, 960, 1707)), 1.5);
+        assert_eq!(output_scale((3840, 2160), rect(0, 0, 3339, 1878)), 1.15);
+        // GNOME picks scales that give whole logical sizes, such as 2400 / 1370: no 120th fits.
+        assert_eq!(output_scale((2400, 1600), rect(0, 0, 1370, 913)), 2400.0 / 1370.0);
+        assert_eq!(output_scale((0, 0), rect(0, 0, 100, 100)), 1.0);
+        assert_eq!(output_scale((100, 100), rect(0, 0, 0, 0)), 1.0);
     }
 
     #[test]
