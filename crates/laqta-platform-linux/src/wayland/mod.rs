@@ -3,6 +3,8 @@ pub mod capture_portal;
 pub mod capture_wayshot;
 pub mod exclude_kwin;
 pub mod float_sway;
+pub mod hdr;
+mod hdr_probe;
 pub mod highlight_kwin;
 pub mod hover_kwin;
 pub mod hover_sway;
@@ -25,7 +27,7 @@ impl ScreenSource for WaylandScreen {
 
     /// The portal takes no request: it draws the pointer or not as the desktop does.
     fn capture(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Vec<Frame>, PortError>> {
-        let cursor = request.show_cursor;
+        let CaptureRequest { show_cursor: cursor, hdr_tonemap, .. } = request;
         Box::pin(async move {
             // Plasma's portal draws the pointer into the picture; KWin itself can leave it out.
             if hover_kwin::is_kde(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref()) {
@@ -34,7 +36,7 @@ impl ScreenSource for WaylandScreen {
                     Err(e) => tracing::info!("KWin capture failed ({e}); trying the other sources"),
                 }
             }
-            match blocking::unblock(move || capture_wayshot::capture_all(cursor)).await {
+            match blocking::unblock(move || capture_wayshot::capture_all(cursor, hdr_tonemap)).await {
                 Ok(frames) => Ok(frames),
                 Err(e) => {
                     tracing::info!("wayshot capture failed ({e}); trying the Screenshot portal");

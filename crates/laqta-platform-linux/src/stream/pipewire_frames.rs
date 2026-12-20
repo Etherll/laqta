@@ -30,7 +30,9 @@ use pipewire::spa::pod::{Pod, Value};
 use pipewire::spa::utils::{Direction, SpaTypes};
 use pipewire::stream::{StreamFlags, StreamRc, StreamState};
 
+use super::hdr_white::HdrWhite;
 use super::screencast::Cast;
+use crate::wayland::hdr::{self, Converter};
 
 /// Frames waiting between the PipeWire thread and `next_frame`. When full, the oldest goes.
 const QUEUE_CAPACITY: usize = 2;
@@ -75,7 +77,8 @@ impl PipeWireFrames {
     /// in physical pixels. The stream's position (zero when the portal gives none) is subtracted from
     /// it to find the crop. When the portal did give a position, `start` waits for the stream's size
     /// and fails with `StartError::AreaOffStream` if the crop does not lie inside the stream.
-    pub fn start(cast: Cast, area: PhysRect, fps: u32) -> Result<Self, StartError> {
+    /// While `hdr_white` has a level, the stream holds raw HDR pixels, which are converted to sRGB.
+    pub fn start(cast: Cast, area: PhysRect, fps: u32, hdr_white: HdrWhite) -> Result<Self, StartError> {
         let (ox, oy) = cast.position.unwrap_or((0, 0));
         let crop =
             Crop { x: i64::from(area.x) - i64::from(ox), y: i64::from(area.y) - i64::from(oy), width: area.width, height: area.height };
@@ -95,7 +98,7 @@ impl PipeWireFrames {
             session: Some(session.into_inner()),
             last: None,
         };
-        let job = Job { crop, placement, fps, check_area };
+        let job = Job { crop, placement, fps, check_area, hdr_white };
         let thread = thread::Builder::new()
             .name("laqta-pipewire".into())
             .spawn({
@@ -248,6 +251,7 @@ struct Job {
     fps: u32,
     /// Whether to fail when the crop is not inside the stream (the portal gave a position).
     check_area: bool,
+    hdr_white: HdrWhite,
 }
 
 /// Where the recording area sits on the stream, to place the crop once the stream's pixel size is
@@ -289,28 +293,35 @@ pub(crate) struct Crop {
 }
 
 /// Where a negotiated format keeps blue, green and red in a pixel, and how many bytes a pixel takes.
-/// An alpha or padding byte is ignored.
+/// An alpha or padding byte is ignored. A pixel of `ten_bit` is a little-endian word instead, and the
+/// positions count 10-bit fields from its low end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Channels {
     bytes: usize,
     blue: usize,
     green: usize,
     red: usize,
+    ten_bit: bool,
 }
 
 impl Channels {
     /// BGRx and BGRA, Laqta's own order.
-    pub(crate) const BGRX: Self = Self { bytes: 4, blue: 0, green: 1, red: 2 };
+    pub(crate) const BGRX: Self = Self { bytes: 4, blue: 0, green: 1, red: 2, ten_bit: false };
     /// RGBx and RGBA.
-    pub(crate) const RGBX: Self = Self { bytes: 4, blue: 2, green: 1, red: 0 };
+    pub(crate) const RGBX: Self = Self { bytes: 4, blue: 2, green: 1, red: 0, ten_bit: false };
     /// xBGR and ABGR.
-    pub(crate) const XBGR: Self = Self { bytes: 4, blue: 1, green: 2, red: 3 };
+    pub(crate) const XBGR: Self = Self { bytes: 4, blue: 1, green: 2, red: 3, ten_bit: false };
     /// xRGB and ARGB.
-    pub(crate) const XRGB: Self = Self { bytes: 4, blue: 3, green: 2, red: 1 };
+    pub(crate) const XRGB: Self = Self { bytes: 4, blue: 3, green: 2, red: 1, ten_bit: false };
     /// Packed 24-bit BGR.
-    pub(crate) const BGR: Self = Self { bytes: 3, blue: 0, green: 1, red: 2 };
+    pub(crate) const BGR: Self = Self { bytes: 3, blue: 0, green: 1, red: 2, ten_bit: false };
     /// Packed 24-bit RGB, the only shared-memory format some wlroots compositors offer.
-    pub(crate) const RGB: Self = Self { bytes: 3, blue: 2, green: 1, red: 0 };
+    pub(crate) const RGB: Self = Self { bytes: 3, blue: 2, green: 1, red: 0, ten_bit: false };
+
+    /// xBGR and ABGR with 10 bits a channel, what wlroots compositors offer for an HDR screen.
+    pub(crate) const XBGR10: Self = Self { bytes: 4, blue: 2, green: 1, red: 0, ten_bit: true };
+    /// xRGB and ARGB with 10 bits a channel.
+    pub(crate) const XRGB10: Self = Self { bytes: 4, blue: 0, green: 1, red: 2, ten_bit: true };
 
     fn of(format: VideoFormat) -> Option<Self> {
         Some(match format {
@@ -320,8 +331,21 @@ impl Channels {
             VideoFormat::xRGB | VideoFormat::ARGB => Self::XRGB,
             VideoFormat::BGR => Self::BGR,
             VideoFormat::RGB => Self::RGB,
+            VideoFormat::xBGR_210LE | VideoFormat::ABGR_210LE => Self::XBGR10,
+            VideoFormat::xRGB_210LE | VideoFormat::ARGB_210LE => Self::XRGB10,
             _ => return None,
         })
+    }
+
+    /// A pixel's red, green and blue codes, in the format's own depth.
+    #[inline]
+    fn codes(self, px: &[u8]) -> [u16; 3] {
+        let at = [self.red, self.green, self.blue];
+        if self.ten_bit {
+            let fields = px.first_chunk().map_or([0; 3], |word| hdr::unpack10(*word));
+            return at.map(|i| fields.get(i).copied().unwrap_or(0));
+        }
+        at.map(|i| px.get(i).copied().unwrap_or(0).into())
     }
 }
 
@@ -332,6 +356,8 @@ pub(crate) struct Source<'a> {
     pub width: u32,
     pub height: u32,
     pub order: Channels,
+    /// Set when the pixels are raw HDR ones, to convert to sRGB.
+    pub hdr: Option<&'a Converter>,
 }
 
 /// Copies `crop` out of `src` as BGRA with alpha 255. Pixels outside the frame are black, and so is
@@ -344,13 +370,24 @@ pub(crate) fn crop_bgra(src: &Source<'_>, crop: Crop) -> Arc<[u8]> {
     let columns = visible(crop.x, width, src.width);
     let sx = usize::try_from(crop.x + columns.start as i64).unwrap_or(0);
     if !columns.is_empty() && width > 0 {
-        for (row, line) in pixels.chunks_exact_mut(width * 4).enumerate() {
-            let Some(sy) = visible_index(crop.y + row as i64, src.height) else { continue };
+        let copy_row = |row: usize, line: &mut [u8]| {
+            let Some(sy) = visible_index(crop.y + row as i64, src.height) else { return };
             let size = src.order.bytes;
             let from = src.bytes.get(sy * src.stride..).and_then(|from| from.get(sx * size..(sx + columns.len()) * size));
             let to = line.get_mut(columns.start * 4..columns.end * 4);
-            let (Some(from), Some(to)) = (from, to) else { continue };
-            if src.order == Channels::BGRX {
+            let (Some(from), Some(to)) = (from, to) else { return };
+            if let Some(converter) = src.hdr {
+                let mut convert = converter.run();
+                for (dst, px) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.chunks_exact(size)) {
+                    let [r, g, b] = convert(src.order.codes(px));
+                    *dst = [b, g, r, 0];
+                }
+            } else if src.order.ten_bit {
+                for (dst, px) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.chunks_exact(size)) {
+                    let [r, g, b] = src.order.codes(px).map(|c| (c >> 2) as u8);
+                    *dst = [b, g, r, 0];
+                }
+            } else if src.order == Channels::BGRX {
                 to.copy_from_slice(from);
             } else {
                 let Channels { blue, green, red, .. } = src.order;
@@ -360,6 +397,11 @@ pub(crate) fn crop_bgra(src: &Source<'_>, crop: Crop) -> Arc<[u8]> {
                     }
                 }
             }
+        };
+        if src.hdr.is_some() {
+            hdr::each_row(pixels, width * 4, copy_row);
+        } else {
+            pixels.chunks_exact_mut(width * 4).enumerate().for_each(|(row, line)| copy_row(row, line));
         }
     }
     for px in pixels.as_chunks_mut::<4>().0 {
@@ -400,7 +442,7 @@ struct BufferInfo {
 
 /// The crop of one buffer, or `None` when the buffer should not become a frame: the producer flagged
 /// it corrupted, it does not fit the negotiated format, or it holds fewer bytes than the frame needs.
-fn crop_buffer(format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
+fn crop_buffer(hdr: Option<&Converter>, format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
     if buffer.corrupted {
         return None;
     }
@@ -421,7 +463,7 @@ fn crop_buffer(format: Negotiated, crop: Crop, mapped: &[u8], buffer: BufferInfo
         return None;
     }
     let bytes = mapped.get(buffer.offset..buffer.offset.checked_add(buffer.size)?)?;
-    let src = Source { bytes, stride, width: format.width, height: format.height, order: format.order };
+    let src = Source { bytes, stride, width: format.width, height: format.height, order: format.order, hdr };
     Some(crop_bgra(&src, crop))
 }
 
@@ -447,6 +489,7 @@ struct Frames {
     placement: Placement,
     check_area: bool,
     format: Option<Negotiated>,
+    hdr: Hdr,
     /// Answers `start` once the stream has a usable format, or has failed before it got one.
     ready: Option<mpsc::Sender<Result<(), StartError>>>,
 }
@@ -511,8 +554,27 @@ impl Frames {
     }
 
     /// The crop of one buffer, or `None` when the buffer does not become a frame.
-    fn frame(&self, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
-        crop_buffer(self.format?, self.crop, mapped, buffer)
+    fn frame(&mut self, mapped: &[u8], buffer: BufferInfo) -> Option<Arc<[u8]>> {
+        let format = self.format?;
+        crop_buffer(self.hdr.converter(format.order.ten_bit), format, self.crop, mapped, buffer)
+    }
+}
+
+/// The conversion of a stream's raw HDR pixels.
+struct Hdr {
+    white: HdrWhite,
+    converter: Option<Converter>,
+}
+
+impl Hdr {
+    /// The converter for the next frame, if it needs one. It is made again when the white level or
+    /// the depth of the pixels has changed, as both do when HDR is switched while recording.
+    fn converter(&mut self, ten_bit: bool) -> Option<&Converter> {
+        let wanted = self.white.get().map(|white| (if ten_bit { 10 } else { 8 }, white));
+        if self.converter.as_ref().map(Converter::made_for) != wanted {
+            self.converter = wanted.map(|(bits, white)| Converter::new(bits, white));
+        }
+        self.converter.as_ref()
     }
 }
 
@@ -569,6 +631,7 @@ fn run(
             placement: job.placement,
             check_area: job.check_area,
             format: None,
+            hdr: Hdr { white: job.hdr_white, converter: None },
             ready: Some(ready.clone()),
         })
         .state_changed(|_, frames, old, new| {
@@ -632,7 +695,7 @@ fn fail(ready: &mpsc::Sender<Result<(), StartError>>, message: String) {
     let _ = ready.send(Err(StartError::Other(PortError::Failed(message))));
 }
 
-/// The `EnumFormat` pod the stream asks for: raw video in any 8-bit RGB layout `Channels` reads, at
+/// The `EnumFormat` pod the stream asks for: raw video in any RGB layout `Channels` reads, at
 /// any size and up to the requested rate (as `framerate` and `maxFramerate`). It names no modifier, so
 /// the producer hands over shared-memory buffers.
 fn format_pod(fps: u32) -> Result<Vec<u8>, String> {
@@ -657,7 +720,11 @@ fn format_pod(fps: u32) -> Result<Vec<u8>, String> {
             VideoFormat::xRGB,
             VideoFormat::ARGB,
             VideoFormat::RGB,
-            VideoFormat::BGR
+            VideoFormat::BGR,
+            VideoFormat::xBGR_210LE,
+            VideoFormat::ABGR_210LE,
+            VideoFormat::xRGB_210LE,
+            VideoFormat::ARGB_210LE
         ),
         pipewire::spa::pod::property!(
             FormatProperties::VideoSize,
@@ -704,7 +771,7 @@ mod tests {
     use super::*;
 
     fn source(bytes: &[u8], stride: usize, width: u32, height: u32, order: Channels) -> Source<'_> {
-        Source { bytes, stride, width, height, order }
+        Source { bytes, stride, width, height, order, hdr: None }
     }
 
     #[test]
@@ -745,6 +812,76 @@ mod tests {
     }
 
     #[test]
+    fn ten_bit_pixels_are_cut_to_eight() {
+        let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
+        // Fields from the low end: 40, 400, 1023.
+        let word = (40u32 | 400 << 10 | 1023 << 20).to_le_bytes();
+        assert_eq!(&*crop_bgra(&source(&word, 4, 1, 1, Channels::XBGR10), crop), [255, 100, 10, 255]);
+        assert_eq!(&*crop_bgra(&source(&word, 4, 1, 1, Channels::XRGB10), crop), [10, 100, 255, 255]);
+    }
+
+    #[test]
+    fn hdr_pixels_are_converted_in_either_order_and_depth() {
+        let white = 203.0;
+        // SDR white in PQ, beside black, with a column outside the frame.
+        let bytes = [(594u32 | 594 << 10 | 594 << 20).to_le_bytes(), [0; 4]].concat();
+        let crop = Crop { x: 0, y: 0, width: 3, height: 1 };
+        let expected = [255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        let ten = Converter::new(10, white);
+        for order in [Channels::XBGR10, Channels::XRGB10] {
+            assert_eq!(&*crop_bgra(&Source { hdr: Some(&ten), ..source(&bytes, 8, 2, 1, order) }, crop), expected);
+        }
+        // Red in BT.2020 is a red in sRGB, whichever end of the pixel it sits at.
+        let eight = Converter::new(8, white);
+        for (order, red) in [(Channels::RGBX, [148, 0, 0, 0]), (Channels::BGRX, [0, 0, 148, 0])] {
+            let one = Crop { width: 1, ..crop };
+            assert_eq!(&*crop_bgra(&Source { hdr: Some(&eight), ..source(&red, 4, 1, 1, order) }, one), [0, 0, 255, 255]);
+        }
+    }
+
+    /// How long the worst frame takes to convert: 4K where no two neighbours are alike. Run it with
+    /// `taskset -c 0-3 cargo test --release -p laqta-platform-linux -- --ignored --nocapture a_4k_frame`
+    /// to see a 4-CPU machine; a 60 fps recording has 16.7 ms a frame.
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_4k_frame_of_noise_is_converted_in_time() {
+        let (width, height) = (3840u32, 2160u32);
+        let mut seed = 1u32;
+        let bytes: Vec<u8> = (0..width * height)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 2).to_le_bytes()
+            })
+            .collect();
+        let converter = Converter::new(10, 203.0);
+        let frame = Source { hdr: Some(&converter), ..source(&bytes, width as usize * 4, width, height, Channels::XBGR10) };
+        let crop = Crop { x: 0, y: 0, width, height };
+        let best = (0..20).map(|_| (Instant::now(), crop_bgra(&frame, crop)).0.elapsed()).min().unwrap_or_default();
+        println!("{} CPUs: {:.1} ms", thread::available_parallelism().map_or(1, usize::from), best.as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn the_conversion_follows_hdr_being_switched_while_recording() {
+        let white = HdrWhite::default();
+        let mut hdr = Hdr { white: white.clone(), converter: None };
+        let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
+        // SDR white where it sits at 203 cd/m², in 10 bits and in 8.
+        let ten = (594u32 | 594 << 10 | 594 << 20).to_le_bytes();
+        let mut frame = |bytes: &[u8], order: Channels| {
+            let converter = hdr.converter(order.ten_bit);
+            crop_bgra(&Source { hdr: converter, ..source(bytes, 4, 1, 1, order) }, crop)[0]
+        };
+        assert_eq!(frame(&ten, Channels::XBGR10), 148, "no HDR: the pixel is only cut to 8 bits");
+        white.set(Some(203.0));
+        assert_eq!(frame(&ten, Channels::XBGR10), 255);
+        assert_eq!(frame(&[148; 4], Channels::BGRX), 255, "the stream changed to 8 bits");
+        white.set(Some(406.0));
+        assert!(frame(&[148; 4], Channels::BGRX) < 200, "white is twice as bright now");
+        white.set(None);
+        assert_eq!(frame(&[148; 4], Channels::BGRX), 148);
+    }
+
+    #[test]
     fn a_leading_alpha_or_padding_byte_is_skipped() {
         let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
         assert_eq!(&*crop_bgra(&source(&[9, 1, 2, 3], 4, 1, 1, Channels::XRGB), crop), [3, 2, 1, 255]);
@@ -753,7 +890,16 @@ mod tests {
 
     #[test]
     fn every_offered_format_is_one_the_crop_reads() {
-        for format in [VideoFormat::RGB, VideoFormat::BGR, VideoFormat::BGRx, VideoFormat::ARGB, VideoFormat::xBGR, VideoFormat::RGBA] {
+        for format in [
+            VideoFormat::RGB,
+            VideoFormat::BGR,
+            VideoFormat::BGRx,
+            VideoFormat::ARGB,
+            VideoFormat::xBGR,
+            VideoFormat::RGBA,
+            VideoFormat::xBGR_210LE,
+            VideoFormat::ARGB_210LE,
+        ] {
             assert!(Channels::of(format).is_some(), "{format:?}");
         }
         assert_eq!(Channels::of(VideoFormat::I420), None);
@@ -763,8 +909,8 @@ mod tests {
     fn a_packed_rgb_buffer_needs_three_bytes_a_pixel() {
         let format = Negotiated { order: Channels::RGB, width: 2, height: 2 };
         // Two rows of 6 bytes: 12 is enough, where a 4-byte format would need 16.
-        assert!(crop_buffer(format, WHOLE, &[7u8; 12], buffer(12)).is_some());
-        assert!(crop_buffer(format, WHOLE, &[7u8; 12], buffer(11)).is_none());
+        assert!(crop_buffer(None, format, WHOLE, &[7u8; 12], buffer(12)).is_some());
+        assert!(crop_buffer(None, format, WHOLE, &[7u8; 12], buffer(11)).is_none());
     }
 
     #[test]
@@ -925,21 +1071,21 @@ mod tests {
     #[test]
     fn a_corrupted_buffer_is_skipped() {
         let bytes = [7u8; 16];
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &bytes, buffer(16)).is_some());
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &bytes, BufferInfo { corrupted: true, ..buffer(16) }).is_none());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &bytes, buffer(16)).is_some());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &bytes, BufferInfo { corrupted: true, ..buffer(16) }).is_none());
     }
 
     #[test]
     fn a_buffer_shorter_than_the_frame_is_skipped() {
         let bytes = [7u8; 16];
         // The chunk says 12 bytes of the 16 that 2x2 needs, and an empty chunk has nothing at all.
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &bytes, buffer(12)).is_none());
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &bytes, buffer(0)).is_none());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &bytes, buffer(12)).is_none());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &bytes, buffer(0)).is_none());
         // The chunk is long enough but the mapping is not.
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &bytes[..8], buffer(16)).is_none());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &bytes[..8], buffer(16)).is_none());
         // Padding after the last row is not needed: 2 rows of stride 12, the last one 8 bytes.
         let padded = BufferInfo { stride: 12, ..buffer(20) };
-        assert!(crop_buffer(negotiated(2, 2), WHOLE, &[7u8; 24], padded).is_some());
+        assert!(crop_buffer(None, negotiated(2, 2), WHOLE, &[7u8; 24], padded).is_some());
     }
 
     #[test]
@@ -947,7 +1093,7 @@ mod tests {
         let mut bytes = vec![0xEE; 4];
         bytes.extend([1, 2, 3, 0]);
         let crop = Crop { x: 0, y: 0, width: 1, height: 1 };
-        let out = crop_buffer(negotiated(1, 1), crop, &bytes, BufferInfo { offset: 4, ..buffer(4) });
+        let out = crop_buffer(None, negotiated(1, 1), crop, &bytes, BufferInfo { offset: 4, ..buffer(4) });
         assert_eq!(out.as_deref(), Some(&[1, 2, 3, 255][..]));
     }
 

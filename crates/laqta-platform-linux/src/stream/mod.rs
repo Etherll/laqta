@@ -2,16 +2,19 @@
 //! frames from a ScreenCast portal stream through PipeWire. Audio devices come from `pactl`.
 
 mod audio;
+mod hdr_white;
 mod pipewire_frames;
 mod screencast;
 mod x11;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use laqta_domain::PhysRect;
 use laqta_domain::record::AudioDevice;
 use laqta_ports::{BoxFuture, PortError, RecordingInput, ScreenStream, VideoSource};
 
+use self::hdr_white::HdrWhite;
 use self::pipewire_frames::StartError;
 use crate::session::Session;
 
@@ -21,11 +24,12 @@ pub struct LinuxScreenStream {
     session: Session,
     token: Mutex<Option<String>>,
     on_token: Arc<dyn Fn(String) + Send + Sync>,
+    hdr_tonemap: AtomicBool,
 }
 
 impl LinuxScreenStream {
     pub fn new(session: Session, restore_token: Option<String>, on_token: Arc<dyn Fn(String) + Send + Sync>) -> Self {
-        Self { session, token: Mutex::new(restore_token), on_token }
+        Self { session, token: Mutex::new(restore_token), on_token, hdr_tonemap: AtomicBool::new(true) }
     }
 
     fn restore_token(&self) -> Option<String> {
@@ -49,13 +53,20 @@ impl LinuxScreenStream {
 
     async fn open_wayland(&self, area: PhysRect, show_cursor: bool, fps: u32, audio: &[AudioDevice]) -> Result<RecordingInput, PortError> {
         let area = even_area(area)?;
+        // The portal on a wlroots compositor passes on the same pixels a screenshot gets.
+        let hdr_white = if self.hdr_tonemap.load(Ordering::Relaxed) {
+            blocking::unblock(move || HdrWhite::following(area)).await
+        } else {
+            HdrWhite::default()
+        };
         let (frames, next) = loop {
             let token = self.restore_token();
             let mut cast = screencast::start(token.as_deref(), show_cursor).await?;
             // Saved only once the stream holds the area, so a token for the wrong screen is not kept.
             let next = cast.restore_token.take();
+            let hdr_white = hdr_white.clone();
             // Connecting to PipeWire blocks (and so does dropping the frames), so it runs off the async worker.
-            match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, fps)).await {
+            match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, fps, hdr_white)).await {
                 Ok(frames) => break (frames, next),
                 Err(StartError::AreaOffStream(message)) => {
                     // The remembered screen is not the one the area is on: ask, unless the user just chose it.
@@ -83,6 +94,10 @@ impl ScreenStream for LinuxScreenStream {
                 Session::Wayland => self.open_wayland(area, show_cursor, fps, &audio).await,
             }
         })
+    }
+
+    fn set_hdr_tonemap(&self, on: bool) {
+        self.hdr_tonemap.store(on, Ordering::Relaxed);
     }
 
     fn audio_devices(&self) -> BoxFuture<'_, Result<Vec<AudioDevice>, PortError>> {

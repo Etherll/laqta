@@ -691,9 +691,14 @@ pub struct FakeScreenStream {
     pub hang: Mutex<bool>,
     /// `Some` lists these cameras; `None` is a platform whose recorder picks the first camera.
     pub cameras: Mutex<Option<Vec<String>>>,
+    /// Every value `set_hdr_tonemap` was called with, in order.
+    pub hdr_tonemap: Mutex<Vec<bool>>,
 }
 
 impl crate::ScreenStream for FakeScreenStream {
+    fn set_hdr_tonemap(&self, on: bool) {
+        self.hdr_tonemap.lock().unwrap().push(on);
+    }
     fn camera_devices(&self) -> BoxFuture<'_, Result<Vec<String>, PortError>> {
         let cameras = self.cameras.lock().unwrap().clone();
         Box::pin(async move { cameras.ok_or_else(|| PortError::Unsupported("the recorder picks the first camera".into())) })
