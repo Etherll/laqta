@@ -31,6 +31,7 @@ use tempfile::TempDir;
 
 struct H {
     app: Arc<App>,
+    screen: Arc<FakeScreen>,
     highlighter: Arc<laqta_ports::fakes::FakeHighlighter>,
     overlay: Arc<FakeOverlay>,
     spawner: Arc<InlineSpawner>,
@@ -85,23 +86,33 @@ struct Swap {
     notifier: Option<Arc<dyn Notifier>>,
 }
 
+/// The monitor at `x`, as the monitor list reports it.
+fn layout(x: i32) -> laqta_ports::MonitorLayout {
+    let monitor = frame(x, 0).monitor;
+    let room = monitor.rect;
+    laqta_ports::MonitorLayout { monitor, logical: laqta_ports::LogicalRect::default(), room }
+}
+
 fn harness(dir: &Path, edit: impl FnOnce(&mut Settings)) -> H {
     harness_with(dir, edit, Swap::default())
 }
 
 fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
+    let screen = Arc::new(FakeScreen::new(vec![frame(0, 10), frame(8, 200)]));
     let overlay = Arc::new(FakeOverlay::default());
     let highlighter = Arc::new(laqta_ports::fakes::FakeHighlighter::default());
     let spawner = Arc::new(InlineSpawner::default());
     let hover = Arc::new(FakeHoverSource::new(vec![window()]));
     *hover.active.lock().unwrap() = Some(window());
+    let monitors = Arc::new(laqta_ports::fakes::FakeMonitors::default());
+    *monitors.list.lock().unwrap() = Ok(vec![layout(0), layout(8)]);
     let stream = Arc::new(FakeScreenStream::default());
     let media = Arc::new(FakeMedia::default());
     let clipboard = Arc::new(FakeClipboard::new(ClipboardBehaviour::Succeed));
     let shell = Arc::new(FakeShell::default());
     let notifier = Arc::new(FakeNotifier::default());
     let ports = Ports {
-        screen: Arc::new(FakeScreen::new(vec![frame(0, 10), frame(8, 200)])),
+        screen: screen.clone(),
         clipboard: clipboard.clone(),
         shell: shell.clone(),
         spawner: spawner.clone(),
@@ -110,6 +121,7 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
         stream: swap.stream.unwrap_or_else(|| stream.clone()),
         highlighter: highlighter.clone(),
         hover: hover.clone(),
+        monitors: monitors.clone(),
         notifier: swap.notifier.unwrap_or_else(|| notifier.clone()),
         ..Ports::fakes()
     };
@@ -121,7 +133,22 @@ fn harness_with(dir: &Path, edit: impl FnOnce(&mut Settings), swap: Swap) -> H {
     edit(&mut settings);
     let app = App::new(ports, settings);
     let events = app.events();
-    H { app, highlighter, overlay, spawner, media, stream, hover, clipboard, shell, notifier, events, log: Vec::new(), running: Vec::new() }
+    H {
+        app,
+        screen,
+        highlighter,
+        overlay,
+        spawner,
+        media,
+        stream,
+        hover,
+        clipboard,
+        shell,
+        notifier,
+        events,
+        log: Vec::new(),
+        running: Vec::new(),
+    }
 }
 
 /// Polls every spawned future once, keeping the ones that are still running. A driver with nothing due does not
@@ -1131,6 +1158,7 @@ fn an_area_over_two_monitors_is_clipped_to_the_larger_part_with_a_warning() {
 
         assert_eq!(*stream.inner.opened.lock().unwrap(), vec![PhysRect { x: 8, y: 0, width: 6, height: 6 }]);
         assert_eq!(calls(&h), vec!["start X264 6x6".to_owned()]);
+        assert_eq!(*h.screen.calls.lock().unwrap(), 0, "the monitors are listed, not captured");
         let seen = events(&mut h);
         assert!(
             seen.iter().any(|event| matches!(event, TaskEvent::StepFailed { step: "recording area", .. })),

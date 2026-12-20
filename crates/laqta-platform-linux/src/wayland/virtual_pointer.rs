@@ -51,7 +51,7 @@ impl VirtualPointer {
 
     /// Moves the pointer to (`x`, `y`) in physical desktop pixels and turns the wheel down `notches` times.
     pub fn scroll_wheel(&mut self, x: i32, y: i32, notches: u32) -> Result<(), PortError> {
-        let outputs: Vec<_> = capture_wayshot::outputs().into_iter().map(|(_, logical, mode)| (logical, mode)).collect();
+        let outputs = capture_wayshot::outputs();
         let (px, py, width, height) = layout_point(x, y, &outputs).ok_or_else(|| unsupported("no output layout".into()))?;
         let time = now_ms();
         self.pointer.motion_absolute(time, px, py, width, height);

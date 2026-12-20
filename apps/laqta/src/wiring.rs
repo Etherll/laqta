@@ -13,6 +13,7 @@ use laqta_library::{History, SettingsStore};
 use laqta_ports::{
     ActionCallback, Clipboard, Clock, HotkeyCallback, HotkeyRegistrar, HoverSource, PortError, ScreenSource, Shell, Spawner, Tray, TrayMenu,
 };
+use laqta_ui::presenters::monitor_placement::DisplayKey;
 use laqta_ui::{UiHandle, UiServices};
 
 use crate::spawner::{AppSpawner, SystemClock};
@@ -20,6 +21,7 @@ use crate::stubs;
 
 struct Platform {
     screen: Arc<dyn ScreenSource>,
+    monitors: Arc<dyn laqta_ports::Monitors>,
     clipboard: Arc<dyn Clipboard>,
     shell: Arc<dyn Shell>,
     hover: Arc<dyn HoverSource>,
@@ -66,6 +68,7 @@ fn platform(data: &std::path::Path) -> Result<Platform, String> {
     let p = laqta_platform_linux::ports_with_token(session, token, save);
     Ok(Platform {
         screen: p.screen,
+        monitors: p.monitors,
         clipboard: p.clipboard,
         shell: p.shell,
         hover: p.hover,
@@ -100,6 +103,7 @@ fn platform(_data: &std::path::Path) -> Result<Platform, String> {
     let p = laqta_platform_windows::ports();
     Ok(Platform {
         screen: p.screen,
+        monitors: p.monitors,
         clipboard: p.clipboard,
         shell: p.shell,
         hover: p.hover,
@@ -122,6 +126,7 @@ fn platform(_data: &std::path::Path) -> Result<Platform, String> {
     let p = laqta_platform_macos::ports();
     Ok(Platform {
         screen: p.screen,
+        monitors: p.monitors,
         clipboard: p.clipboard,
         shell: p.shell,
         hover: p.hover,
@@ -399,42 +404,48 @@ fn excludes_from_capture() -> bool {
     }
 }
 
-/// The compositor's output layout, in a Wayland session.
-fn wayland_outputs() -> Option<laqta_ui::WaylandOutputsHook> {
+/// The key GPUI gives the display of this monitor, so a window can be opened on the monitor a port names.
+/// Only here are both sides known. The recipes are GPUI's own; a GPUI upgrade that changes one fails the
+/// tests below or logs "no display matches a monitor".
+fn display_key(id: &laqta_domain::MonitorId) -> Option<DisplayKey> {
     #[cfg(target_os = "linux")]
-    if laqta_platform_linux::Session::detect() == Some(laqta_platform_linux::Session::Wayland) {
-        use laqta_ui::presenters::monitor_placement::WaylandOutput;
-        return Some(Arc::new(|| {
-            let outputs = laqta_platform_linux::wayland_outputs();
-            outputs
-                .into_iter()
-                .map(|(name, logical, mode)| WaylandOutput {
-                    // As GPUI makes it (`WaylandDisplay::uuid`).
-                    display: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes()).as_u128(),
-                    logical,
-                    mode,
-                })
-                .collect()
-        }));
-    }
-    None
-}
-
-/// The platform's mapping from physical to logical desktop pixels, where it has one (macOS, and
-/// Windows, where each monitor has its own scale).
-fn logical_rect() -> Option<laqta_ui::LogicalRectHook> {
-    #[cfg(target_os = "macos")]
     {
-        Some(Arc::new(laqta_platform_macos::logical_rect))
+        // GPUI has one display for a whole X11 desktop, so there a key would tell nothing apart.
+        (laqta_platform_linux::Session::detect() == Some(laqta_platform_linux::Session::Wayland)).then(|| wayland_key(id))
     }
     #[cfg(windows)]
     {
-        Some(Arc::new(laqta_platform_windows::logical_rect))
+        Some(windows_key(id))
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "macos")]
     {
+        mac_key(id)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = id;
         None
     }
+}
+
+/// A Wayland output: the UUID made from its name (GPUI's `WaylandDisplay::uuid`).
+#[cfg(any(target_os = "linux", test))]
+fn wayland_key(id: &laqta_domain::MonitorId) -> DisplayKey {
+    DisplayKey::Uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, id.0.as_bytes()).as_u128())
+}
+
+/// A Windows monitor: the UUID made from its device name as `MONITORINFOEXW` holds it, 32 UTF-16
+/// units with zeros at the end, each high byte first (GPUI's `generate_uuid`).
+#[cfg(any(windows, test))]
+fn windows_key(id: &laqta_domain::MonitorId) -> DisplayKey {
+    let device: Vec<u8> = id.0.encode_utf16().chain(std::iter::repeat(0)).take(32).flat_map(u16::to_be_bytes).collect();
+    DisplayKey::Uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, &device).as_u128())
+}
+
+/// A macOS display: its Core Graphics ID, which is the monitor's ID as text.
+#[cfg(any(target_os = "macos", test))]
+fn mac_key(id: &laqta_domain::MonitorId) -> Option<DisplayKey> {
+    id.0.parse().ok().map(DisplayKey::Id)
 }
 
 /// The privacy permissions the onboarding window lists, where the platform has them (macOS).
@@ -1097,6 +1108,7 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
     let notifier: Arc<dyn laqta_ports::Notifier> = Arc::new(crate::notifier::AppNotifier { ui: ui.clone() });
     let ports = Ports {
         screen: platform.screen,
+        monitors: platform.monitors.clone(),
         clipboard: platform.clipboard,
         shell: platform.shell.clone(),
         clock: clock.clone(),
@@ -1738,8 +1750,8 @@ pub fn run(server: Option<laqta_ipc::Server>, args: crate::cli::Args) -> Result<
             prompt: Arc::new(ui.clone()),
             native_window: Arc::new(native_window),
             excludes_from_capture: Arc::new(excludes_from_capture),
-            wayland_outputs: wayland_outputs(),
-            logical_rect: logical_rect(),
+            monitors: platform.monitors.clone(),
+            display_key: Arc::new(display_key),
             permissions: permissions(),
             fonts: fonts.clone(),
             spawner: spawner.clone(),
@@ -1856,6 +1868,16 @@ mod tests {
     use laqta_ports::{HotkeyCallback, HotkeyRegistrar, PortError};
 
     use super::*;
+
+    #[test]
+    fn display_keys_are_the_ones_gpui_makes() {
+        let id = |id: &str| laqta_domain::MonitorId(id.into());
+        let uuid = |text: &str| DisplayKey::Uuid(uuid::Uuid::parse_str(text).unwrap().as_u128());
+        assert_eq!(wayland_key(&id("HEADLESS-1")), uuid("2a7561af-ca51-5fd2-87f5-b2adb357cf87"));
+        assert_eq!(windows_key(&id(r"\\.\DISPLAY1")), uuid("78692035-3a04-52f3-a2bf-1133155ae828"));
+        assert_eq!(mac_key(&id("69733248")), Some(DisplayKey::Id(69733248)));
+        assert_eq!(mac_key(&id("portal")), None);
+    }
 
     #[test]
     fn a_failed_action_says_why_without_the_error_kind() {

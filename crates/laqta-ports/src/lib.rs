@@ -3,6 +3,7 @@
 pub mod desktop;
 pub mod error;
 pub mod history;
+pub mod monitors;
 pub mod notify;
 pub mod overlay;
 pub mod recording;
@@ -21,6 +22,7 @@ pub use desktop::{
 };
 pub use error::PortError;
 pub use history::{HistoryEdit, HistoryLookup, SimilarEntry};
+pub use monitors::{LogicalRect, MonitorLayout, Monitors, fallback_monitor};
 pub use notify::{HostInfo, Notifier, Rng, Sound, Toast};
 pub use overlay::{EditorHost, HoverSource, InputCallback, Overlay, RegionView, TextLayer, ToolHost, ToolKind, ToolWindow};
 pub use recording::{

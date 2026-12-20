@@ -61,8 +61,8 @@ impl App {
         }
         // Claimed before the region is picked, so a second press while picking stops this one and starts no other.
         let running = Running::new(self);
-        let frames = self.frames(&ts).await?;
-        let sel = region::pick(&self.ports, frames, &ts.capture.region).await?;
+        let (frames, in_use) = self.frames_with_monitor(&ts).await?;
+        let sel = region::pick(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
         let rect = sel.rects.iter().copied().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no region selected".to_owned()))?;
         let scrolling = ts.capture.scrolling.clone();
         let request = CaptureRequest {

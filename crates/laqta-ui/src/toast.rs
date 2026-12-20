@@ -19,12 +19,16 @@ const MARGIN: f32 = 16.0;
 pub(crate) use crate::gpu_image::render_image;
 
 pub(crate) fn show(toast: Toast, cx: &mut App) {
-    // Wayland names no primary display: take the first then, or nothing would ever show.
-    let Some(display) = crate::placement::main_display(cx) else { return };
+    // On Wayland the compositor opens a toast on the output in use when none is named, and places it
+    // by its anchors, so only its size counts there.
+    let named = if is_wayland() { None } else { crate::placement::main_display(cx) };
+    if named.is_none() && !is_wayland() {
+        return;
+    }
     // The work area keeps the toast clear of the Windows taskbar. Where the platform reports no
     // work area (it equals the whole display), a panel's height is left free at the bottom right.
-    let area = display.visible_bounds();
-    let panel = if area == display.bounds() { 40.0 } else { 0.0 };
+    let area = named.as_ref().map(|display| display.visible_bounds()).unwrap_or_default();
+    let panel = if named.as_ref().is_some_and(|display| area == display.bounds()) { 40.0 } else { 0.0 };
     let has_image = toast.image.is_some();
     let w = (toast.options.width as f32).clamp(240.0, 600.0);
     let h = if has_image {
@@ -52,7 +56,7 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        display_id: Some(display.id()),
+        display_id: named.map(|display| display.id()),
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("laqta-toast".into()),
         ..Default::default()
@@ -207,10 +211,14 @@ impl Render for AdminOffer {
     }
 }
 
+fn is_wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(target_os = "linux")]
 fn toast_kind(toast: &Toast) -> WindowKind {
     use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+    if is_wayland() {
         let anchor = match toast.options.placement {
             ToastPlacement::TopLeft => Anchor::TOP | Anchor::LEFT,
             ToastPlacement::TopRight => Anchor::TOP | Anchor::RIGHT,

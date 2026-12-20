@@ -78,3 +78,30 @@ fn hotkey_register_matches_session() {
         (Session::Wayland, r) => panic!("expected Unsupported on headless sway, got {r:?}"),
     }
 }
+
+#[test]
+fn monitor_list_and_frames_agree() {
+    let Some(s) = session() else { return };
+    let p = ports(s);
+    let listed = p.monitors.list().unwrap();
+    let frames = futures_lite::future::block_on(p.screen.capture_all()).unwrap();
+    assert_eq!(listed.len(), frames.len(), "one frame per listed monitor");
+    for l in &listed {
+        let f = frames.iter().find(|f| f.monitor.id == l.monitor.id).unwrap_or_else(|| panic!("no frame for {:?}", l.monitor.id));
+        assert_eq!(f.monitor.rect, l.monitor.rect, "rect of {:?}", l.monitor.id);
+        assert_eq!(f.monitor.scale, l.monitor.scale, "scale of {:?}", l.monitor.id);
+    }
+}
+
+#[test]
+fn in_use_names_a_listed_monitor_on_sway() {
+    let Some(s) = session() else { return };
+    if !matches!(s, Session::Wayland) || std::env::var_os("SWAYSOCK").is_none() {
+        eprintln!("skipped: needs sway (SWAYSOCK)");
+        return;
+    }
+    let p = ports(s);
+    let listed = p.monitors.list().unwrap();
+    let in_use = futures_lite::future::block_on(p.monitors.in_use()).unwrap();
+    assert!(listed.iter().any(|l| l.monitor.id == in_use), "{in_use:?} is not a listed output");
+}

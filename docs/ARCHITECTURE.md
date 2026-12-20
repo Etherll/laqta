@@ -322,6 +322,7 @@ instead of checking flags (ADR 018).
 | - | - | - | - |
 | `ScreenSource` (stills; always one frame per monitor, adapters split a pre-composed image) | Windows (DXGI duplication, GDI fallback), Wayland, X11 | Task, Region session tests | Task, Region session |
 | `ScreenStream`: video is `Frames` (a frame source) or `Target` (a screen target the recorder may capture itself, carrying an `OsScreenRef`); audio inputs are `Device` (an audio device ID and name) or `Pcm` (a PCM source, such as Windows system audio). Its sub-traits are `FrameSource`, `PcmSource` and `RecordingHandle` | PipeWire frames (Wayland); screen targets (Windows, X11) | Recording session tests | Recording session |
+| `Monitors` (the monitors, their pixel rectangles and scales, and the monitor in use) | Windows, macOS, X11; Wayland (`in_use` on sway and KWin only) | Dispatcher, Region session and Recording session tests | Dispatcher, Region session, Recording session, overlay placement |
 | `HoverSource` | Win32 + UI Automation (Windows); X11; sway and KWin (Wayland). AT-SPI elements wrap every Linux backend | Region session tests | Region session |
 | `Overlay` | GPUI | Region session tests | Region session |
 | `EditorHost` (opens the annotation editor after capture) | GPUI | Task tests | Task |
@@ -550,8 +551,11 @@ FFmpeg is found on `PATH`, at a configured path, or downloaded on first use and 
 a pinned hash (§6). If FFmpeg exits partway, the session emits a failure event and keeps the
 partial file, because the container survives a crash.
 
-A `ScreenStream` that cannot take an area over more than one monitor (the Windows stream) answers
-`PortError::Unsupported`; the adapter does not choose. The Recording session then clips the area to
+A `ScreenStream` that cannot take an area over more than one monitor (the Windows stream, and the
+Wayland stream) answers `PortError::Unsupported`; the adapter does not choose. The Wayland stream
+reads the monitor list before the portal opens. It cuts the area to the desktop, and answers
+`Unsupported` unless one monitor holds what is left. An area that sits off one monitor's edge still
+records as before. An empty or failed list goes on as before. The Recording session then clips the area to
 the monitor it overlaps most (`geometry::largest_overlap`), opens the stream again with that part, and
 emits a `StepFailed` warning event ("recording area") so the UI can tell the user. If no monitor
 overlaps the area, the refusal stands and the recording fails.
@@ -634,7 +638,7 @@ crates/
   laqta-nmh/  native-messaging host
 vendor/  patched `blocking` and `gpui-component` (vendor/README.md)
 locales/  Fluent bundles
-scripts/  resx-to-ftl.py, bench-analyze.py, bench-sway.sh
+scripts/  resx-to-ftl.py, bench-analyze.py, bench-sway.sh, multimon-sway.py, sway-session.sh
 docs/                               ARCHITECTURE.md · FEATURES.md · GLOSSARY.md · adr/
 ```
 
@@ -700,6 +704,7 @@ Full records are in [`adr/`](adr/).
 | [031](adr/031-text-read-in-place.md) | The Region session reads the selection's text and the overlay shows it on the frozen screen: words light up, a drag picks them, a bar copies them; the text window stays for editing | the overlay calling the recogniser or the clipboard; a window over a live screen; locking the selection; selecting by character |
 | [034](adr/034-recording-encoders.md) | The recorder proves an encoder, the Recording session chooses it; fit to size is a session step | capability lists; a stored format and hardware pair |
 | [035](adr/035-lens.md) | Lens: one use case of five sections; reverse search by direct upload or through the user's image host; objects only from the configured analyzer; history read through `HistoryLookup` | a local detection model; a search adapter for every engine; the history lookup as a `Ports` field |
+| [036](adr/036-monitors-port.md) | A `Monitors` port; each Wayland monitor keeps its own pixels; a setting for full-screen captures with mixed scales | one desktop scale; compositor logical units; a question on `HoverSource` |
 
 ---
 

@@ -336,7 +336,7 @@ impl App {
                 self.emit(TaskEvent::StepFailed {
                     id,
                     step: "recording area",
-                    reason: "The area spans more than one monitor, so only the part on the largest one is recorded.".to_owned(),
+                    reason: "Only the part of the area on one monitor is recorded.".to_owned(),
                 });
                 // The bar and border follow the area that is recorded, not the one that was asked for.
                 self.emit(TaskEvent::RecordingStarted {
@@ -443,15 +443,23 @@ impl App {
 
     /// `area` clipped to the monitor it overlaps most. `None` when the monitors cannot be listed or none overlaps it.
     async fn largest_monitor_part(&self, area: PhysRect) -> Option<PhysRect> {
-        let frames = self.ports.screen.capture_all().await.ok()?;
-        let monitors: Vec<PhysRect> = frames.iter().map(|frame| frame.monitor.rect).collect();
-        laqta_domain::geometry::largest_overlap(area, &monitors)
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let monitors = self.ports.monitors.clone();
+        self.ports
+            .spawner
+            .run_blocking(Box::new(move || {
+                let _ = tx.send(monitors.list());
+            }))
+            .await;
+        let layouts = rx.await.ok()?.ok()?;
+        let rects: Vec<PhysRect> = layouts.iter().map(|layout| layout.monitor.rect).collect();
+        laqta_domain::geometry::largest_overlap(area, &rects)
     }
 
     /// An area the user draws. Several drawn rects give their bounding box.
     async fn drawn_area(&self, ts: &TaskSettings) -> Result<PhysRect, AppError> {
-        let frames = self.frames(ts).await?;
-        let selection = region::pick_to_record(&self.ports, frames, &ts.capture.region).await?;
+        let (frames, in_use) = self.frames_with_monitor(ts).await?;
+        let selection = region::pick_to_record(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
         selection.rects.into_iter().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no area was selected".to_owned()))
     }
 

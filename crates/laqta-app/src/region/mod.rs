@@ -19,9 +19,9 @@ use laqta_domain::capture::RegionCaptureOptions;
 use laqta_domain::region::{
     HoverTarget, RegionCommand, RegionConfig, RegionInput, RegionOutcome, RegionState, SelectionAction, TextCommand,
 };
-use laqta_domain::{Bitmap, Frame, PhysRect, PixelFormat};
+use laqta_domain::{Bitmap, Frame, MonitorId, PhysRect, PixelFormat};
 use laqta_imaging::compose_monitors;
-use laqta_ports::{AppError, BoxFuture, InputCallback, OcrResult, PortError, RegionView, Spawner, TextLayer};
+use laqta_ports::{AppError, BoxFuture, InputCallback, OcrResult, PortError, RegionView, Spawner, TextLayer, fallback_monitor};
 
 use crate::dispatcher::Ports;
 use crate::task::compute;
@@ -45,13 +45,23 @@ pub struct Selection {
 /// Picks an area for a tool that acts on it straight away (scrolling capture, OCR, QR; a recording
 /// uses `pick_to_record`): the selection confirms on release, with no capture toolbar. It is one area, so the user's
 /// multi-region setting is ignored: a multi-region session waits for Enter instead of confirming.
-pub(crate) async fn pick(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
-    session(ports, frames, &picking(options), Kind::Capture).await
+pub(crate) async fn pick(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    session(ports, frames, in_use, &picking(options), Kind::Capture).await
 }
 
 /// As `pick`, for an area to record: the overlay's hint says what the area is for.
-pub(crate) async fn pick_to_record(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
-    session(ports, frames, &picking(options), Kind::Record).await
+pub(crate) async fn pick_to_record(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    session(ports, frames, in_use, &picking(options), Kind::Record).await
 }
 
 fn picking(options: &RegionCaptureOptions) -> RegionCaptureOptions {
@@ -61,8 +71,13 @@ fn picking(options: &RegionCaptureOptions) -> RegionCaptureOptions {
 /// Shows the overlay over `frames` and runs the selection until the user confirms (`Ok`) or cancels
 /// (`Err(AppError::Cancelled)`). Hover targets load after the overlay is up, and a failure there
 /// only means the user draws freely.
-pub(crate) async fn select(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
-    session(ports, frames, options, Kind::Capture).await
+pub(crate) async fn select(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    session(ports, frames, in_use, options, Kind::Capture).await
 }
 
 /// Text capture (ADR 031): the user selects an area, and its text is read and shown over it, to pick
@@ -70,10 +85,15 @@ pub(crate) async fn select(ports: &Ports, frames: Vec<Frame>, options: &RegionCa
 /// capture toolbar and nothing is captured: the session ends when the user closes it (`Cancelled`)
 /// or presses Enter. An area confirmed before its text was shown (Enter right after the drag, or a
 /// click action) comes back to be read; one whose text was shown comes back as `None`.
-pub(crate) async fn read_text(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Option<Selection>, AppError> {
+pub(crate) async fn read_text(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Option<Selection>, AppError> {
     // The text belongs to one settled selection, which a multi-region session never has.
     let options = RegionCaptureOptions { show_tools_after_select: true, show_mode_bar: false, multi_region: false, ..options.clone() };
-    let selection = session(ports, frames, &options, Kind::Text).await?;
+    let selection = session(ports, frames, in_use, &options, Kind::Text).await?;
     Ok((!selection.text_shown).then_some(selection))
 }
 
@@ -127,7 +147,12 @@ fn text_layer(ports: &Ports, read: Result<OcrResult, PortError>) -> TextLayer {
 /// Picks one pixel for the screen colour picker: a click or Enter confirms the 1×1 rect under the
 /// cursor. The screen is not dimmed (it would change the colours the user sees), and the
 /// magnifier and pixel info are always on.
-pub(crate) async fn pick_color(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions) -> Result<Selection, AppError> {
+pub(crate) async fn pick_color(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
     let options = RegionCaptureOptions {
         show_tools_after_select: false,
         show_mode_bar: false,
@@ -137,7 +162,7 @@ pub(crate) async fn pick_color(ports: &Ports, frames: Vec<Frame>, options: &Regi
         multi_region: false,
         ..options.clone()
     };
-    session(ports, frames, &options, Kind::Point).await
+    session(ports, frames, in_use, &options, Kind::Point).await
 }
 
 /// The overlays that have a session open, by address. One overlay shows one session, so a request
@@ -167,7 +192,13 @@ impl Drop for SessionGuard {
     }
 }
 
-async fn session(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptions, kind: Kind) -> Result<Selection, AppError> {
+async fn session(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+    kind: Kind,
+) -> Result<Selection, AppError> {
     // Held until the overlay closes (taken there), so the final crop does not keep the next request out.
     let mut open = Some(SessionGuard::enter(ports)?);
     let pick_point = kind == Kind::Point;
@@ -181,6 +212,7 @@ async fn session(ports: &Ports, frames: Vec<Frame>, options: &RegionCaptureOptio
     let compose_frames = frames.clone();
     let mut state = RegionState::new(RegionConfig {
         bounds,
+        start: start_point(&frames, in_use),
         multi_region: options.multi_region,
         confirm_on_select: !options.show_tools_after_select,
         pick_point,
@@ -515,6 +547,20 @@ fn monitor_at(monitors: &[(PhysRect, bool)], at: (i32, i32)) -> Option<PhysRect>
 /// puts the frame.
 fn frame_rect(frame: &Frame) -> PhysRect {
     PhysRect { x: frame.monitor.rect.x, y: frame.monitor.rect.y, width: frame.image.width(), height: frame.image.height() }
+}
+
+/// The frame of the fallback monitor: the primary one, else the first by position (`fallback_monitor`).
+pub(crate) fn fallback_frame(frames: &[Frame]) -> Option<&Frame> {
+    let monitor = fallback_monitor(frames.iter().map(|frame| &frame.monitor))?;
+    frames.iter().find(|frame| frame.monitor.id == monitor.id)
+}
+
+/// Where the pointer starts: the centre of the frame of `in_use`, else of the fallback monitor's frame. An ID with no
+/// frame counts as none.
+fn start_point(frames: &[Frame], in_use: Option<&MonitorId>) -> Option<(i32, i32)> {
+    let frame = in_use.and_then(|id| frames.iter().find(|frame| frame.monitor.id == *id)).or_else(|| fallback_frame(frames))?;
+    let rect = frame_rect(frame);
+    Some((rect.x + (rect.width / 2) as i32, rect.y + (rect.height / 2) as i32))
 }
 
 /// The union of the frame rects. This matches where `compose_monitors` puts the frames.

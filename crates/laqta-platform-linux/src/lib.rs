@@ -28,13 +28,13 @@ pub use autostart::{appimage, launcher};
 pub use secrets::SecretServiceStore;
 pub use session::Session;
 pub use sound::play_sound;
-pub use wayland::capture_wayshot::outputs as wayland_outputs;
 pub use wayland::exclude_kwin::{exclude_from_capture, excludes_from_capture};
 
 /// Every port Linux provides, for the session `main` detected.
 #[allow(missing_debug_implementations)]
 pub struct LinuxPorts {
     pub screen: Arc<dyn ScreenSource>,
+    pub monitors: Arc<dyn laqta_ports::Monitors>,
     pub clipboard: Arc<dyn Clipboard>,
     pub shell: Arc<dyn Shell>,
     pub hotkeys: Arc<dyn HotkeyRegistrar>,
@@ -74,8 +74,13 @@ pub fn ports_with_token(session: Session, restore_token: Option<String>, on_toke
             (Arc::new(wayland::WaylandScreen), Arc::new(wayland::shortcuts_portal::PortalShortcuts::default()), wayland_hover())
         }
     };
+    let monitors: Arc<dyn laqta_ports::Monitors> = match session {
+        Session::X11 => Arc::new(x11::monitors::X11Monitors),
+        Session::Wayland => Arc::new(wayland::monitors::WaylandMonitors),
+    };
     LinuxPorts {
         screen,
+        monitors,
         clipboard: Arc::new(clipboard::ArboardClipboard::default()),
         shell: Arc::new(shell::XdgShell),
         hotkeys,
