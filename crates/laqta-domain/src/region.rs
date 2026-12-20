@@ -769,7 +769,7 @@ impl RegionState {
         if drawn.width < self.config.min_size && drawn.height < self.config.min_size {
             // A click: take the target under the press, if there is one.
             match self.hover_target().cloned() {
-                Some(target) => self.add_region(clamp_rect(target.rect, bounds), Some(target)),
+                Some(target) => self.add_region(shown_part(target.rect, bounds), Some(target)),
                 None => self.enter_idle(),
             }
         } else {
@@ -900,7 +900,7 @@ impl RegionState {
             return;
         }
         if let Some(target) = self.hovered_target().cloned() {
-            let rect = clamp_rect(target.rect, self.config.bounds);
+            let rect = shown_part(target.rect, self.config.bounds);
             self.finish(RegionOutcome::Confirmed { rects: vec![rect], target: Some(target), action: SelectionAction::Default });
         }
     }
@@ -1024,6 +1024,12 @@ pub fn rect_from_points(a: (i32, i32), b: (i32, i32)) -> PhysRect {
     PhysRect { x: a.0.min(b.0), y: a.1.min(b.1), width: a.0.abs_diff(b.0).saturating_add(1), height: a.1.abs_diff(b.1).saturating_add(1) }
 }
 
+/// The part of a clicked window that is on the desktop. Cut and not moved as `clamp_rect` does, so a window that
+/// hangs off an edge brings nothing of what is beside it.
+fn shown_part(target: PhysRect, bounds: PhysRect) -> PhysRect {
+    target.intersection(bounds).unwrap_or_else(|| clamp_rect(target, bounds))
+}
+
 /// Moves and shrinks `r` so that it lies fully inside `bounds`, keeping it at least 1x1.
 pub fn clamp_rect(r: PhysRect, bounds: PhysRect) -> PhysRect {
     let width = r.width.clamp(1, bounds.width.max(1));
@@ -1124,6 +1130,29 @@ mod tests {
             state.outcome(),
             Some(&RegionOutcome::Confirmed { rects: vec![front.rect], target: Some(front.clone()), action: SelectionAction::Default })
         );
+    }
+
+    #[test]
+    fn a_clicked_window_that_hangs_off_the_desktop_is_cut_and_not_moved() {
+        for (at, hangs, kept) in [
+            ((950, 150), rect(900, 100, 300, 200), rect(900, 100, 100, 200)),
+            ((20, 790), rect(-50, 700, 200, 300), rect(0, 700, 150, 100)),
+        ] {
+            let target = window("Editor", hangs);
+            let outcome = RegionOutcome::Confirmed { rects: vec![kept], target: Some(target.clone()), action: SelectionAction::Default };
+
+            let mut clicked = RegionState::new(config());
+            clicked.handle(RegionInput::TargetsLoaded(vec![target.clone()]));
+            clicked.handle(press(at.0, at.1));
+            clicked.handle(release(at.0, at.1));
+            assert_eq!(clicked.outcome(), Some(&outcome));
+
+            let mut entered = RegionState::new(config());
+            entered.handle(RegionInput::TargetsLoaded(vec![target]));
+            entered.handle(move_to(at.0, at.1));
+            entered.handle(RegionInput::Key { key: RegionKey::Enter, mods: KeyMods::default() });
+            assert_eq!(entered.outcome(), Some(&outcome), "Enter takes the same part");
+        }
     }
 
     #[test]
