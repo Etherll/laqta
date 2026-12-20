@@ -964,10 +964,12 @@ fn focus_loss_mid_stroke_drops_it_and_frees_the_press(cx: &mut TestAppContext) {
             m.pressed_button = Some(gpui::MouseButton::Left);
             m.editor_input(EditorInput::PointerDown { x: 10.0, y: 10.0, button: PointerButton::Left, mods }, cx);
             m.editor_input(EditorInput::PointerMove { x: 50.0, y: 40.0, mods }, cx);
-            m.press_lost(cx);
+            m.press_lost(1, cx);
         })
     });
     let m = |cx: &mut TestAppContext| cx.update(|cx| (model.read(cx).pressed, model.read(cx).annot.as_ref().map(|a| a.mark_rects().len())));
+    assert_eq!(m(cx).0, Some(Route::Editor), "another window losing activation leaves the stroke alone");
+    cx.update(|cx| model.update(cx, |m, cx| m.press_lost(0, cx)));
     assert_eq!(m(cx), (None, Some(0)), "the stroke is dropped and the press forgotten");
 }
 

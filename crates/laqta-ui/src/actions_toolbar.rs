@@ -33,8 +33,8 @@ pub(crate) fn toggle(cx: &mut App) {
         return;
     }
     // Wayland names no primary display: take the first then, or nothing would ever show.
-    let Some(display) = crate::placement::main_display(cx) else { return };
-    let area = display.bounds();
+    let Some(home) = crate::placement::home(cx) else { return };
+    let area = home.work;
     // The capsule plus room for its shadow on every side.
     let (w, h) = (DEFAULT_ACTIONS.len() as f32 * 86.0 + 2.0 * SHADOW_PAD + 76.0, BAR_H + 2.0 * SHADOW_PAD);
     let x = f32::from(area.origin.x) + (f32::from(area.size.width) - w) / 2.0;
@@ -47,7 +47,7 @@ pub(crate) fn toggle(cx: &mut App) {
         is_resizable: false,
         is_minimizable: false,
         is_movable: true,
-        display_id: Some(display.id()),
+        display_id: Some(home.display.id()),
         app_id: Some("laqta-toolbar".into()),
         // Drawn by Laqta: no system title bar over the capsule, and the corners stay clear.
         window_decorations: Some(WindowDecorations::Client),

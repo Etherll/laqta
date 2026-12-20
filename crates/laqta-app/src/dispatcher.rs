@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use async_broadcast::{InactiveReceiver, Receiver};
 use futures_channel::oneshot;
-use laqta_domain::geometry::{MonitorId, PhysRect};
+use laqta_domain::geometry::{AreaError, MonitorId, PhysRect, on_monitors, resolve_area};
 use laqta_domain::region::{HoverTarget, SelectionAction, TargetKind};
 use laqta_domain::workflow::{AfterCaptureTasks, TaskSettings};
 use laqta_domain::{Action, Settings, WorkflowId};
@@ -162,12 +162,20 @@ impl SettingsCell {
     }
 }
 
+/// A confirmed region selection.
+#[derive(Clone)]
+struct LastRegion {
+    rects: Vec<PhysRect>,
+    target: Option<HoverTarget>,
+    fullscreen: bool,
+}
+
 pub struct App {
     pub(crate) ports: Arc<Ports>,
     pub(crate) settings: Arc<SettingsCell>,
     pub(crate) task: Task,
     /// The last confirmed region selection, for `LastRegion`.
-    last_region: std::sync::Mutex<Option<(Vec<PhysRect>, Option<HoverTarget>)>>,
+    last_region: std::sync::Mutex<Option<LastRegion>>,
     /// The recording that is starting or running (one at a time). Its driver clears it when the recording ends.
     pub(crate) recording: std::sync::Mutex<Option<ActiveRecording>>,
     /// How many stopped recordings have a file that is being made or is not a task yet.
@@ -201,6 +209,16 @@ impl fmt::Debug for App {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("App").field("settings", &self.settings).finish_non_exhaustive()
     }
+}
+
+/// The message for a saved area that cannot be used. The dispatcher and the recording session both make it here.
+pub(crate) fn area_error(error: AreaError, monitor: &str) -> AppError {
+    AppError::Unsupported(match error {
+        AreaError::MonitorMissing => {
+            format!("The monitor for the custom area ({monitor}) isn't connected. Choose another under Capture in Settings.")
+        }
+        AreaError::Outside => "The custom area is outside its monitor. Change it under Capture in Settings.".to_owned(),
+    })
 }
 
 impl App {
@@ -391,11 +409,20 @@ impl App {
         self.crop(frames, vec![target.rect], Some(target), ts).await
     }
 
+    /// A capture of every monitor, joined as the full-screen layout says.
+    async fn full_screen(&self, frames: Vec<Frame>, ts: TaskSettings) -> Dispatched {
+        let image = match region::joined_places(&self.ports, &frames, ts.capture.full_screen_layout).await {
+            Some(places) => CaptureImage::Placed { frames, places },
+            None => CaptureImage::Frames(frames),
+        };
+        self.submit(image, ts, None)
+    }
+
     async fn region(&self, mut ts: TaskSettings) -> Result<Dispatched, AppError> {
         let (frames, in_use) = self.frames_with_monitor(&ts).await?;
-        let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
+        let sel = region::select(&self.ports, frames, in_use.as_ref(), &ts.capture).await?;
         if let Ok(mut last) = self.last_region.lock() {
-            *last = Some((sel.rects.clone(), sel.target.clone()));
+            *last = Some(LastRegion { rects: sel.rects.clone(), target: sel.target.clone(), fullscreen: sel.fullscreen });
         }
         // Lens takes the selection, marks and all, to its own window instead of the after-capture steps.
         if sel.action == SelectionAction::Lens {
@@ -599,7 +626,7 @@ impl App {
         match action {
             Action::PrintScreen => {
                 let frames = self.frames(&ts).await?;
-                Ok(self.submit(CaptureImage::Frames(frames), ts, None))
+                Ok(self.full_screen(frames, ts).await)
             }
             Action::ActiveMonitor => {
                 let frames = self.frames(&ts).await?;
@@ -637,19 +664,35 @@ impl App {
             }
             Action::RectangleRegion | Action::RectangleLight | Action::RectangleTransparent => self.region(ts).await,
             Action::CustomRegion => {
-                let rect = ts
+                let area = ts
                     .capture
                     .custom_region
                     .ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".into()))?;
                 let frames = self.frames(&ts).await?;
+                let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
+                let monitor = ts.capture.custom_region_monitor.as_deref();
+                let rect = resolve_area(area, monitor, &monitors).map_err(|e| area_error(e, monitor.unwrap_or_default()))?;
                 self.crop(frames, vec![rect], None, ts).await
             }
             Action::LastRegion => {
                 let last = self.last_region.lock().ok().and_then(|l| l.clone());
                 match last {
-                    Some((rects, target)) => {
+                    Some(LastRegion { rects, target, fullscreen }) => {
                         let frames = self.frames(&ts).await?;
-                        self.crop(frames, rects, target, ts).await
+                        if fullscreen {
+                            return Ok(self.full_screen(frames, ts).await);
+                        }
+                        let monitors = frames.iter().map(|f| f.monitor.clone()).collect::<Vec<_>>();
+                        // A rect on no monitor any more is dropped; with none left the user draws a new one.
+                        let rects = on_monitors(&rects, &monitors);
+                        if rects.is_empty() {
+                            // The delay has passed already.
+                            let mut ts = ts;
+                            ts.capture.delay_ms = 0;
+                            self.region(ts).await
+                        } else {
+                            self.crop(frames, rects, target, ts).await
+                        }
                     }
                     None => self.region(ts).await,
                 }

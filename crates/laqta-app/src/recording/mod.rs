@@ -26,12 +26,12 @@ use std::time::Duration;
 
 use futures_channel::mpsc;
 use futures_lite::{FutureExt, StreamExt, future};
-use laqta_domain::geometry::PhysRect;
+use laqta_domain::geometry::{Monitor, PhysRect, on_monitors, resolve_area};
 use laqta_domain::record::{AudioDevice, AudioSource, RecordSpec, VideoCodec};
 use laqta_domain::workflow::{TaskSettings, ToastOptions};
 use laqta_ports::{AppError, PortError, RecordingHandle, TaskEvent, TaskId, Toast};
 
-use crate::dispatcher::{App, Dispatched};
+use crate::dispatcher::{App, Dispatched, area_error};
 use crate::files;
 use crate::region;
 
@@ -202,16 +202,27 @@ impl App {
     /// stop or abort arrived first, so nothing started.
     async fn begin(&self, id: TaskId, mut commands: Commands, area: Area, gif: bool, ts: TaskSettings) -> Result<Option<Live>, AppError> {
         let (codec, fps) = if gif { (ts.recording.gif_codec, ts.recording.gif_fps) } else { (ts.recording.codec, ts.recording.fps) };
+        // Read once, so that what is decided here holds below when a monitor goes in between.
+        let last = if area == Area::LastRecording {
+            let Some(last) = unless_stopped(&mut commands, self.last_area()).await else {
+                return Ok(None);
+            };
+            last
+        } else {
+            None
+        };
         // Whether the area is drawn: a stop while choosing then has an overlay of this recording's to close.
         let draws = match area {
             Area::Region => true,
-            Area::LastRecording => self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner).is_none(),
+            Area::LastRecording => last.is_none(),
             Area::ActiveWindow | Area::CustomRegion => false,
         };
         // An area that is not drawn is the one at the moment of the request, so it is taken before the wait below; a
         // recording with none (no custom region is set) ends here, with nothing downloaded.
         let known = if draws {
             None
+        } else if let Some(last) = last {
+            Some(even(last)?)
         } else {
             let Some(chosen) = unless_stopped(&mut commands, self.choose_area(area, &ts)).await else {
                 return Ok(None);
@@ -401,24 +412,43 @@ impl App {
         }
     }
 
-    /// The area to record: a drawn one, the active window's rectangle, the custom region, or the last recording's.
+    /// A custom area in desktop pixels. One that names a monitor is resolved against the port's monitor list, which is
+    /// read only then.
+    async fn custom_area(&self, area: PhysRect, monitor: Option<&str>) -> Result<PhysRect, AppError> {
+        let Some(id) = monitor else {
+            return Ok(area);
+        };
+        let layouts = region::monitor_layouts(&self.ports).await.ok_or_else(|| AppError::Io("Couldn't read the monitors".to_owned()))?;
+        let monitors = layouts.into_iter().map(|layout| layout.monitor).collect::<Vec<Monitor>>();
+        resolve_area(area, Some(id), &monitors).map_err(|error| area_error(error, id))
+    }
+
+    /// The last recording's area while it is on a monitor. When the list cannot be read the area is kept as it is.
+    async fn last_area(&self) -> Option<PhysRect> {
+        let rect = (*self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let Some(layouts) = region::monitor_layouts(&self.ports).await else {
+            return Some(rect);
+        };
+        let monitors = layouts.into_iter().map(|layout| layout.monitor).collect::<Vec<Monitor>>();
+        on_monitors(&[rect], &monitors).first().copied()
+    }
+
+    /// The area to record: a drawn one, the active window's rectangle or the custom region.
     async fn choose_area(&self, area: Area, ts: &TaskSettings) -> Result<PhysRect, AppError> {
         let rect = match area {
-            Area::Region => self.drawn_area(ts).await?,
+            // The last recording's area, where it is still on a monitor, is taken in `begin`.
+            Area::Region | Area::LastRecording => self.drawn_area(ts).await?,
             Area::ActiveWindow => {
                 self.ports.hover.set_include_own_windows(ts.capture.include_own_windows);
                 let target = self.ports.hover.active_window().await.map_err(AppError::from)?;
                 target.ok_or_else(|| AppError::Unsupported("no active window".to_owned()))?.rect
             }
             Area::CustomRegion => {
-                ts.capture.custom_region.ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".to_owned()))?
-            }
-            Area::LastRecording => {
-                let last = *self.last_recording_area.lock().unwrap_or_else(PoisonError::into_inner);
-                match last {
-                    Some(rect) => rect,
-                    None => self.drawn_area(ts).await?,
-                }
+                let area = ts
+                    .capture
+                    .custom_region
+                    .ok_or_else(|| AppError::Unsupported("set the custom area under Capture in Settings".to_owned()))?;
+                self.custom_area(area, ts.capture.custom_region_monitor.as_deref()).await?
             }
         };
         even(rect)
@@ -443,15 +473,7 @@ impl App {
 
     /// `area` clipped to the monitor it overlaps most. `None` when the monitors cannot be listed or none overlaps it.
     async fn largest_monitor_part(&self, area: PhysRect) -> Option<PhysRect> {
-        let (tx, rx) = futures_channel::oneshot::channel();
-        let monitors = self.ports.monitors.clone();
-        self.ports
-            .spawner
-            .run_blocking(Box::new(move || {
-                let _ = tx.send(monitors.list());
-            }))
-            .await;
-        let layouts = rx.await.ok()?.ok()?;
+        let layouts = region::monitor_layouts(&self.ports).await?;
         let rects: Vec<PhysRect> = layouts.iter().map(|layout| layout.monitor.rect).collect();
         laqta_domain::geometry::largest_overlap(area, &rects)
     }
@@ -459,7 +481,7 @@ impl App {
     /// An area the user draws. Several drawn rects give their bounding box.
     async fn drawn_area(&self, ts: &TaskSettings) -> Result<PhysRect, AppError> {
         let (frames, in_use) = self.frames_with_monitor(ts).await?;
-        let selection = region::pick_to_record(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
+        let selection = region::pick_to_record(&self.ports, frames, in_use.as_ref(), &ts.capture).await?;
         selection.rects.into_iter().reduce(PhysRect::union).ok_or_else(|| AppError::Io("no area was selected".to_owned()))
     }
 

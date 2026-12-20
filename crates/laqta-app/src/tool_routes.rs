@@ -61,7 +61,7 @@ fn centre_pixel(sel: &Selection) -> laqta_domain::color::Rgba {
 impl App {
     async fn select_on_screen(&self, ts: &TaskSettings) -> Result<Selection, AppError> {
         let (frames, in_use) = self.frames_with_monitor(ts).await?;
-        region::pick(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await
+        region::pick(&self.ports, frames, in_use.as_ref(), &ts.capture).await
     }
 
     fn show(&self, title: &str, text: &str) -> Result<Dispatched, AppError> {
@@ -140,7 +140,7 @@ impl App {
     /// (a text window where there is no picker).
     async fn screen_color(&self, ts: &TaskSettings) -> Result<Dispatched, AppError> {
         let (frames, in_use) = self.frames_with_monitor(ts).await?;
-        let sel = region::pick_color(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await?;
+        let sel = region::pick_color(&self.ports, frames, in_use.as_ref(), &ts.capture).await?;
         let color = centre_pixel(&sel);
         let formats = crate::tools::ColorFormats::from_rgba(color);
         let _ = self.ports.clipboard.set_text(&formats.hex);
@@ -223,7 +223,7 @@ impl App {
     async fn ocr_region(&self, ts: &TaskSettings) -> Result<Dispatched, AppError> {
         let sel = if self.ports.ocr.ready() {
             let (frames, in_use) = self.frames_with_monitor(ts).await?;
-            match region::read_text(&self.ports, frames, in_use.as_ref(), &ts.capture.region).await? {
+            match region::read_text(&self.ports, frames, in_use.as_ref(), &ts.capture).await? {
                 Some(sel) => sel,
                 None => return Ok(Dispatched::Done),
             }

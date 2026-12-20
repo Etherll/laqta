@@ -29,12 +29,14 @@ pub(crate) fn toggle(cx: &mut App) {
     }
     let menu = crate::presenters::tray::tray_menu(&cx.global::<UiState>().services.app.settings());
     // Wayland names no primary display: take the first then, or nothing would ever show.
-    let Some(display) = crate::placement::main_display(cx) else { return };
-    let area = display.bounds();
+    let Some(home) = crate::placement::home(cx) else { return };
+    let area = home.work;
+    // Clear of a panel where the platform does not say how much of the screen it takes.
+    let below = if home.has_work_area { 16.0 } else { 56.0 };
     let seps = separators(&menu).iter().filter(|s| **s).count() as f32;
     let (w, h) = (264.0 + 2.0 * SHADOW_PAD, ROW_H * menu.items.len() as f32 + SEP_H * seps + 12.0 + 2.0 * SHADOW_PAD);
     let x = f32::from(area.origin.x) + f32::from(area.size.width) - w - 16.0;
-    let y = f32::from(area.origin.y) + f32::from(area.size.height) - h - 56.0;
+    let y = f32::from(area.origin.y) + f32::from(area.size.height) - h - below;
     let options = WindowOptions {
         titlebar: None,
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) })),
@@ -42,7 +44,7 @@ pub(crate) fn toggle(cx: &mut App) {
         kind: WindowKind::PopUp,
         is_resizable: false,
         is_minimizable: false,
-        display_id: Some(display.id()),
+        display_id: Some(home.display.id()),
         window_background: WindowBackgroundAppearance::Transparent,
         // Drawn by Laqta: no system title bar over the menu.
         window_decorations: Some(WindowDecorations::Client),

@@ -15,6 +15,18 @@ pub enum CaptureMode {
     LastRegion,
 }
 
+/// How a full-screen capture joins monitors that differ in scale or size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FullScreenLayout {
+    /// Each monitor at the largest scale, so the picture has no gaps.
+    #[default]
+    MatchSizes,
+    /// Each monitor at its own pixel position, so the gaps between monitors stay.
+    KeepPositions,
+    /// Each monitor at its own size, with every row and column that no monitor covers removed.
+    SideBySide,
+}
+
 /// Serde adapter for `MonitorId`, which has no serde derives in `geometry.rs`. It is stored as its string.
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -28,11 +40,16 @@ pub struct CaptureOptions {
     /// overlay can snap to them. Off, Laqta hides itself and is left out.
     pub include_own_windows: bool,
     pub region: RegionCaptureOptions,
-    /// For `Action::CustomRegion` (physical desktop pixels).
+    /// For `Action::CustomRegion`: physical desktop pixels, or with `custom_region_monitor` the monitor's own pixels,
+    /// measured from its top-left corner.
     pub custom_region: Option<PhysRect>,
+    /// The monitor `custom_region` is measured on, by its ID. `None` keeps `custom_region` in desktop pixels.
+    pub custom_region_monitor: Option<String>,
     /// For `Action::CustomWindow`: the first window whose title contains this text.
     pub custom_window_title: String,
     pub scrolling: ScrollingOptions,
+    /// How a full-screen capture joins monitors that differ in scale.
+    pub full_screen_layout: FullScreenLayout,
 }
 
 impl Default for CaptureOptions {
@@ -45,8 +62,10 @@ impl Default for CaptureOptions {
             include_own_windows: false,
             region: RegionCaptureOptions::default(),
             custom_region: None,
+            custom_region_monitor: None,
             custom_window_title: String::new(),
             scrolling: ScrollingOptions::default(),
+            full_screen_layout: FullScreenLayout::default(),
         }
     }
 }
@@ -212,6 +231,19 @@ mod tests {
         let back: CaptureOptions = serde_json::from_str(&json).expect("deserialises");
         assert_eq!(back, on);
         assert!(back.include_own_windows);
+    }
+
+    #[test]
+    fn full_screen_layout_defaults_to_match_sizes_and_old_settings_load() {
+        assert_eq!(CaptureOptions::default().full_screen_layout, FullScreenLayout::MatchSizes);
+
+        let old: CaptureOptions = serde_json::from_str(r#"{"delay_ms": 250}"#).expect("old settings still load");
+        assert_eq!(old.full_screen_layout, FullScreenLayout::MatchSizes);
+
+        let side = CaptureOptions { full_screen_layout: FullScreenLayout::SideBySide, ..CaptureOptions::default() };
+        let json = serde_json::to_string(&side).expect("serialises");
+        let back: CaptureOptions = serde_json::from_str(&json).expect("deserialises");
+        assert_eq!(back, side);
     }
 
     #[test]

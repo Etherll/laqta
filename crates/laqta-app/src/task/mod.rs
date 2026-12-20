@@ -23,7 +23,7 @@ use async_broadcast::Sender;
 use futures_channel::oneshot;
 use futures_lite::FutureExt;
 use laqta_domain::workflow::TaskSettings;
-use laqta_domain::{Bitmap, Frame};
+use laqta_domain::{Bitmap, Frame, geometry::PhysRect};
 use laqta_ports::{AppError, BoxFuture, Spawner, TaskEvent, TaskId, TaskStatus};
 
 use crate::dispatcher::{Ports, SettingsCell};
@@ -56,6 +56,8 @@ const SAVE_SLOTS: usize = 1;
 pub enum CaptureImage {
     /// One frame per monitor. Task composes them.
     Frames(Vec<Frame>),
+    /// Frames joined at their places, for a full-screen capture with mixed scales.
+    Placed { frames: Vec<Frame>, places: Vec<PhysRect> },
     /// Already cropped, for example a region.
     Image(Bitmap),
 }

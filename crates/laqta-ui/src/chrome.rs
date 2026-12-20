@@ -267,10 +267,15 @@ pub(crate) fn sheet(window: &Window, cx: &App) -> gpui::Div {
 pub(crate) const SCREEN_MARGIN: f32 = 16.;
 
 pub(crate) fn centered(width: f32, height: f32, cx: &gpui::App) -> gpui::WindowBounds {
+    match crate::placement::home(cx) {
+        Some(home) => centered_in(home.work, width, height),
+        None => gpui::WindowBounds::centered(gpui::size(gpui::px(width), gpui::px(height)), cx),
+    }
+}
+
+/// As `centered`, in the middle of `area`.
+pub(crate) fn centered_in(area: gpui::Bounds<gpui::Pixels>, width: f32, height: f32) -> gpui::WindowBounds {
     let wanted = gpui::size(gpui::px(width), gpui::px(height));
-    let Some(area) = crate::placement::main_display(cx).map(|display| display.visible_bounds()) else {
-        return gpui::WindowBounds::centered(wanted, cx);
-    };
     let margin = gpui::px(SCREEN_MARGIN);
     let fit = gpui::size(wanted.width.min(area.size.width - margin), wanted.height.min(area.size.height - margin));
     let origin = gpui::point(area.origin.x + (area.size.width - fit.width) / 2.0, area.origin.y + (area.size.height - fit.height) / 2.0);

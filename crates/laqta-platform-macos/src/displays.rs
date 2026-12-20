@@ -56,13 +56,19 @@ pub(crate) fn monitor(display: &Display) -> Monitor {
     }
 }
 
-/// The port's view of this display: its point rect as `logical`, and its pixel rect as `room`,
-/// which is the same until phase 2 (ADR 036).
+/// The port's view of this display: its point rect as `logical`, its pixel rect as the monitor's rect, and as
+/// `room` its point rect at the largest scale from the same origin, which is its pixel rect at that scale.
 pub(crate) fn layout(display: &Display) -> MonitorLayout {
+    let phys = display.phys_rect();
     MonitorLayout {
         monitor: monitor(display),
         logical: LogicalRect { x: display.x as f32, y: display.y as f32, width: display.width as f32, height: display.height as f32 },
-        room: display.phys_rect(),
+        room: PhysRect {
+            x: phys.x,
+            y: phys.y,
+            width: (display.width * display.layout_scale).round() as u32,
+            height: (display.height * display.layout_scale).round() as u32,
+        },
     }
 }
 
@@ -265,6 +271,13 @@ mod tests {
         assert_eq!(got.monitor.rect, PhysRect { x: 3024, y: 0, width: 1920, height: 1080 });
         assert_eq!(got.monitor.scale, 1.0);
         assert_eq!(got.logical, LogicalRect { x: 1512.0, y: 0.0, width: 1920.0, height: 1080.0 });
+        assert_eq!(got.room, PhysRect { x: 3024, y: 0, width: 3840, height: 2160 });
+    }
+
+    #[test]
+    fn a_display_at_the_largest_scale_has_room_equal_to_its_rect() {
+        let got = layout(&retina());
+        assert_eq!(got.monitor.rect, PhysRect { x: 0, y: 0, width: 3024, height: 1964 });
         assert_eq!(got.room, got.monitor.rect);
     }
 

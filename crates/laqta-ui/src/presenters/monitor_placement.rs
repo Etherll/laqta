@@ -1,6 +1,6 @@
 //! Which monitor a window goes on, and where on it: the capture overlay's windows and chrome, and the
 //! recording frame. The GPUI code converts its display list to [Screen]s or [Rect]s and asks here.
-//! Toasts and popups still place themselves (`placement::main_display`).
+//! Toasts and popups place themselves, on `placement::home`.
 //!
 //! Two coordinate spaces meet here. Frames, selections, cursor positions and recording areas are
 //! physical pixels in the virtual desktop ([PhysRect]). Screens are laid out by GPUI in logical
@@ -108,8 +108,8 @@ pub struct Slot {
 }
 
 /// The size of an overlay window, in logical pixels: the frame at the window's scale, but never more than
-/// the monitor itself. On Wayland every frame is at the desktop's largest scale, so on a monitor with a
-/// lower one the frame is larger than the monitor, and its window would cover part of the next.
+/// the monitor itself. Until a Wayland window knows its real scale the frame can come out larger than the
+/// monitor, and its window would cover part of the next.
 pub fn overlay_size(frame: PhysRect, scale: f32, monitor: Option<LogicalRect>) -> (f32, f32) {
     let (w, h) = (frame.width as f32 / scale, frame.height as f32 / scale);
     monitor.map_or((w, h), |m| (w.min(m.width), h.min(m.height)))
@@ -276,6 +276,54 @@ pub fn window_rect(rect: PhysRect, layouts: &[MonitorLayout]) -> Option<(Monitor
         h: (y1 - y0) as f32 / sy,
     };
     Some((layout.monitor.id.clone(), logical))
+}
+
+/// A monitor's pixels on the desktop and its place in the logical space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub pixels: PhysRect,
+    pub logical: LogicalRect,
+    /// Pixels per logical unit.
+    pub scale: f32,
+}
+
+impl Placed {
+    /// At the scale its two sizes give.
+    pub fn new(pixels: PhysRect, logical: LogicalRect) -> Placed {
+        Placed { pixels, logical, scale: ratio(pixels.width, logical.width) }
+    }
+
+    /// How far a logical point is from the monitor, squared; 0 inside it.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        let l = self.logical;
+        let (dx, dy) = ((l.x - x).max(x - l.x - l.width).max(0.0), (l.y - y).max(y - l.y - l.height).max(0.0));
+        dx * dx + dy * dy
+    }
+
+    fn holds(&self, x: f32, y: f32) -> bool {
+        let l = self.logical;
+        x >= l.x && x < l.x + l.width && y >= l.y && y < l.y + l.height
+    }
+}
+
+/// The desktop pixel under a logical point, where all monitors share one logical space (Wayland and macOS):
+/// that of the monitor holding the point, else the nearest pixel of the nearest monitor. Desktop pixels can
+/// have gaps between monitors of different scales there, so one monitor's scale says nothing about
+/// the next. Not for Windows, where the logical places of two monitors can overlap ([pixel_in_window]).
+pub fn pixel_under(x: f32, y: f32, monitors: &[Placed]) -> Option<(i32, i32)> {
+    let nearest = || monitors.iter().min_by(|a, b| a.distance(x, y).total_cmp(&b.distance(x, y)));
+    let m = monitors.iter().find(|m| m.holds(x, y)).or_else(nearest)?;
+    let along = |at: f32, from: i32, side: u32| {
+        let offset = (at * m.scale).round().clamp(0.0, side.saturating_sub(1) as f32);
+        from.saturating_add(offset as i32)
+    };
+    Some((along(x - m.logical.x, m.pixels.x, m.pixels.width), along(y - m.logical.y, m.pixels.y, m.pixels.height)))
+}
+
+/// The desktop pixel at a position in the window over `monitor`, where desktop pixels run on from one
+/// monitor to the next (Windows and X11). Right for a drag that leaves the window too.
+pub fn pixel_in_window(monitor: PhysRect, scale: f32, x: f32, y: f32) -> (i32, i32) {
+    (monitor.x + (x * scale).round() as i32, monitor.y + (y * scale).round() as i32)
 }
 
 /// Pixels per logical unit of a monitor along one axis; 1 where the desktop reports no size.
@@ -638,9 +686,54 @@ mod tests {
         assert_eq!(window_rect(phys(2424, 0, 2000, 400), &layouts), Some((MonitorId("side".into()), rect(1512.0, 0.0, 1400.0, 400.0))));
     }
 
+    /// A scale 1 monitor left of a scale 2 one, as Wayland and macOS lay out their pixels.
+    fn gap() -> [Placed; 2] {
+        [
+            Placed::new(phys(0, 0, 1920, 1080), lrect(0.0, 0.0, 1920.0, 1080.0)),
+            Placed::new(phys(3840, 0, 3840, 2160), lrect(1920.0, 0.0, 1920.0, 1080.0)),
+        ]
+    }
+
     #[test]
-    fn window_rect_maps_a_wayland_output_at_the_largest_scale() {
-        // Two outputs laid out at 1920 logical each; the largest scale is 1.5, so each rect is its logical rect at 1.5.
+    fn a_pointer_is_read_at_the_scale_of_the_monitor_under_it() {
+        assert_eq!(pixel_under(1000.0, 500.0, &gap()), Some((1000, 500)));
+        // A drag that goes on into the other monitor, seen from either window.
+        assert_eq!(pixel_under(2020.0, 500.0, &gap()), Some((4040, 1000)));
+        assert_eq!(pixel_under(1920.0, 0.0, &gap()), Some((3840, 0)));
+        // Never a pixel in the gap: the last one of the left monitor is 1919.
+        assert_eq!(pixel_under(1919.8, 0.0, &gap()), Some((1919, 0)));
+    }
+
+    #[test]
+    fn a_pointer_past_every_monitor_takes_the_nearest_pixel() {
+        assert_eq!(pixel_under(-30.0, 500.0, &gap()), Some((0, 500)));
+        assert_eq!(pixel_under(5000.0, 2000.0, &gap()), Some((7679, 2159)));
+        assert_eq!(pixel_under(100.0, 1080.0, &gap()), Some((100, 1079)));
+        assert_eq!(pixel_under(0.0, 0.0, &[]), None);
+    }
+
+    #[test]
+    fn a_drag_on_windows_goes_on_in_desktop_pixels() {
+        // 150% on the left; the 100% monitor beside it has a logical place that overlaps it.
+        let left = phys(0, 0, 2880, 1620);
+        assert_eq!(pixel_in_window(left, 1.5, 1000.0, 100.0), (1500, 150));
+        assert_eq!(pixel_in_window(left, 1.5, 2000.0, 100.0), (3000, 150));
+        assert_eq!(pixel_in_window(phys(2880, 0, 1920, 1080), 1.0, 120.0, 150.0), (3000, 150));
+    }
+
+    #[test]
+    fn window_rect_maps_an_area_on_either_side_of_the_gap_between_mixed_scales() {
+        let layouts = [
+            layout("A", phys(0, 0, 1920, 1080), lrect(0.0, 0.0, 1920.0, 1080.0)),
+            layout("B", phys(3840, 0, 3840, 2160), lrect(1920.0, 0.0, 1920.0, 1080.0)),
+        ];
+        assert_eq!(window_rect(phys(100, 200, 400, 300), &layouts), Some((MonitorId("A".into()), rect(100.0, 200.0, 400.0, 300.0))));
+        assert_eq!(window_rect(phys(4040, 200, 400, 300), &layouts), Some((MonitorId("B".into()), rect(2020.0, 100.0, 200.0, 150.0))));
+    }
+
+    #[test]
+    fn window_rect_maps_wayland_outputs_of_one_scale() {
+        // Two outputs at scale 1.5, laid out at 1920 logical each.
         let layouts = [
             layout("A", phys(0, 0, 2880, 1620), lrect(0.0, 0.0, 1920.0, 1080.0)),
             layout("B", phys(2880, 0, 2880, 1620), lrect(1920.0, 0.0, 1920.0, 1080.0)),

@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Root};
 
 use crate::assets::IconName;
-use crate::presenters::monitor_placement::{Rect, Side, bar_outside, home_screen, recording_corners, window_rect};
+use crate::presenters::monitor_placement::{Rect, Side, bar_outside, recording_corners, window_rect};
 use crate::theme::{radius, text};
 use crate::widgets::{self, Pill};
 use laqta_domain::geometry::{MonitorId, PhysRect};
@@ -41,15 +41,9 @@ struct Bar {
     border: bool,
     /// Stop was pressed and the file is being written (a GIF takes a while).
     saving: bool,
-    /// The scale the border was last placed at. It is placed from the bar's render, the first
-    /// place the real (possibly fractional) scale is known, and again if that scale changes.
+    /// The bar's scale when the border was last placed. It is placed from the bar's first render, and again
+    /// if that scale changes.
     border_scale: Option<f32>,
-    /// The display scale the bar's position was worked out with, and how often it was reopened
-    /// because the display it landed on has another one.
-    placed_scale: f32,
-    moves: u8,
-    /// The bar is on another display than the area. Its scale says nothing about the area's then.
-    elsewhere: bool,
     /// Show no bar where it would be in the video.
     hide_in_video: bool,
     /// The system keeps the recording windows out of the video. Asked once per recording: the answer
@@ -85,12 +79,6 @@ struct Countdown {
     seconds: u32,
 }
 
-/// Whether a window's own scale places the recording windows. Only on X11: GPUI has one display for all
-/// its monitors. Elsewhere the `Monitors` port says where each monitor is.
-fn by_window_scale() -> bool {
-    cfg!(target_os = "linux") && !is_wayland()
-}
-
 /// Whether windows are placed from the corner of their display, and not on the desktop.
 fn from_display_corner() -> bool {
     cfg!(target_os = "macos") || is_wayland()
@@ -116,7 +104,7 @@ impl Site {
 
 /// The recorded area among the screens, in logical pixels.
 struct Stage {
-    /// The area, cut to the screen it is on where the `Monitors` port places it.
+    /// The area, cut to the screen it is on.
     area: Rect,
     sites: Vec<Site>,
     /// The screen that holds the area, as an index in `sites`.
@@ -129,63 +117,42 @@ impl Stage {
     }
 }
 
-/// Where the area lies. `scale` is that of a window, for when the monitors cannot be read and on X11.
-/// `None` when no screen holds it.
-fn stage(area: PhysRect, scale: f32, cx: &App) -> Option<Stage> {
+/// Where the area lies. `None` when no screen holds it or the screens cannot be read.
+fn stage(area: PhysRect, cx: &App) -> Option<Stage> {
     use crate::placement::{display_of, layouts, rect};
-    if !by_window_scale() {
-        let layouts = layouts(cx);
-        if let Some((id, area)) = window_rect(area, &layouts) {
-            // One GPUI has no display for (just plugged in) cannot take a window.
-            let sites: Vec<(&MonitorId, Site)> = layouts
-                .iter()
-                .filter_map(|layout| {
-                    let display = display_of(&layout.monitor.id, cx)?;
-                    let l = layout.logical;
-                    let whole = Rect { x: l.x, y: l.y, w: l.width, h: l.height };
-                    // GPUI has the right size of a display on Wayland only at whole scales. On macOS
-                    // its displays all start at 0,0.
-                    let free = if is_wayland() {
-                        whole
-                    } else {
-                        let (bounds, visible) = (rect(display.bounds()), rect(display.visible_bounds()));
-                        Rect { x: visible.x - bounds.x + whole.x, y: visible.y - bounds.y + whole.y, ..visible }
-                    };
-                    Some((&layout.monitor.id, Site { display: display.id(), whole, free, scale: layout.monitor.scale }))
-                })
-                .collect();
-            let Some(home) = sites.iter().position(|(site, _)| **site == id) else {
-                tracing::warn!(monitor = %id.0, "no display matches the recorded monitor, so its windows cannot be placed on it");
-                return None;
+    let layouts = layouts(cx);
+    let (id, area) = window_rect(area, &layouts)?;
+    // One GPUI has no display for (just plugged in) cannot take a window.
+    let sites: Vec<(&MonitorId, Site)> = layouts
+        .iter()
+        .filter_map(|layout| {
+            let display = display_of(&layout.monitor.id, cx)?;
+            let l = layout.logical;
+            let whole = Rect { x: l.x, y: l.y, w: l.width, h: l.height };
+            // On Linux GPUI knows no work area, and has one display for all X11 monitors. On macOS its
+            // displays all start at 0,0.
+            let free = if cfg!(target_os = "linux") {
+                whole
+            } else {
+                let (bounds, visible) = (rect(display.bounds()), rect(display.visible_bounds()));
+                Rect { x: visible.x - bounds.x + whole.x, y: visible.y - bounds.y + whole.y, ..visible }
             };
-            return Some(Stage { area, sites: sites.into_iter().map(|(_, site)| site).collect(), home });
-        }
-        if is_wayland() {
-            return None;
-        }
-    }
-    let area = rect(logical(area, scale));
-    let sites: Vec<Site> =
-        cx.displays().iter().map(|d| Site { display: d.id(), whole: rect(d.bounds()), free: rect(d.visible_bounds()), scale }).collect();
-    let whole: Vec<Rect> = sites.iter().map(|site| site.whole).collect();
-    let home = home_screen(area, &whole)?;
-    Some(Stage { area, sites, home })
-}
-
-/// Physical desktop pixels → logical pixels on a display with this scale.
-fn logical(r: PhysRect, scale: f32) -> Bounds<gpui::Pixels> {
-    Bounds {
-        origin: point(px(r.x as f32 / scale), px(r.y as f32 / scale)),
-        size: size(px(r.width as f32 / scale), px(r.height as f32 / scale)),
-    }
+            Some((&layout.monitor.id, Site { display: display.id(), whole, free, scale: layout.monitor.scale }))
+        })
+        .collect();
+    let Some(home) = sites.iter().position(|(site, _)| **site == id) else {
+        tracing::warn!(monitor = %id.0, "no display matches the recorded monitor, so its windows cannot be placed on it");
+        return None;
+    };
+    Some(Stage { area, sites: sites.into_iter().map(|(_, site)| site).collect(), home })
 }
 
 /// Where a recording window goes.
 #[derive(Clone, Copy)]
 enum Place {
-    /// The middle of the screen (the countdown).
+    /// The middle of the screen (the countdown of an area on no known screen).
     Center,
-    /// Bottom middle of the screen, above the panel (the bar on Wayland).
+    /// Bottom middle of the screen, above the panel (the bar of such an area, and one in the video on Wayland).
     BottomCenter,
     /// Exact desktop bounds, in logical pixels.
     At(Bounds<gpui::Pixels>),
@@ -204,7 +171,7 @@ fn popup_on(place: Place, size: gpui::Size<gpui::Pixels>, display: Option<gpui::
     let (bounds, kind, display) = if is_wayland() {
         (Bounds { origin: point(px(0.), px(0.)), size }, layer_kind(place), display)
     } else {
-        let bounds = x11_bounds(place, size, cx);
+        let bounds = desktop_bounds(place, size, cx);
         // Without its display GPUI checks the bounds against the primary one and, when they are
         // off it, opens the window there at a default size.
         let display = display.or_else(|| crate::placement::display_at(cx, bounds).map(|d| d.id()));
@@ -225,8 +192,9 @@ fn popup_on(place: Place, size: gpui::Size<gpui::Pixels>, display: Option<gpui::
     }
 }
 
-fn x11_bounds(place: Place, size: gpui::Size<gpui::Pixels>, cx: &App) -> Bounds<gpui::Pixels> {
-    let screen = crate::placement::main_display(cx).map(|d| d.bounds()).unwrap_or_default();
+/// The place on the desktop, where no layer-shell anchors it.
+fn desktop_bounds(place: Place, size: gpui::Size<gpui::Pixels>, cx: &App) -> Bounds<gpui::Pixels> {
+    let screen = crate::placement::home(cx).map(|home| home.work).unwrap_or_default();
     match place {
         Place::At(b) => b,
         Place::Center => Bounds {
@@ -334,16 +302,14 @@ fn countdown(seconds: u32, area: PhysRect, cx: &mut App) {
     let side = size(px(160.), px(160.));
     let (w, h) = (f32::from(side.width), f32::from(side.height));
     let centred = |a: Rect| Rect { x: a.x + (a.w - w) / 2.0, y: a.y + (a.h - h) / 2.0, w, h };
-    let scale = open_scale(cx);
-    let (place, display) = match stage(area, scale, cx) {
+    let (place, display) = match stage(area, cx) {
         Some(stage) => {
             let (at, home) = (centred(stage.area), stage.home());
             let x = at.x.min(home.whole.right() - w).max(home.whole.x);
             let y = at.y.min(home.whole.bottom() - h).max(home.whole.y);
             (home.at(Rect { x, y, ..at }), Some(home.display))
         }
-        None if is_wayland() => (Place::Center, None),
-        None => (Place::At(crate::placement::bounds(centred(crate::placement::rect(logical(area, scale))))), None),
+        None => (Place::Center, None),
     };
     if let Ok(handle) = crate::popup::open(popup_on(place, side, display, cx), cx, |window, cx| {
         exclude_from_capture(window, cx);
@@ -395,18 +361,12 @@ fn current_bar(cx: &mut App) -> Option<Bar> {
     .flatten()
 }
 
-/// The scale of a window that is already open: the best first guess for a new window's display.
-pub(crate) fn open_scale(cx: &mut App) -> f32 {
-    cx.windows().into_iter().find_map(|w| w.update(cx, |_, window, _| window.scale_factor()).ok()).unwrap_or(1.0)
-}
-
 /// `border` and `hide_in_video` are the started task's own settings (a workflow can override the defaults).
 fn start(area: PhysRect, border: bool, hide_in_video: bool, codec: VideoCodec, cx: &mut App) {
     // A second start for the same recording (its area was clipped to one monitor) replaces the bar
     // and border, so every window this recording opened is closed first. Its clock and pause carry over.
     let (elapsed, paused) = current_bar(cx).map_or((0, false), |b| (b.elapsed, b.paused));
     close_all(cx);
-    let scale = open_scale(cx);
     let bar = Bar {
         elapsed,
         paused,
@@ -414,9 +374,6 @@ fn start(area: PhysRect, border: bool, hide_in_video: bool, codec: VideoCodec, c
         border,
         saving: false,
         border_scale: None,
-        placed_scale: scale,
-        moves: 0,
-        elsewhere: false,
         hide_in_video,
         excluded: (cx.global::<UiState>().services.excludes_from_capture)(),
         wanted_y: None,
@@ -439,10 +396,10 @@ fn exclude_from_capture(window: &mut gpui::Window, cx: &mut App) -> bool {
 
 /// Where the bar goes when it must stay off the area itself.
 enum Spot {
-    /// Off the area. With the scale that places the area, where it is known for sure (Wayland).
-    Off { place: Place, display: gpui::DisplayId, elsewhere: bool, scale: f32 },
+    /// Off the area.
+    Off { place: Place, display: gpui::DisplayId },
     /// No room anywhere: the bar would be in the video.
-    NoRoom { scale: f32 },
+    NoRoom,
     /// The screens cannot be told, so neither can that.
     Unknown,
 }
@@ -457,10 +414,10 @@ fn outside(stage: Option<&Stage>, width: f32) -> Spot {
     let (frame, gap) = if is_wayland() { (2.0 * WAYLAND_FRAME, 4.0) } else { (0.0, 8.0) };
     let bar = (width + frame, BAR_SIZE.1 + frame);
     let Some((other, spot)) = bar_outside(stage.area, bar, gap, BAR_MARGIN, home.free, &free) else {
-        return Spot::NoRoom { scale: home.scale };
+        return Spot::NoRoom;
     };
     let site = other.map_or(home, |i| others[i]);
-    Spot::Off { place: site.at(spot), display: site.display, elsewhere: other.is_some(), scale: home.scale }
+    Spot::Off { place: site.at(spot), display: site.display }
 }
 
 /// Opens the bar for `state`, in place of any bar already open.
@@ -471,31 +428,19 @@ fn open_bar(mut state: Bar, cx: &mut App) {
     // A new bar starts with Discard unarmed: the timer that would disarm it belonged to the old one.
     state.discard_armed = None;
     let bar = size(px(state.width()), px(BAR_SIZE.1));
-    let stage = stage(state.area, state.placed_scale, cx);
+    let stage = stage(state.area, cx);
     let spot = if state.excluded { Spot::Unknown } else { outside(stage.as_ref(), state.width()) };
-    // On X11 the scale is only known from the bar's first render, which checks this.
-    if !by_window_scale()
-        && state.hide_in_video
-        && let Spot::NoRoom { scale } = spot
-    {
+    if state.hide_in_video && matches!(spot, Spot::NoRoom) {
         if state.border {
-            place_border(state, scale, cx);
+            place_border(state, cx);
         }
         return;
     }
-    let inside = if is_wayland() {
-        Place::BottomCenter
-    } else {
-        bar_inside(stage.as_ref(), logical(state.area, state.placed_scale), state.width(), cx)
-    };
     let (place, off_display) = match spot {
-        Spot::Off { place, display, elsewhere, scale } => {
-            (state.elsewhere, state.placed_scale) = (elsewhere, scale);
-            (place, Some(display))
-        }
-        Spot::NoRoom { .. } | Spot::Unknown => {
-            state.elsewhere = false;
-            (inside, None)
+        Spot::Off { place, display } => (place, Some(display)),
+        Spot::NoRoom | Spot::Unknown => {
+            let on_screen = stage.as_ref().filter(|_| !is_wayland());
+            (on_screen.map_or(Place::BottomCenter, |stage| bar_inside(stage, state.width())), None)
         }
     };
     state.wanted_y = match place {
@@ -522,17 +467,10 @@ fn open_bar(mut state: Bar, cx: &mut App) {
 }
 
 /// Not on Wayland: the bar under the area, above it when that is off the screen's work area (the part
-/// clear of the taskbar), else inside its bottom edge. An area on no screen (`fallback`, in logical
-/// pixels) gets its bar on the primary one.
-fn bar_inside(stage: Option<&Stage>, fallback: Bounds<gpui::Pixels>, width: f32, cx: &App) -> Place {
-    use crate::placement::rect;
-    let (a, screen) = match stage {
-        Some(stage) => (stage.area, stage.home().free),
-        None => {
-            let area = rect(fallback);
-            (area, crate::placement::main_display(cx).map_or(area, |d| rect(d.visible_bounds())))
-        }
-    };
+/// clear of the taskbar), else inside its bottom edge.
+fn bar_inside(stage: &Stage, width: f32) -> Place {
+    let (a, home) = (stage.area, stage.home());
+    let screen = home.free;
     let h = BAR_SIZE.1;
     let (below, above) = (a.bottom() + 8.0, a.y - h - 8.0);
     let y = if below + h <= screen.bottom() {
@@ -545,8 +483,7 @@ fn bar_inside(stage: Option<&Stage>, fallback: Bounds<gpui::Pixels>, width: f32,
     // As far from the screen's sides as from the area.
     let left = screen.x + 8.0;
     let right = (screen.right() - width - 8.0).max(left);
-    let at = Rect { x: a.x.clamp(left, right), y, w: width, h };
-    stage.map_or(Place::At(crate::placement::bounds(at)), |stage| stage.home().at(at))
+    home.at(Rect { x: a.x.clamp(left, right), y, w: width, h })
 }
 
 fn holds(screen: &Rect, x: f32, y: f32) -> bool {
@@ -559,13 +496,12 @@ const FRAME_GAP: f32 = 2.0;
 const FRAME_ARM: f32 = 20.0;
 
 /// Corner marks just outside the area, so the frame never appears in the recording. Each arm of a
-/// mark is its own thin window. Any frame from an earlier placement is closed first. `bar` is the
-/// bar's state at `scale`.
-fn place_border(bar: Bar, scale: f32, cx: &mut App) {
+/// mark is its own thin window. Any frame from an earlier placement is closed first.
+fn place_border(bar: Bar, cx: &mut App) {
     for h in std::mem::take(&mut cx.global_mut::<UiState>().recording.border) {
         let _ = h.update(cx, |_, window, _| window.remove_window());
     }
-    let Some(stage) = stage(bar.area, scale, cx) else { return };
+    let Some(stage) = stage(bar.area, cx) else { return };
     let home = stage.home();
     // The screens a mark may lie on. On Wayland it cannot leave the output it is placed from. On
     // Windows a monitor of another scale has its own logical space, where this area's place means nothing.
@@ -658,43 +594,16 @@ impl Render for Countdown {
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = if self.elsewhere { self.placed_scale } else { window.scale_factor() };
         if let Some(wanted_y) = self.wanted_y.take() {
             crate::popup::observe(window, wanted_y);
         }
-        // The bar landed on a display with another scale than its position assumed: place it again.
-        // Only on X11: elsewhere the place does not come from this scale.
-        if by_window_scale() && (scale - self.placed_scale).abs() > 0.01 && self.moves < 2 {
-            let again = Bar { border_scale: None, placed_scale: scale, moves: self.moves + 1, ..*self };
-            // Only while the recording still has its bar: a stop before the deferred run closed it.
-            cx.defer(move |cx| {
-                if cx.global::<UiState>().recording.bar.is_some() {
-                    open_bar(again, cx);
-                }
-            });
-        } else if self.hide_in_video
-            && by_window_scale()
-            && !self.excluded
-            && matches!(outside(stage(self.area, scale, cx).as_ref(), self.width()), Spot::NoRoom { .. })
-        {
-            let (bar, handle) = (*self, window.window_handle());
-            // Only this bar, if it is still the one: another may have replaced it by then.
-            cx.defer(move |cx| {
-                if cx.global::<UiState>().recording.bar != Some(handle) {
-                    return;
-                }
-                cx.global_mut::<UiState>().recording.bar = None;
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                if bar.border {
-                    place_border(bar, scale, cx);
-                }
-            });
-        } else if self.border && self.border_scale != Some(scale) {
+        let scale = window.scale_factor();
+        if self.border && self.border_scale != Some(scale) {
             self.border_scale = Some(scale);
             let bar = *self;
             cx.defer(move |cx| {
                 if cx.global::<UiState>().recording.bar.is_some() {
-                    place_border(bar, scale, cx);
+                    place_border(bar, cx);
                 }
             });
         }
@@ -823,16 +732,5 @@ impl Render for Bar {
                         .rounded(radius::PILL),
                     )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_rect_is_divided_by_its_scale() {
-        let at = logical(PhysRect { x: 3024, y: 100, width: 800, height: 600 }, 2.0);
-        assert_eq!((at.origin.x, at.origin.y, at.size.width, at.size.height), (px(1512.), px(50.), px(400.), px(300.)));
     }
 }

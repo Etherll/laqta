@@ -12,6 +12,7 @@ use gpui_component::ActiveTheme as _;
 use laqta_domain::workflow::{ToastClickAction, ToastPlacement};
 use laqta_ports::Toast;
 
+use crate::placement::is_wayland;
 use crate::runtime::UiState;
 
 const MARGIN: f32 = 16.0;
@@ -21,14 +22,14 @@ pub(crate) use crate::gpu_image::render_image;
 pub(crate) fn show(toast: Toast, cx: &mut App) {
     // On Wayland the compositor opens a toast on the output in use when none is named, and places it
     // by its anchors, so only its size counts there.
-    let named = if is_wayland() { None } else { crate::placement::main_display(cx) };
+    let named = if is_wayland() { None } else { crate::placement::home(cx) };
     if named.is_none() && !is_wayland() {
         return;
     }
-    // The work area keeps the toast clear of the Windows taskbar. Where the platform reports no
-    // work area (it equals the whole display), a panel's height is left free at the bottom right.
-    let area = named.as_ref().map(|display| display.visible_bounds()).unwrap_or_default();
-    let panel = if named.as_ref().is_some_and(|display| area == display.bounds()) { 40.0 } else { 0.0 };
+    // The work area keeps the toast clear of the Windows taskbar. Where the platform reports none, a
+    // panel's height is left free at the bottom right.
+    let area = named.as_ref().map(|home| home.work).unwrap_or_default();
+    let panel = if named.as_ref().is_some_and(|home| !home.has_work_area) { 40.0 } else { 0.0 };
     let has_image = toast.image.is_some();
     let w = (toast.options.width as f32).clamp(240.0, 600.0);
     let h = if has_image {
@@ -56,7 +57,7 @@ pub(crate) fn show(toast: Toast, cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        display_id: named.map(|display| display.id()),
+        display_id: named.map(|home| home.display.id()),
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("laqta-toast".into()),
         ..Default::default()
@@ -112,10 +113,10 @@ pub(crate) fn cannot_open(path: &std::path::Path, error: &laqta_ports::AppError,
 /// A toast-sized window at the bottom right with two buttons: restart Laqta as administrator, or
 /// not now. `app` is the program running as administrator that has the focus.
 pub(crate) fn offer_admin_restart(app: String, restart: Arc<dyn Fn() + Send + Sync>, cx: &mut App) {
-    let Some(display) = crate::placement::main_display(cx) else { return };
-    let area = display.visible_bounds();
+    let Some(home) = crate::placement::home(cx) else { return };
+    let area = home.work;
     // The same panel room as `show` leaves where the platform reports no work area.
-    let panel = if area == display.bounds() { 40.0 } else { 0.0 };
+    let panel = if home.has_work_area { 0.0 } else { 40.0 };
     let (w, h) = (380.0, 128.0);
     let x = f32::from(area.origin.x) + f32::from(area.size.width) - w - MARGIN;
     let y = f32::from(area.origin.y) + f32::from(area.size.height) - h - MARGIN - panel;
@@ -128,7 +129,7 @@ pub(crate) fn offer_admin_restart(app: String, restart: Arc<dyn Fn() + Send + Sy
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        display_id: Some(display.id()),
+        display_id: Some(home.display.id()),
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("laqta-toast".into()),
         ..Default::default()
@@ -209,10 +210,6 @@ impl Render for AdminOffer {
                     )),
             )
     }
-}
-
-fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(target_os = "linux")]

@@ -18,19 +18,23 @@ pub(crate) struct Pins(Vec<AnyWindowHandle>);
 impl gpui::Global for Pins {}
 
 use crate::gpu_image::render_image;
+use crate::placement::is_wayland;
 
 pub(crate) fn pin(image: Bitmap, cx: &mut App) {
     let Some(render) = render_image(&image) else { return };
     let pixels = (image.width().max(16) as f32, image.height().max(16) as f32);
-    // `PinView` fits the window again when its display has another scale.
-    let scale = crate::recording_bar::open_scale(cx);
+    // Where the pin opens. On Wayland the compositor chooses that, so this is a first guess, and `PinView`
+    // fits the pin again once its window knows its monitor.
+    let home = crate::placement::home(cx);
+    let monitor = home.as_ref().and_then(|home| crate::placement::monitor_of(home.display.as_ref(), cx));
+    let scale = monitor.as_ref().map_or(1.0, |monitor| monitor.monitor.scale);
     let (w, h) = (pixels.0 / scale, pixels.1 / scale);
     // A capture as large as the screen starts small enough to be seen whole; scrolling zooms it.
-    let margin = crate::chrome::SCREEN_MARGIN;
-    let zoom = crate::placement::main_display(cx).map_or(1.0, |display| {
-        let area = display.visible_bounds().size;
-        fit_zoom((w, h), (f32::from(area.width) - margin, f32::from(area.height) - margin))
-    });
+    let room = match &monitor {
+        Some(monitor) if is_wayland() => Some(room_on(monitor)),
+        _ => home.map(|home| room_in(home.work.size)),
+    };
+    let zoom = room.map_or(1.0, |room| fit_zoom((w, h), room));
     let mut bounds = crate::chrome::centered(w * zoom, window_height(h * zoom), cx);
     // Each pin already open moves a new one down and right, so none opens hidden under another.
     if let gpui::WindowBounds::Windowed(b) = &mut bounds {
@@ -58,7 +62,7 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
                 });
             })
             .detach();
-            PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle(), hint: true }
+            PinView { image: render, pixels, scale, zoom, focus: cx.focus_handle(), hint: true, seeks: is_wayland(), found: None }
         })
     };
     match crate::popup::open(options, cx, open) {
@@ -71,6 +75,17 @@ pub(crate) fn pin(image: Bitmap, cx: &mut App) {
 
 /// How long a new pin says how to use it.
 const HINT_SECONDS: u64 = 3;
+
+/// The room a pin may fill on a screen of this size, clear of its edges.
+fn room_in(screen: gpui::Size<gpui::Pixels>) -> (f32, f32) {
+    let margin = crate::chrome::SCREEN_MARGIN;
+    (f32::from(screen.width) - margin, f32::from(screen.height) - margin)
+}
+
+/// As `room_in`, for a Wayland monitor: GPUI has the right size of one only at whole scales.
+fn room_on(monitor: &laqta_ports::MonitorLayout) -> (f32, f32) {
+    room_in(size(px(monitor.logical.width), px(monitor.logical.height)))
+}
 
 /// The zoom that fits `image` into `room`, never above one.
 fn fit_zoom(image: (f32, f32), room: (f32, f32)) -> f32 {
@@ -107,12 +122,41 @@ struct PinView {
     focus: FocusHandle,
     /// The gestures line, shown while the pin is new.
     hint: bool,
+    /// The pin still takes its zoom from the monitor it opened on: only on Wayland, where its window
+    /// learns that after it opened, and until the user moves or zooms it.
+    seeks: bool,
+    /// The display the window is on and the room there, once known.
+    found: Option<(gpui::DisplayId, (f32, f32))>,
 }
 
 impl PinView {
     /// The image's size in logical pixels: one image pixel on one screen pixel, times the zoom.
     fn shown(&self) -> (f32, f32) {
         (self.pixels.0 / self.scale * self.zoom, self.pixels.1 / self.scale * self.zoom)
+    }
+
+    /// Takes the window's own scale, and the zoom that fits its monitor while it `seeks` one. True when the
+    /// pin's size changed.
+    fn settle(&mut self, window: &Window, cx: &App) -> bool {
+        let display = window.display(cx);
+        // A Wayland window is on no monitor when it first draws, and its scale is then not the monitor's.
+        if display.is_none() && is_wayland() {
+            return false;
+        }
+        let before = (self.scale, self.zoom);
+        self.scale = window.scale_factor();
+        if self.seeks
+            && let Some(display) = display
+        {
+            // A new scale on the same display is a new room too.
+            if self.scale != before.0 || self.found.is_none_or(|(id, _)| id != display.id()) {
+                self.found = crate::placement::monitor_of(display.as_ref(), cx).map(|m| (display.id(), room_on(&m)));
+            }
+            if let Some((_, room)) = self.found {
+                self.zoom = fit_zoom((self.pixels.0 / self.scale, self.pixels.1 / self.scale), room);
+            }
+        }
+        before != (self.scale, self.zoom)
     }
 
     fn fit(&self, window: &mut Window) {
@@ -124,8 +168,7 @@ impl PinView {
 impl Render for PinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.focus(&self.focus, cx);
-        if self.scale != window.scale_factor() {
-            self.scale = window.scale_factor();
+        if self.settle(window, cx) {
             cx.defer_in(window, |this, window, _| this.fit(window));
         }
         let (w, h) = self.shown();
@@ -142,13 +185,17 @@ impl Render for PinView {
             .when(self.hint && w >= 240., |d| {
                 d.child(crate::overlay_tools::hint(w, "Drag to move · Scroll to zoom · Double-click to close"))
             })
-            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                if ev.click_count >= 2 {
-                    window.remove_window();
-                } else {
-                    window.start_window_move();
-                }
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, _| {
+                    if ev.click_count >= 2 {
+                        window.remove_window();
+                    } else {
+                        this.seeks = false;
+                        window.start_window_move();
+                    }
+                }),
+            )
             .on_mouse_down(MouseButton::Right, |_, window, _| window.remove_window())
             .on_key_down(|ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key == "escape" {
@@ -159,6 +206,7 @@ impl Render for PinView {
                 let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
                 let next = (this.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 }).clamp(0.1, 8.0);
                 this.hint = false;
+                this.seeks = false;
                 if (next - this.zoom).abs() > f32::EPSILON {
                     this.zoom = next;
                     this.fit(window);

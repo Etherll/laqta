@@ -1,6 +1,7 @@
 //! One still frame of a monitor through Windows.Graphics.Capture. Screenshots use it when DXGI Desktop
 //! Duplication fails, or returns a frame that is entirely black (full-screen games, some drivers),
-//! before the GDI fallback, which cannot read those surfaces at all. The pointer is never captured.
+//! before the GDI fallback, which cannot read those surfaces at all. Turned monitors always come this way, as
+//! duplication returns them unturned. The pointer is never captured.
 //! The pure helpers build on every target, so their tests run on Linux.
 
 use laqta_domain::Bitmap;

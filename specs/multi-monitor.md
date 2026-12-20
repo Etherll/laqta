@@ -128,9 +128,9 @@ Settled on 2026-12-19: B6, B7, B15 and B29 stay in scope, and bugs nobody has re
 The Wayland adapters adopt the rule ADR 030 already sets for macOS, with one rounding correction. In order:
 
 1.  **Size**: a monitor's pixel size is its mode, with width and height swapped when it is turned by 90 or 270 degrees. It is never worked out from logical units. This fixes B15.
-2.  **Scale**: pixel width over logical width. Every Wayland adapter takes it from the same function.
+2.  **Scale**: pixel width over logical width, taken to the nearest step of 1/120 when both logical sides agree with that step. Compositors round or cut logical sizes to whole numbers, so the plain ratio is a little off. Every Wayland adapter takes it from the same function.
 3.  **Origin**: the logical origin times the largest scale among the monitors, rounded.
-4.  **Correction**: monitors are placed left to right for x, and top to bottom for y. If an origin lands less than one logical pixel (at the largest scale) from the far edge of a monitor it touches in the logical layout, it takes that edge. This removes rounding errors only. It never closes a real gap.
+4.  **Correction**: monitors are placed left to right for x, and top to bottom for y. An origin takes the far edge of a monitor it touches in the logical layout, if that monitor's pixels fill its logical size at the largest scale to within one logical pixel. This removes rounding errors only. It never closes a real gap.
 
 No frame is enlarged and no two monitor rectangles overlap, so a pixel names one monitor. Expected results, which are also the unit tests:
 
@@ -465,20 +465,20 @@ Store the monitor and rectangle as one value, and move the settings version from
 - [ ] **B21** Windows: two overlays swap with three mixed-DPI monitors whose logical positions coincide. *(code only)* `crates/laqta-ui/src/presenters/monitor_placement.rs:121` **Fixed, not verified**: unit tests of `pair` and `display_keys_are_the_ones_gpui_makes`; not run on this platform.
 - [ ] **B26** macOS: overlays swap when a monitor is left of or above the main one. *(code only)* `crates/laqta-ui/src/presenters/monitor_placement.rs:121` **Fixed, not verified**: unit tests of `pair`; not run on this platform.
 - [ ] **B27** macOS: the recording bar, countdown and marks are misplaced on a second display. *(code only)* `crates/laqta-ui/src/recording_bar.rs:508` **Fixed, not verified**: unit tests of `window_rect`; not run on this platform.
-- [ ] **B32** GNOME: fallback overlay windows are not tied to their monitors. *(code only)* `crates/laqta-ui/src/overlay.rs:188`
+- [ ] **B32** GNOME: fallback overlay windows are not tied to their monitors. *(code only)* `crates/laqta-ui/src/overlay.rs:188` **Fixed, not verified on GNOME.** On sway with `LAQTA_NO_LAYER_SHELL=1`, each of two fallback windows shows the output it is moved to; before, the two pictures were swapped (2026-12-20, 5f2ac0b).
 
 ### B. Two scales are mixed up
 
-- [ ] **B6** A pinned full-screen capture opens at about half size at scale 1.25. Also with one monitor. *(reproduced)* `crates/laqta-ui/src/pin_window.rs:26`
-- [ ] **B10** The overlay is zoomed, or covers only part of the screen, on the lower-scale monitor. *(reproduced)* `crates/laqta-ui/src/overlay.rs:501`
-- [ ] **B11** A drag on or across the lower-scale monitor selects the wrong area. *(reproduced)* `crates/laqta-ui/src/overlay.rs:444`
-- [ ] **B12** A recording on the lower-scale monitor holds the wrong area. *(reproduced)* `crates/laqta-platform-linux/src/stream/pipewire_frames.rs:265`
-- [ ] **B33** Wayland (wlroots): an area on a rotated monitor cannot be recorded; it ends with "the area is not on the shared screen (1920x1080)". Found by the `rotated` layout, also before phase 1. *(reproduced)* `crates/laqta-platform-linux/src/stream/pipewire_frames.rs:265`
-- [ ] **B13** A capture of the lower-scale monitor is upscaled (1920x1080 saved as 3840x2160). *(reproduced)* `crates/laqta-platform-linux/src/wayland/capture_wayshot.rs:82`
-- [ ] **B14** A saved custom region moves when a monitor with a higher scale is connected. *(reproduced)* `crates/laqta-domain/src/capture.rs:32`
-- [ ] **B15** At scale 1.5 a 2560x1440 capture is 2560x1441. Also with one monitor. *(reproduced)* `crates/laqta-platform-linux/src/wayland/layout.rs:25`
-- [ ] **B24** Windows, mixed DPI: a pin opens at the wrong size when another window is on the other monitor. *(code only)* `crates/laqta-ui/src/pin_window.rs:26`
-- [ ] **B28** macOS, mixed scale: a drag across displays selects the wrong area. *(code only)* `crates/laqta-ui/src/overlay.rs:444`
+- [x] **B6** A pinned full-screen capture opens at about half size at scale 1.25. Also with one monitor. *(reproduced)* `crates/laqta-ui/src/pin_window.rs:26` **Fixed** on sway. A full-screen pin fills its monitor at scale 1, 1.25 and 2, and beside a monitor of another scale. Before, 1001x563 of 2048x1152 at 1.25; now 2019x1136 (debug build, 2026-12-20, 990bab8). With two scales sway can place it before its size is known, and it then hangs over the edge (49 px on 1.25 beside 1): Wayland gives a window no way to move itself.
+- [x] **B10** The overlay is zoomed, or covers only part of the screen, on the lower-scale monitor. *(reproduced)* `crates/laqta-ui/src/overlay.rs:501` **Fixed.** `overlay` passes on every output of `mixed`, `fractional`, `left` and `three` (debug build, 2026-12-20, 990bab8).
+- [x] **B11** A drag on or across the lower-scale monitor selects the wrong area. *(reproduced)* `crates/laqta-ui/src/overlay.rs:444` **Fixed.** `region` passes pixel for pixel on every output of all eight layouts (debug build, 2026-12-20, 990bab8). A drag across scales: unit test `a_pointer_is_read_at_the_scale_of_the_monitor_under_it`.
+- [x] **B12** A recording on the lower-scale monitor holds the wrong area. *(reproduced)* `crates/laqta-platform-linux/src/stream/pipewire_frames.rs:265` **Fixed.** `record:pixels` passes on every output of `mixed`, `fractional`, `left` and `three` (debug build, 2026-12-20, 990bab8).
+- [x] **B33** Wayland (wlroots): an area on a rotated monitor cannot be recorded; it ends with "the area is not on the shared screen (1920x1080)". Found by the `rotated` layout, also before phase 1. *(reproduced)* `crates/laqta-platform-linux/src/stream/pipewire_frames.rs:265` **Fixed.** `record` passes on both outputs of `rotated` (debug build, 2026-12-20, 990bab8).
+- [x] **B13** A capture of the lower-scale monitor is upscaled (1920x1080 saved as 3840x2160). *(reproduced)* `crates/laqta-platform-linux/src/wayland/capture_wayshot.rs:82` **Fixed.** `active:pixels` passes on every output of all eight layouts (debug build, 2026-12-20, 990bab8).
+- [x] **B14** A saved custom region moves when a monitor with a higher scale is connected. *(reproduced)* `crates/laqta-domain/src/capture.rs:32` **Fixed.** An area on the second output of `same` and `mixed` holds the same pixels after that output moves, and on both outputs of `same` after a scale 2 output is added (debug build, 2026-12-20, 990bab8). `a_custom_area_on_a_monitor_follows_that_monitor_when_it_moves`.
+- [x] **B15** At scale 1.5 a 2560x1440 capture is 2560x1441. Also with one monitor. *(reproduced)* `crates/laqta-platform-linux/src/wayland/layout.rs:25` **Fixed.** `active:pixels` on `fractional` gives 2560x1440; before, 2560x1441 (debug build, 2026-12-20, 990bab8).
+- [ ] **B24** Windows, mixed DPI: a pin opens at the wrong size when another window is on the other monitor. *(code only)* `crates/laqta-ui/src/pin_window.rs:26` **Fixed, not verified**: not run on this platform. The same code as B6.
+- [ ] **B28** macOS, mixed scale: a drag across displays selects the wrong area. *(code only)* `crates/laqta-ui/src/overlay.rs:444` **Fixed, not verified**: unit test `a_pointer_is_read_at_the_scale_of_the_monitor_under_it`; not run on this platform.
 
 ### C. Nothing says which monitor the user is on
 
@@ -488,9 +488,9 @@ Store the monitor and rectangle as one value, and move the settings version from
 
 ### D. X11 looks like one large display
 
-- [ ] **B17** The recording bar opens below the shorter monitor, where nothing shows it. *(reproduced)* `crates/laqta-ui/src/presenters/monitor_placement.rs:248`
-- [ ] **B18** Toasts and the tray menu can fall in the same hidden area, and the actions toolbar straddles two monitors. *(reproduced)* Seen as window positions on one 4480x1440 X11 screen. `crates/laqta-ui/src/placement.rs:43`
-- [ ] **B31** HiDPI: the second monitor may get no overlay. *(code only)* One test did not settle it. `crates/laqta-platform-linux/src/x11/capture.rs:62`
+- [x] **B17** The recording bar opens below the shorter monitor, where nothing shows it. *(reproduced)* `crates/laqta-ui/src/presenters/monitor_placement.rs:248` **Fixed.** Xvfb, two monitors in one 4480x1440 screen, at 96 and 144 dpi: the bar is inside its monitor. Before, it opened at y=1068 of 1080 (debug build, 2026-12-20, 5f2ac0b).
+- [x] **B18** Toasts and the tray menu can fall in the same hidden area, and the actions toolbar straddles two monitors. *(reproduced)* Seen as window positions on one 4480x1440 X11 screen. `crates/laqta-ui/src/placement.rs:43` **Fixed.** Same runs: the toast, the tray menu and the actions toolbar are each inside one monitor. Before, the toolbar lay across both.
+- [x] **B31** HiDPI: the second monitor may get no overlay. *(code only)* One test did not settle it. `crates/laqta-platform-linux/src/x11/capture.rs:62` **Fixed.** Reproduced at 144 dpi: the second overlay opened at x=2882, not 1920. Now each monitor has its own overlay, 2 px to the right, which GPUI's X11 backend adds to every window, before and after.
 
 ### E. An adapter breaks its contract
 
@@ -498,15 +498,15 @@ Store the monitor and rectangle as one value, and move the settings version from
 
 ### F. Separate local faults
 
-- [ ] **B7** Clicking a window that hangs off the desktop edge also captures what is beside it. Also with one monitor. *(reproduced)* `crates/laqta-domain/src/region.rs:760`
-- [ ] **B8** A second size label shows on the monitor to the right while a rectangle is drawn. *(reproduced)* `crates/laqta-ui/src/overlay.rs:624`
-- [ ] **B16** Stacked monitors: the size label is missing when the selection crosses them. *(reproduced)* `crates/laqta-ui/src/presenters/capture_toolbar.rs:192`
-- [ ] **B20** Windows: FFmpeg recordings of a rotated monitor are sideways and cropped. *(code only)* `crates/laqta-platform-windows/src/stream.rs:98`
-- [ ] **B22** Windows: the first pen stroke on a second monitor is lost. *(code only)* `crates/laqta-ui/src/overlay.rs:254`
-- [ ] **B23** Windows: one rotated monitor turns off HDR tone mapping on every monitor. *(code only)* `crates/laqta-platform-windows/src/capture_dxgi.rs:85`
-- [ ] **B25** Windows, mixed DPI: pop-ups open a few pixels off, because one correction is shared by all monitors. *(code only)* `crates/laqta-ui/src/popup.rs:22`
-- [ ] **B29** Windows and macOS: Monitor test covers only the primary monitor. *(code only)* `crates/laqta-ui/src/tools_window.rs:275`
-- [ ] **B30** "Last recording area" keeps failing after its monitor is unplugged. *(code only)* `crates/laqta-app/src/recording/mod.rs:415`
+- [x] **B7** Clicking a window that hangs off the desktop edge also captures what is beside it. Also with one monitor. *(reproduced)* `crates/laqta-domain/src/region.rs:760` **Fixed.** A click on a window 300 px past the left edge gives 500x600; before, 800x600 (sway, 2026-12-20, 5f2ac0b). `a_clicked_window_that_hangs_off_the_desktop_is_cut_and_not_moved`.
+- [x] **B8** A second size label shows on the monitor to the right while a rectangle is drawn. *(reproduced)* `crates/laqta-ui/src/overlay.rs:624` **Fixed.** A drag across `same` draws one label; before, two (sway, 2026-12-20, 5f2ac0b). `the_badge_stays_on_the_part_of_the_selection_the_screen_shows`.
+- [x] **B16** Stacked monitors: the size label is missing when the selection crosses them. *(reproduced)* `crates/laqta-ui/src/presenters/capture_toolbar.rs:192` **Fixed.** A drag across `above` draws one label, on the part the upper output shows (sway, 2026-12-20, 5f2ac0b). The test of B8 covers stacked monitors.
+- [ ] **B20** Windows: FFmpeg recordings of a rotated monitor are sideways and cropped. *(code only)* `crates/laqta-platform-windows/src/stream.rs:98` **Fixed, not verified**: unit tests of each rotation and of the FFmpeg arguments; not run on a rotated monitor. In the source of the FFmpeg Laqta downloads (b204e94e90) `ddagrab` copies the picture unturned and turns only the pointer to match it.
+- [ ] **B22** Windows: the first pen stroke on a second monitor is lost. *(code only)* `crates/laqta-ui/src/overlay.rs:254` **Fixed, not verified**: `focus_loss_mid_stroke_drops_it_and_frees_the_press` covers a press in one window while another loses activation; not run with a pen.
+- [ ] **B23** Windows: one rotated monitor turns off HDR tone mapping on every monitor. *(code only)* `crates/laqta-platform-windows/src/capture_dxgi.rs:85` **Fixed, not verified**: `a_turned_output_is_taken_through_windows_graphics_capture`. The capture itself has no test, as it needs DXGI and a rotated HDR monitor.
+- [ ] **B25** Windows, mixed DPI: pop-ups open a few pixels off, because one correction is shared by all monitors. *(code only)* `crates/laqta-ui/src/popup.rs:22` **Fixed, not verified**: `each_scale_keeps_its_own_drift`; not run on this platform.
+- [ ] **B29** Windows and macOS: Monitor test covers only the primary monitor. *(code only)* `crates/laqta-ui/src/tools_window.rs:275` **Fixed, not verified**: no test, as it needs two displays.
+- [x] **B30** "Last recording area" keeps failing after its monitor is unplugged. *(code only)* `crates/laqta-app/src/recording/mod.rs:415` **Fixed.** Recording again after the monitor of the last area is turned off opens the overlay; before, "the area is not on one monitor" (sway (debug build, 2026-12-20, 990bab8)). `a_last_recording_area_on_a_monitor_that_is_gone_asks_for_a_new_one`.
 
 ## Detailed Implementation Plan
 
@@ -613,8 +613,8 @@ First, try one `CaptureScreen` call per output on Plasma (`org.kde.KWin.ScreenSh
 | `crates/laqta-app/src/region/tests.rs` | Modify | Crops on two monitors with different scales, with and without the gap. |
 | `docs/adr/030-macos.md` | Modify | Two lines: ADR 036 applies the same layout rule on Wayland, and full-screen captures now fill the gap by default. |
 
-- [ ] "Capture entire screen" on `mixed` gives the same image as 0.6.0 with the default setting, and the two sizes in Decision 4 with the others
-- [ ] The release waits for phase 3
+- [x] "Capture entire screen" on `mixed` gives the same image as 0.6.0 with the default setting, and the two sizes in Decision 4 with the others (2026-12-20: 7680x2160, 7680x2160 and 5760x2160, pixel for pixel)
+- [x] The release waits for phase 3 (both are on one branch)
 
 ### Phase 3: Saved areas name their monitor
 
@@ -634,8 +634,8 @@ Fixes and verifies B14 and B30. Released together with phase 2.
 | `crates/laqta-app/tests/it/dispatcher_m1.rs` | Modify | The area follows its monitor, and a missing monitor gives the message. |
 | `crates/laqta-app/tests/it/recording.rs` | Modify | The area follows its monitor, a missing monitor gives the message, and a last area whose monitor is gone asks for a new one. |
 
-- [ ] An area saved for the left monitor of `same` is captured in the same place after a scale 2 output is added
-- [ ] The release notes ask Wayland users with mixed scales to set their area again
+- [x] An area saved for the left monitor of `same` is captured in the same place after a scale 2 output is added
+- [x] The release notes ask Wayland users with mixed scales to set their area again (text below)
 
 ### Phase 4: X11 placement and scale
 
@@ -654,7 +654,7 @@ Fixes and verifies B17 and B18. B31 is reproduced first: it is then fixed and ve
 | `crates/laqta-ui/src/recording_bar.rs` | Modify | X11 uses `window_rect` like the other platforms. `logical`, `logical_from` and `open_scale` go. |
 | `crates/laqta-ui/src/presenters/monitor_placement.rs` | Modify | Unit tests with a shorter monitor beside a taller one. |
 
-- [ ] On Windows and macOS, windows still stay clear of the taskbar and the Dock: `home` returns `visible_bounds()` there
+- [x] On Windows and macOS, windows still stay clear of the taskbar and the Dock: `home` returns `visible_bounds()` there (read in the source, not run)
 
 ### Phase 5: Separate local faults
 
@@ -686,7 +686,15 @@ These follow from DXGI's definition of the rotation and have not been run on a r
 | `crates/laqta-ui/src/tools_window.rs` | Modify | On Windows and macOS, Monitor test opens one window per GPUI display. They share the colour step, so a click changes all, and closing one closes all (B29). Linux keeps one window. |
 | `crates/laqta-ui/src/headless_tests/overlay.rs` | Modify | The label on one monitor only, and a press that survives a change of window. |
 
-- [ ] The release notes name the fixes that were not run on their platform
+- [x] The release notes name the fixes that were not run on their platform (text below)
+
+### Release notes text
+
+> **Several monitors.** Screenshots and recordings now use each monitor's own pixels, so a scale 1 monitor beside a scale 2 one is no longer enlarged. "Full screen with different scales" under Capture in Settings chooses how "Capture entire screen" joins them. A custom area can belong to a monitor and moves with it.
+>
+> **Wayland with monitors of different scales:** check your custom area under Capture in Settings. One saved by 0.6.0 can now name another place.
+>
+> **Please report problems with these fixes, which have not been tried on the hardware they are for:** on Windows, the recording bar and overlays with mixed DPI, pins and pop-ups with mixed DPI, recording a rotated monitor, HDR beside a rotated monitor, the first pen stroke on a second monitor, and the monitor test on every monitor. On macOS, overlays, recording windows and drags across displays, and the monitor test. On GNOME, overlays on two monitors.
 
 ### Verification Plan
 
@@ -752,6 +760,8 @@ Xvfb with one 4480x1440 screen, split with `xrandr --setmonitor` into 1920x1080 
 | B32 | Two fallback windows that report swapped displays each get the right frame |
 
 **Speed and memory**: `scripts/bench-sway.sh <laqta binary> <label>` in its two-output mode, with two 4K outputs, before and after phases 1 and 2. No build, test or other Laqta instance runs at the same time. Pass: the overlay opens in under 120 ms after the action starts, and peak memory is not higher than before. The script starts the capture with `--action`, so it does not time the hotkey itself.
+
+*Result, 2026-12-20, release builds of da366c5 and 990bab8, two 4K outputs, four alternating runs of 12 overlays each:* no change. Windows built in 148 ms before and 150 ms after, first frame in 218 ms both (means of the runs' medians), peak memory 1.8 to 2.1 GB before and 2.0 to 2.1 GB after. **The 120 ms limit is not met with two 4K outputs, before or after this work.** `bench-sway.sh` gives no repeated overlays with two outputs, because its Escape does not reach them, so these overlays were ended by a drag.
 
 **By hand, on the author's desktop** (two monitors at 1.25, so this does not test mixed scales), after phases 1 and 2:
 

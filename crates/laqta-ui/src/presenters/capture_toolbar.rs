@@ -188,8 +188,8 @@ pub fn place(selection: Rect, bar: (f32, f32), screen: (f32, f32)) -> (Rect, Sid
     (Rect { x, y, w, h }, side)
 }
 
-/// Where the size badge goes: on the side of the selection away from the toolbar, left-aligned,
-/// or inside the top-left corner when there is no room.
+/// Where the size badge goes on a screen that shows `selection`, or a part of it: on the side of the selection
+/// away from the toolbar, left-aligned, or inside the top-left corner of the part shown when there is no room.
 pub fn badge(selection: Rect, side: Side, badge: (f32, f32), screen: (f32, f32)) -> Rect {
     let (w, h) = badge;
     let x = selection.x.clamp(GAP, (screen.0 - w - GAP).max(GAP));
@@ -198,9 +198,15 @@ pub fn badge(selection: Rect, side: Side, badge: (f32, f32), screen: (f32, f32))
     let y = match side {
         Side::Below | Side::Inside if above >= GAP => above,
         Side::Above if below + h + GAP <= screen.1 => below,
-        _ => selection.y + GAP,
+        _ => selection.y.max(0.0) + GAP,
     };
     Rect { x, y, w, h }
+}
+
+/// As `badge`, for a rectangle that has no toolbar yet: above it, else below.
+pub fn lone_badge(selection: Rect, size: (f32, f32), screen: (f32, f32)) -> Rect {
+    let above = selection.y - GAP - size.1 >= GAP;
+    badge(selection, if above { Side::Below } else { Side::Above }, size, screen)
 }
 
 /// A stroke or text size on the style strip.
@@ -551,6 +557,19 @@ mod tests {
         assert!(badge(sel, Side::Above, (90.0, 24.0), SCREEN).y >= sel.bottom());
         let full = rect(0.0, 0.0, 1920.0, 1080.0);
         assert_eq!(badge(full, Side::Inside, (90.0, 24.0), SCREEN).y, GAP);
+    }
+
+    #[test]
+    fn the_badge_stays_on_the_part_of_the_selection_the_screen_shows() {
+        // It begins on the monitor above and to the left, and fills this one's bottom.
+        let crossing = rect(-200.0, -300.0, 900.0, 1380.0);
+        for side in [Side::Below, Side::Above, Side::Inside] {
+            let b = badge(crossing, side, (90.0, 24.0), SCREEN);
+            assert_eq!((b.x, b.y), (GAP, GAP), "{side:?}");
+        }
+        let b = lone_badge(rect(400.0, -300.0, 300.0, 500.0), (90.0, 24.0), SCREEN);
+        assert_eq!((b.x, b.y), (400.0, 200.0 + GAP), "under it, where there is room");
+        assert_eq!(lone_badge(rect(400.0, 200.0, 300.0, 100.0), (90.0, 24.0), SCREEN).bottom(), 200.0 - GAP);
     }
 
     #[test]

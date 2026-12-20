@@ -257,11 +257,48 @@ const TEST_COLOURS: [(u32, &str); 8] = [
     (0x00ffff, "Cyan"),
 ];
 
+/// The monitor test: every monitor shows the same colour.
+struct ColourTest {
+    step: usize,
+    windows: Vec<gpui::AnyWindowHandle>,
+}
+
 /// Opens `kind`'s window, on `files` when a command line named them (`-Metadata shot.png`).
 pub(crate) fn open(kind: ToolKind, files: Vec<PathBuf>, cx: &mut App) {
+    if kind != ToolKind::MonitorTest {
+        open_on(None, kind, files, None, cx);
+        return;
+    }
+    // On Linux a window cannot say which monitor it fills, so there is one.
+    let displays = if cfg!(target_os = "linux") { vec![None] } else { cx.displays().into_iter().map(Some).collect() };
+    open_colour_test(displays, cx);
+}
+
+fn open_colour_test(displays: Vec<Option<std::rc::Rc<dyn gpui::PlatformDisplay>>>, cx: &mut App) {
+    let test = cx.new(|_| ColourTest { step: 0, windows: Vec::new() });
+    for display in displays {
+        if let Some(window) = open_on(display, ToolKind::MonitorTest, Vec::new(), Some(test.clone()), cx) {
+            test.update(cx, |test, _| test.windows.push(window));
+        }
+    }
+}
+
+/// Opens a tool's window, in the middle of `display` (the primary one when none is named).
+fn open_on(
+    display: Option<std::rc::Rc<dyn gpui::PlatformDisplay>>,
+    kind: ToolKind,
+    files: Vec<PathBuf>,
+    test: Option<Entity<ColourTest>>,
+    cx: &mut App,
+) -> Option<gpui::AnyWindowHandle> {
     let big = matches!(kind, ToolKind::ImageViewer | ToolKind::ImageComparer | ToolKind::MonitorTest | ToolKind::IndexFolder);
+    let (width, height) = if big { (960., 720.) } else { (680., 560.) };
     let options = WindowOptions {
-        window_bounds: Some(crate::chrome::centered(if big { 960. } else { 680. }, if big { 720. } else { 560. }, cx)),
+        window_bounds: Some(match &display {
+            Some(display) => crate::chrome::centered_in(display.visible_bounds(), width, height),
+            None => crate::chrome::centered(width, height, cx),
+        }),
+        display_id: display.map(|display| display.id()),
         titlebar: Some(crate::chrome::titlebar(title(kind))),
         window_decorations: crate::chrome::decorations(),
         app_owns_titlebar_drag: true,
@@ -269,16 +306,21 @@ pub(crate) fn open(kind: ToolKind, files: Vec<PathBuf>, cx: &mut App) {
         focus: true,
         ..Default::default()
     };
-    if let Err(e) = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, |window, cx| {
         crate::runtime::dismiss_on_escape(window, cx);
         // A test colour has to fill the screen to show a dead or stuck pixel anywhere on it.
         if kind == ToolKind::MonitorTest {
             window.toggle_fullscreen();
         }
-        let view = cx.new(|cx| ToolsWindow::new(kind, files, window, cx));
+        let view = cx.new(|cx| ToolsWindow::new(kind, files, test, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
-    }) {
-        tracing::error!("tool window failed: {e:#}");
+    });
+    match opened {
+        Ok(window) => Some(window.into()),
+        Err(e) => {
+            tracing::error!("tool window failed: {e:#}");
+            None
+        }
     }
 }
 
@@ -305,13 +347,14 @@ struct ToolsWindow {
     failed: bool,
     /// What became of the last Copy image or Save, until the next result.
     note: Option<SharedString>,
-    colour_step: usize,
+    /// The monitor test this window is part of.
+    test: Option<Entity<ColourTest>>,
     /// Network monitor rows: (interface, received/s, sent/s, total received, total sent).
     net: Vec<(String, u64, u64, u64, u64)>,
 }
 
 impl ToolsWindow {
-    fn new(kind: ToolKind, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(kind: ToolKind, files: Vec<PathBuf>, test: Option<Entity<ColourTest>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fields = spec(kind)
             .fields
             .iter()
@@ -324,6 +367,20 @@ impl ToolsWindow {
         let given = !files.is_empty();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        if let Some(test) = &test {
+            cx.observe(test, |_, _, cx| cx.notify()).detach();
+            // Closing one window ends the test on every monitor.
+            cx.on_release(|this, cx| {
+                let Some(test) = this.test.take() else { return };
+                let windows = test.update(cx, |test, _| std::mem::take(&mut test.windows));
+                cx.defer(move |cx| {
+                    for window in windows {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
+            })
+            .detach();
+        }
         let mut this = ToolsWindow {
             focus,
             kind,
@@ -340,7 +397,7 @@ impl ToolsWindow {
             runs: 0,
             note: None,
             failed: false,
-            colour_step: 0,
+            test,
             net: Vec::new(),
         };
         match kind {
@@ -795,8 +852,8 @@ impl Render for ToolsWindow {
             .pb(crate::theme::space::S8)
             .child(div().pb(crate::theme::space::S2).child(widgets::page_title(title(self.kind), sp.help, cx)));
 
-        if self.kind == ToolKind::MonitorTest {
-            let (colour, name) = TEST_COLOURS[self.colour_step % TEST_COLOURS.len()];
+        if let Some(test) = &self.test {
+            let (colour, name) = TEST_COLOURS[test.read(cx).step % TEST_COLOURS.len()];
             let fullscreen = window.is_fullscreen();
             return crate::chrome::rounded(widgets::page(cx), window)
                 .when(!fullscreen, |page| page.child(crate::chrome::TitleBar::new().title(title(self.kind)).flat()))
@@ -818,8 +875,12 @@ impl Render for ToolsWindow {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.colour_step += 1;
-                                cx.notify();
+                                if let Some(test) = &this.test {
+                                    test.update(cx, |test, cx| {
+                                        test.step += 1;
+                                        cx.notify();
+                                    });
+                                }
                             }),
                         ),
                 );
@@ -1138,7 +1199,7 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"abc").unwrap();
 
-        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::HashCheck, vec![file.clone()], window, cx));
+        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::HashCheck, vec![file.clone()], None, window, cx));
         for _ in 0..4 {
             cx.run_until_parked();
             spawner.run_all();
@@ -1159,7 +1220,7 @@ mod tests {
         let file = dir.path().join("a.png");
         std::fs::write(&file, b"not a picture").unwrap();
 
-        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageViewer, vec![file.clone()], window, cx));
+        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageViewer, vec![file.clone()], None, window, cx));
         for _ in 0..4 {
             cx.run_until_parked();
             spawner.run_all();
@@ -1191,7 +1252,7 @@ mod tests {
         bytes.extend([0, 0, 255, 0]);
         std::fs::write(&bmp, bytes).unwrap();
 
-        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageConverter, vec![bmp.clone()], window, cx));
+        let window = cx.add_window(|window, cx| ToolsWindow::new(ToolKind::ImageConverter, vec![bmp.clone()], None, window, cx));
         window.update(cx, |this, _, cx| this.run(cx)).unwrap();
         for _ in 0..4 {
             cx.run_until_parked();
@@ -1201,5 +1262,39 @@ mod tests {
         let (output, written) = window.read_with(cx, |this, _| (this.output.clone(), this.written.clone())).unwrap();
         assert_eq!(written.len(), 1, "{output}");
         assert!(written[0].is_file(), "{output}");
+    }
+
+    /// The monitor test fills every monitor: a click changes the colour on all, and closing one closes all.
+    #[gpui::test]
+    fn the_monitor_test_is_one_test_on_every_monitor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        install(cx, services(QueuedSpawner::default(), dir.path()));
+        cx.update(|cx| {
+            let display = cx.displays().into_iter().next();
+            open_colour_test(vec![display.clone(), display], cx);
+        });
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2);
+
+        let mut first = gpui::VisualTestContext::from_window(windows[0], cx);
+        first.update(|window, cx| window.draw(cx).clear(cx));
+        first.simulate_click(gpui::point(px(400.), px(300.)), gpui::Modifiers::default());
+        first.run_until_parked();
+        let steps: Vec<usize> = windows
+            .iter()
+            .map(|window| {
+                let root = window.downcast::<Root>().unwrap();
+                root.read_with(cx, |root, cx| {
+                    let tool = root.view().clone().downcast::<ToolsWindow>().unwrap();
+                    tool.read(cx).test.as_ref().unwrap().read(cx).step
+                })
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(steps, [1, 1]);
+
+        windows[1].update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "closing one window ends the test on the other");
     }
 }

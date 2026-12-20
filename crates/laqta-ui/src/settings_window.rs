@@ -11,7 +11,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Root};
-use laqta_domain::capture::RegionMouseAction;
+use laqta_domain::capture::{FullScreenLayout, RegionMouseAction};
 use laqta_domain::hotkey::KeyChord;
 use laqta_domain::settings::Theme;
 use laqta_domain::workflow::{AfterCaptureTasks, FileExistsAction, ToastClickAction, ToastPlacement, Workflow};
@@ -172,6 +172,10 @@ struct SettingsWindow {
     magnifier_pixels: Entity<InputState>,
     min_size: Entity<InputState>,
     custom_region: Entity<InputState>,
+    /// The monitor picked for the custom area since the fields were filled (`area_monitor`).
+    picked_monitor: Option<Option<String>>,
+    /// The monitors, as the desktop lists them.
+    monitors: Vec<laqta_domain::Monitor>,
     window_title: Entity<InputState>,
     sound_capture: Entity<InputState>,
     sound_task: Entity<InputState>,
@@ -273,7 +277,11 @@ impl SettingsWindow {
         crate::close_guard::install(Self::close_guard, window, cx);
         // Nor must a window left mid-recording: the keys pressed now are meant for another app.
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.recording.take().is_some() {
+            if window.is_window_active() {
+                // One can have been plugged in or moved since.
+                this.monitors = Self::read_monitors(cx);
+                cx.notify();
+            } else if this.recording.take().is_some() {
                 this.rec_error = None;
                 this.sync_key_hook(window, cx);
                 cx.notify();
@@ -285,6 +293,10 @@ impl SettingsWindow {
         this.refresh_models(cx);
         this.refresh_integration(cx);
         this
+    }
+
+    fn read_monitors(cx: &App) -> Vec<laqta_domain::Monitor> {
+        crate::placement::layouts(cx).into_iter().map(|layout| layout.monitor).collect()
     }
 
     /// The window's state for `draft`, with every input showing the draft's values.
@@ -340,6 +352,8 @@ impl SettingsWindow {
             magnifier_pixels,
             min_size,
             custom_region,
+            picked_monitor: None,
+            monitors: Self::read_monitors(cx),
             window_title,
             sound_capture,
             sound_task,
@@ -556,6 +570,7 @@ impl SettingsWindow {
     fn filled(&self, cx: &App) -> Result<Settings, String> {
         let mut draft = self.draft.clone();
         settings_form::apply(&self.texts(cx), &mut draft).map_err(|e| e.to_string())?;
+        draft.defaults.capture.custom_region_monitor = draft.defaults.capture.custom_region.and(self.area_monitor());
         for (folder, (dir, filter)) in draft.watch_folders.iter_mut().zip(&self.watch) {
             folder.folder = Self::value(dir, cx).into();
             let f = Self::value(filter, cx);
@@ -583,6 +598,17 @@ impl SettingsWindow {
             };
         }
         Ok(draft)
+    }
+
+    /// The monitor the custom area is measured from: the one picked, else the saved area's, else the first by
+    /// position for an area not saved yet. `None` is the whole desktop.
+    fn area_monitor(&self) -> Option<String> {
+        let saved = &self.draft.defaults.capture;
+        match &self.picked_monitor {
+            Some(picked) => picked.clone(),
+            None if saved.custom_region.is_some() => saved.custom_region_monitor.clone(),
+            None => settings_form::area_monitors(&self.monitors, None).into_iter().find_map(|(id, _)| id),
+        }
     }
 
     fn unsaved(&self, cx: &App) -> bool {
@@ -696,6 +722,9 @@ impl SettingsWindow {
         let theme = self.draft.theme;
         settings_reset::reset(scope, &mut self.draft, &self.defaults);
         settings_reset::claim_reset(scope, &mut self.claimed);
+        if matches!(scope, Scope::Capture | Scope::All) {
+            self.picked_monitor = None;
+        }
         if matches!(scope, Scope::Models | Scope::All) {
             let (models, background) = (self.draft.models.clone(), self.draft.cloud.background);
             self.apply_now(
@@ -903,6 +932,8 @@ impl SettingsWindow {
         fresh.opened = std::mem::take(&mut self.opened);
         fresh.stored = std::mem::take(&mut self.stored);
         fresh.claimed = self.claimed;
+        // The draft holds no monitor for an empty area, so a pick made before the area is typed is kept here.
+        fresh.picked_monitor = self.picked_monitor.take();
         *self = fresh;
         // A reset mid-recording ends the recording: let the global hotkeys run again.
         self.sync_key_hook(window, cx);
@@ -3231,6 +3262,34 @@ impl SettingsWindow {
     fn capture(&self, cx: &mut Context<Self>) -> gpui::Div {
         let c = &self.draft.defaults.capture;
         let r = &c.region;
+        let layouts = [
+            (FullScreenLayout::MatchSizes, "Match sizes"),
+            (FullScreenLayout::KeepPositions, "Real size, keep positions"),
+            (FullScreenLayout::SideBySide, "Real size, side by side"),
+        ];
+        let layout_reset = self.value_reset(
+            "full-screen-layout-reset",
+            &layouts,
+            |s| s.defaults.capture.full_screen_layout,
+            |this, l, _| this.draft.defaults.capture.full_screen_layout = l,
+            cx,
+        );
+        let layout = layouts
+            .into_iter()
+            .map(|(l, label)| {
+                self.opt(label, c.full_screen_layout == l, move |this| this.draft.defaults.capture.full_screen_layout = l, cx)
+            })
+            .collect();
+        let measured_from = self.area_monitor();
+        let area_monitors = settings_form::area_monitors(&self.monitors, measured_from.as_deref())
+            .into_iter()
+            .map(|(id, label)| {
+                let on = id == measured_from;
+                self.opt(label, on, move |this| this.picked_monitor = Some(id.clone()), cx)
+            })
+            .collect();
+        // On Windows and X11 monitors have no gaps between them in pixels, so every choice gives the same picture.
+        let has_layouts = cfg!(target_os = "macos") || crate::placement::is_wayland();
         page()
             .child(
                 widgets::section("Capture", cx)
@@ -3269,6 +3328,16 @@ impl SettingsWindow {
                         |this, v| this.draft.defaults.capture.include_own_windows = v,
                         cx,
                     ))
+                    .when(has_layouts, |section| {
+                        section.child(widgets::row_full(
+                            "Full screen with different scales",
+                            Some("How “Capture entire screen” joins monitors. Match sizes enlarges the ones with a lower scale. Real size keeps every pixel as it is, with empty space where the monitors don't line up."),
+                            Slot::Field,
+                            layout_reset,
+                            widgets::dropdown("full-screen-layout", layout, cx),
+                            cx,
+                        ))
+                    })
                     // ScreenCaptureKit converts HDR itself on macOS (ADR 030).
                     .when(!cfg!(target_os = "macos"), |section| {
                         section.child(self.sw(
@@ -3398,6 +3467,13 @@ impl SettingsWindow {
             )
             .child(
                 widgets::section("Fixed areas", cx)
+                    .child(widgets::row_with(
+                        "Monitor for the custom area",
+                        Some("The area is measured from this monitor's top left corner, and stays on it when monitors move."),
+                        Slot::Field,
+                        widgets::dropdown("area-monitor", area_monitors, cx),
+                        cx,
+                    ))
                     .child(self.input_row("custom-region-reset", 
                         "Custom area",
                         Some("x, y, width, height in pixels, used by “Capture custom region” and by recording the custom region."),
@@ -4206,5 +4282,33 @@ fn page_header(page: Page) -> (&'static str, &'static str) {
         Page::Models => ("AI features", "Text recognition, background removal and image descriptions."),
         Page::Integration => ("Integration", "Start-up, the file manager menu and the browser extension."),
         Page::Data => ("Backup and import", "Back up your settings or bring them over from ShareX."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::headless_tests::{QueuedSpawner, install, services};
+
+    #[gpui::test]
+    fn a_monitor_picked_for_an_empty_area_outlives_the_reset_of_another_page(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        install(cx, services(QueuedSpawner::default(), dir.path()));
+        cx.update(open);
+        let window = *cx.windows().last().expect("the settings window");
+        let mut vcx = VisualTestContext::from_window(window, cx);
+        vcx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().expect("the root view");
+            let view = root.read(cx).view().clone().downcast::<SettingsWindow>().expect("the settings view");
+            view.update(cx, |this, cx| {
+                this.picked_monitor = Some(Some("DP-2".into()));
+                this.reset(Scope::Naming, window, cx);
+                assert_eq!(this.area_monitor().as_deref(), Some("DP-2"));
+                this.reset(Scope::Capture, window, cx);
+                assert_eq!(this.picked_monitor, None, "a reset of the area resets its monitor");
+            });
+        });
     }
 }

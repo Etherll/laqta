@@ -90,6 +90,12 @@ fn monitor_list_and_frames_agree() {
         let f = frames.iter().find(|f| f.monitor.id == l.monitor.id).unwrap_or_else(|| panic!("no frame for {:?}", l.monitor.id));
         assert_eq!(f.monitor.rect, l.monitor.rect, "rect of {:?}", l.monitor.id);
         assert_eq!(f.monitor.scale, l.monitor.scale, "scale of {:?}", l.monitor.id);
+        assert_eq!(
+            (f.image.width(), f.image.height()),
+            (l.monitor.rect.width, l.monitor.rect.height),
+            "picture size of {:?}",
+            l.monitor.id
+        );
     }
 }
 

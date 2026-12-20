@@ -17,10 +17,11 @@ use laqta_editor::EditorInput;
 use laqta_ports::{InputCallback, RegionView};
 
 use crate::mark_chrome::pointer_style;
+use crate::placement::is_wayland;
 use crate::presenters::capture_pointer::{self, Route};
 use crate::presenters::capture_toolbar as bar;
 use crate::presenters::mark_pointer::Pointer;
-use crate::presenters::monitor_placement::{Slot, chrome_owner, overlay_size};
+use crate::presenters::monitor_placement::{Placed, Slot, chrome_owner, overlay_size, pixel_in_window, pixel_under};
 use crate::runtime::UiState;
 
 #[derive(Default)]
@@ -51,7 +52,9 @@ impl OverlayWindows {
 
 struct MonitorImage {
     rect: PhysRect,
-    /// Where the desktop puts the monitor, on Wayland.
+    /// The key of the monitor's display.
+    key: Option<crate::presenters::monitor_placement::DisplayKey>,
+    /// Where the desktop puts the monitor, where all monitors share one logical space.
     logical: Option<laqta_ports::LogicalRect>,
     image: Arc<RenderImage>,
     bitmap: Bitmap,
@@ -90,6 +93,8 @@ pub(crate) struct OverlayModel {
     /// The button that made `pressed`: another button's press and release during the drag are
     /// ignored, so they can't take the route from it.
     pub(crate) pressed_button: Option<MouseButton>,
+    /// The window (its index) that `pressed` began in.
+    pub(crate) pressed_in: usize,
     /// How far a picked mark's handle reaches, in desktop pixels: `mark_pointer::GRAB` times the
     /// scale of the monitor the pointer is on, so the grab square is the same size on every screen.
     pub(crate) grab: f32,
@@ -103,6 +108,13 @@ pub(crate) struct OverlayModel {
     pub(crate) resized: bool,
     /// Holding Space lends the Pointer (`None`) while a drawing tool is out.
     pub(crate) space: crate::presenters::space_lend::SpaceLend<Option<laqta_editor::Tool>>,
+}
+
+impl OverlayModel {
+    /// The index of the monitor that is this display.
+    fn shown_on(&self, display: &dyn gpui::PlatformDisplay) -> Option<usize> {
+        self.monitors.iter().position(|m| m.key.is_some_and(|key| crate::placement::names(key, display)))
+    }
 }
 
 /// Converts each frame for GPUI, off the GPUI thread: `UiHandle::show` calls this on the caller's
@@ -152,24 +164,21 @@ fn match_displays(frames: &[Frame], cx: &App) -> Vec<Slot> {
     crate::presenters::monitor_placement::pair(&keyed, &screens)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-}
-
 /// `images` holds `render_images(&frames)`, converted before the command reached the GPUI thread.
 pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, view: RegionView, on_input: InputCallback, cx: &mut App) {
     close(cx);
     // A frame whose image didn't convert is left out together with its display, so the two stay paired.
-    // Only a Wayland overlay is resized to its monitor once it is open (`OverlayView::render`).
-    let layouts = if is_wayland() { crate::placement::layouts(cx) } else { Vec::new() };
+    // On Windows and X11 a window's own place and scale say which pixel is under the pointer.
+    let one_space = is_wayland() || cfg!(target_os = "macos");
+    let layouts = if one_space { crate::placement::layouts(cx) } else { Vec::new() };
     let logical = |f: &Frame| layouts.iter().find(|l| l.monitor.id == f.monitor.id).map(|l| l.logical);
     let (monitors, slots): (Vec<MonitorImage>, Vec<Slot>) = frames
         .iter()
         .zip(images)
         .zip(match_displays(&frames, cx))
         .filter_map(|((f, image), slot)| {
-            Some((MonitorImage { rect: f.monitor.rect, logical: logical(f), image: image?, bitmap: f.image.clone() }, slot))
+            let key = crate::placement::key_of(&f.monitor.id, cx);
+            Some((MonitorImage { rect: f.monitor.rect, key, logical: logical(f), image: image?, bitmap: f.image.clone() }, slot))
         })
         .unzip();
     let marks = cx.global::<UiState>().services.app.settings().capture_marks;
@@ -189,6 +198,7 @@ pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, vi
         leave_armed: None,
         pressed: None,
         pressed_button: None,
+        pressed_in: 0,
         frame_only: false,
         resized: false,
         grab: crate::presenters::mark_pointer::GRAB,
@@ -229,6 +239,7 @@ fn open_window(
     // A frame with no display keeps its physical rect (`pair` gives it scale 1).
     let bounds = crate::placement::bounds(slot.logical);
     let wanted_y = matches!(kind, WindowKind::PopUp).then_some(bounds.origin.y);
+    let unplaced = is_wayland() && matches!(kind, WindowKind::PopUp);
     // macOS opens the overlay hidden: `NativeWindow::CoverScreen` restyles it and then shows it and
     // gives it the keyboard. Restyling a window that already has the keyboard crashes AppKit later
     // (its Touch Bar observer still watches the frame view the restyle threw away).
@@ -238,7 +249,7 @@ fn open_window(
     let options = WindowOptions {
         titlebar: None,
         window_bounds: Some(if matches!(kind, WindowKind::PopUp) {
-            WindowBounds::Windowed(crate::popup::placed(bounds))
+            WindowBounds::Windowed(crate::popup::placed(bounds, slot.scale))
         } else {
             WindowBounds::Fullscreen(bounds)
         }),
@@ -263,7 +274,7 @@ fn open_window(
                 let native = cx.global::<UiState>().services.native_window.clone();
                 native(window, crate::runtime::NativeWindow::RememberForeground);
             }
-            let view = cx.new(|cx| OverlayView::new(model, index, wanted_y, cx));
+            let view = cx.new(|cx| OverlayView::new(model, index, wanted_y, unplaced, cx));
             // Space let go in another window never comes back as a key-up here: losing activation
             // gives the lent tool back.
             view.update(cx, |_, cx| {
@@ -271,7 +282,7 @@ fn open_window(
                     if !window.is_window_active() {
                         this.model.update(cx, |m, cx| {
                             m.space_lost(cx);
-                            m.press_lost(cx);
+                            m.press_lost(this.index, cx);
                         });
                     }
                 })
@@ -402,6 +413,9 @@ struct OverlayView {
     wheel: f32,
     /// Where a popup overlay was meant to open, until its first render checked it.
     wanted_y: Option<Pixels>,
+    /// The compositor chose the window's monitor (Wayland without layer-shell), so the window shows
+    /// whichever it landed on.
+    unplaced: bool,
     /// Whether the window was brought to the front after it opened.
     raised: bool,
     /// Where the pointer last moved over this window, in desktop pixels. The hover cursor reads it
@@ -436,7 +450,7 @@ fn color(rgb: u32, alpha: f32) -> Hsla {
 }
 
 impl OverlayView {
-    fn new(model: Entity<OverlayModel>, index: usize, wanted_y: Option<Pixels>, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<OverlayModel>, index: usize, wanted_y: Option<Pixels>, unplaced: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         OverlayView {
             model,
@@ -444,6 +458,7 @@ impl OverlayView {
             focus: cx.focus_handle(),
             wheel: 0.0,
             wanted_y,
+            unplaced,
             raised: false,
             pointer: None,
             pointer_from: (0, 0),
@@ -457,9 +472,20 @@ impl OverlayView {
     }
 
     fn to_phys(&self, pos: gpui::Point<Pixels>, window: &Window, cx: &App) -> (i32, i32) {
-        let s = window.scale_factor();
-        let r = self.model.read(cx).monitors[self.index].rect;
-        (r.x + (f32::from(pos.x) * s).round() as i32, r.y + (f32::from(pos.y) * s).round() as i32)
+        let (x, y, scale) = (f32::from(pos.x), f32::from(pos.y), window.scale_factor());
+        let monitors = &self.model.read(cx).monitors;
+        let own = &monitors[self.index];
+        let in_one_space = || {
+            let from = own.logical?;
+            // This window knows its own scale exactly; a monitor's rounded logical size only nearly gives it.
+            let placed = |(i, m): (usize, &MonitorImage)| {
+                let placed = Placed::new(m.rect, m.logical?);
+                Some(if i == self.index { Placed { scale, ..placed } } else { placed })
+            };
+            let placed: Vec<Placed> = monitors.iter().enumerate().filter_map(placed).collect();
+            pixel_under(from.x + x, from.y + y, &placed)
+        };
+        in_one_space().unwrap_or_else(|| pixel_in_window(own.rect, scale, x, y))
     }
 }
 
@@ -503,6 +529,12 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(wanted_y) = self.wanted_y.take() {
             crate::popup::observe(window, wanted_y);
+        }
+        if self.unplaced
+            && let Some(display) = window.display(cx)
+            && let Some(index) = self.model.read(cx).shown_on(display.as_ref())
+        {
+            self.index = index;
         }
         // Once, when the overlay is on screen: Esc and the tool keys must reach it. Only the window
         // under the pointer takes the keyboard; each one raising itself left it on whichever came last.
@@ -567,6 +599,16 @@ impl Render for OverlayView {
             None => root = root.child(div().absolute().left_0().top_0().size_full().bg(dim)),
         }
 
+        // The size of a rectangle that has no toolbar yet, on the one monitor that will get it.
+        let sized = |r: PhysRect| {
+            (self.index == chrome_owner(&model.slots, view.cursor, Some(r))).then(|| {
+                let (l, text) = (local(r), bar::badge_text(r, None));
+                let badge = (crate::overlay_tools::badge_width(&text), crate::overlay_tools::BADGE_H);
+                let at = bar::lone_badge(bar::Rect { x: l.x, y: l.y, w: l.w, h: l.h }, badge, (win_w, win_h));
+                crate::overlay_tools::size_badge(text, at)
+            })
+        };
+
         // Once a selection settles, window snapping and the magnifier step aside for the tools. While
         // it is moved or resized the magnifier comes back, for precision.
         let settled = view.selected.is_some() && !view.gesture;
@@ -580,10 +622,7 @@ impl Render for OverlayView {
                 // A region inside a window: a thinner outline, a lighter tint, and its size, since
                 // nested regions are told apart by size. The wheel grows it to the enclosing one.
                 root = root.child(boxed(&l).border_1().border_color(color(HOVER, 0.95)).bg(color(HOVER, 0.08)));
-                let y = if l.y >= 30.0 { l.y - 28.0 } else { l.y + l.h + 4.0 };
-                let text = bar::badge_text(t.rect, None);
-                let at = bar::Rect { x: l.x.max(4.0), y, w: crate::overlay_tools::badge_width(&text), h: crate::overlay_tools::BADGE_H };
-                root = root.child(crate::overlay_tools::size_badge(text, at));
+                root = root.children(sized(t.rect));
             } else {
                 root = root.child(boxed(&l).border_2().border_color(color(HOVER, 1.0)).bg(color(HOVER, 0.12)));
             }
@@ -633,14 +672,10 @@ impl Render for OverlayView {
             root = root.child(boxed(&outset(local(*r), BORDER)).border_2().border_color(color(SELECTION, if active { 1.0 } else { 0.7 })));
         }
         if let Some(d) = view.drawing {
-            let l = local(d);
             root = root.child(boxed(&outset(local(d), BORDER)).border_2().border_color(color(SELECTION, 1.0)));
             // The size follows the rectangle while it is drawn.
             if d.width > 0 && d.height > 0 {
-                let y = if l.y >= 32.0 { l.y - 30.0 } else { l.y + l.h + 6.0 };
-                let text = bar::badge_text(d, None);
-                let at = bar::Rect { x: l.x.max(4.0), y, w: crate::overlay_tools::badge_width(&text), h: crate::overlay_tools::BADGE_H };
-                root = root.child(crate::overlay_tools::size_badge(text, at));
+                root = root.children(sized(d));
             }
         }
         // Each dot fills the session's hit rect; the grab area around it (`grab_at`) is wider.
@@ -829,6 +864,7 @@ impl Render for OverlayView {
                 this.model.update(cx, |m, _| {
                     m.pressed = Some(route);
                     m.pressed_button = Some(ev.button);
+                    m.pressed_in = this.index;
                     m.chrome_press = None;
                 });
                 match route {

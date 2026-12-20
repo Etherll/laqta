@@ -1,6 +1,6 @@
 # ADR 036: Monitors port and per-monitor pixels
 
-Status: accepted (2026-12-19). Decision 1 is built in phase 1 of `specs/multi-monitor.md`. Decisions 2 and 3 are phase 2 and are not built yet.
+Status: accepted (2026-12-19). Decision 1 is built in phase 1 of `specs/multi-monitor.md`, and decisions 2 and 3 in phase 2.
 
 **Context.** Laqta guesses which display is which from its geometry. GPUI reports every display at 0,0 on sway and macOS. On Windows, two displays with different scales can have overlapping logical positions. So overlays swap, and windows open on the wrong monitor.
 
@@ -14,9 +14,9 @@ On Wayland, frames use one scale for the whole desktop, the largest. The overlay
 
 2. **Each monitor keeps its own pixels on Wayland (phase 2).** The Wayland adapters follow the rule ADR 030 sets for macOS, with one rounding correction. In order:
    - **Size.** The mode, with width and height swapped when the monitor is turned by 90 or 270 degrees. Never worked out from logical units.
-   - **Scale.** Pixel width over logical width. Every Wayland adapter takes it from one function.
+   - **Scale.** Pixel width over logical width, taken to the nearest step of 1/120 when both logical sides agree with that step, because compositors round logical sizes. Every Wayland adapter takes it from one function.
    - **Origin.** The logical origin times the largest scale among the monitors, rounded.
-   - **Correction.** An origin less than one logical pixel (at the largest scale) from the far edge of a monitor it touches in the logical layout takes that edge. This removes rounding error only. It never closes a real gap.
+   - **Correction.** An origin takes the far edge of a monitor it touches in the logical layout, if that monitor's pixels fill its logical size at the largest scale to within one logical pixel. This removes rounding error only. It never closes a real gap.
 
    Conversion is per monitor. A rectangle takes the scale of the monitor under its centre, as on macOS. No frame is enlarged, and no two monitor rectangles overlap, so a pixel names one monitor.
 

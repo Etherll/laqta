@@ -8,7 +8,8 @@ use laqta_domain::region::{HoverTarget, TargetKind};
 use laqta_ports::{BoxFuture, HoverSource, PortError};
 use swayipc::{Connection, Node, NodeType, Rect};
 
-use super::layout::{OutputLayout, max_scale, to_physical};
+use super::capture_wayshot;
+use super::layout::{OutputLayout, to_pixels};
 
 /// A window as the walk reports it: logical rect, title, process, sway container id.
 type View = (PhysRect, String, String, i64);
@@ -37,39 +38,28 @@ fn check_socket(sock: Option<&OsStr>) -> Result<(), PortError> {
     }
 }
 
-/// The window tree, and the largest active output scale to map its logical rects with.
-fn snapshot() -> Result<(Node, f32), PortError> {
+/// The window tree, and the outputs' layout to map its logical rects to pixels with. The layout comes
+/// from wayshot, the same source the captures use, so a window and its capture agree.
+fn snapshot() -> Result<(Node, Vec<OutputLayout>), PortError> {
     check_socket(std::env::var_os("SWAYSOCK").as_deref())?;
     let mut conn = Connection::new().map_err(fail)?;
-    let outputs: Vec<OutputLayout> = conn
-        .get_outputs()
-        .map_err(fail)?
-        .iter()
-        .filter(|o| o.active)
-        .map(|o| OutputLayout {
-            name: o.name.clone(),
-            description: format!("{} {}", o.make, o.model).trim().to_owned(),
-            logical: phys_rect(o.rect),
-            scale: o.scale.unwrap_or(1.0) as f32,
-        })
-        .collect();
     let tree = conn.get_tree().map_err(fail)?;
-    Ok((tree, max_scale(&outputs)))
+    Ok((tree, capture_wayshot::layout()?))
 }
 
 fn sway_targets() -> Result<Vec<HoverTarget>, PortError> {
-    let (tree, s_max) = snapshot()?;
-    Ok(collect_views(&tree, &proc_comm).into_iter().map(|v| hover_target(v, s_max)).collect())
+    let (tree, layout) = snapshot()?;
+    Ok(collect_views(&tree, &proc_comm).into_iter().map(|v| hover_target(v, &layout)).collect())
 }
 
 fn sway_active() -> Result<Option<HoverTarget>, PortError> {
-    let (tree, s_max) = snapshot()?;
-    Ok(focused_view(&tree, &proc_comm).map(|v| hover_target(v, s_max)))
+    let (tree, layout) = snapshot()?;
+    Ok(focused_view(&tree, &proc_comm).map(|v| hover_target(v, &layout)))
 }
 
-fn hover_target((rect, title, process, con): View, s_max: f32) -> HoverTarget {
+fn hover_target((rect, title, process, con): View, layout: &[OutputLayout]) -> HoverTarget {
     let handle = u64::try_from(con).unwrap_or_default();
-    HoverTarget { handle, rect: to_physical(rect, s_max), title, process, kind: TargetKind::Window }
+    HoverTarget { handle, rect: to_pixels(rect, layout), title, process, kind: TargetKind::Window }
 }
 
 /// Every visible window, front to back. Per workspace the floating windows come first (sway lists
@@ -172,7 +162,7 @@ mod tests {
     #[test]
     fn a_target_carries_its_container_id() {
         let rect = PhysRect { x: 0, y: 0, width: 10, height: 10 };
-        assert_eq!(hover_target((rect, "t".into(), "p".into(), 45), 1.0).handle, 45);
+        assert_eq!(hover_target((rect, "t".into(), "p".into(), 45), &[]).handle, 45);
     }
 
     #[test]

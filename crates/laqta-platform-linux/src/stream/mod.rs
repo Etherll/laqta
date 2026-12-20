@@ -15,8 +15,10 @@ use laqta_domain::record::AudioDevice;
 use laqta_ports::{BoxFuture, PortError, RecordingInput, ScreenStream, VideoSource};
 
 use self::hdr_white::HdrWhite;
-use self::pipewire_frames::StartError;
+use self::pipewire_frames::{Shown, StartError};
 use crate::session::Session;
+use crate::wayland::capture_wayshot;
+use crate::wayland::layout::placed;
 
 /// The `ScreenStream` of the detected session. It keeps the portal's restore token (ADR 019): the
 /// token it starts with is the one `main` saved, and each new one goes to `on_token` for saving.
@@ -54,14 +56,19 @@ impl LinuxScreenStream {
     async fn open_wayland(&self, area: PhysRect, show_cursor: bool, fps: u32, audio: &[AudioDevice]) -> Result<RecordingInput, PortError> {
         let area = even_area(area)?;
         // A stream takes one monitor's pixels, so an area over several is refused as Unsupported: the
-        // recording then takes the part on the monitor that holds most of it. An unreadable or empty
-        // monitor list lets the stream start as it did before.
-        if let Ok(layouts) = blocking::unblock(crate::wayland::monitors::read).await {
-            let rects: Vec<PhysRect> = layouts.iter().map(|l| l.monitor.rect).collect();
-            if !rects.is_empty() && !single_monitor_holds(area, &rects) {
-                return Err(PortError::Unsupported("the area is not on one monitor".into()));
-            }
+        // recording then takes the part on the monitor that holds most of it. With an unreadable or empty
+        // monitor list the stream is placed by what the portal says of it.
+        let outputs = blocking::unblock(capture_wayshot::layout).await.unwrap_or_default();
+        let placed = placed(&outputs);
+        let rects: Vec<PhysRect> = placed.iter().map(|(monitor, _)| monitor.rect).collect();
+        let holding = holding_monitor(area, &rects);
+        if !rects.is_empty() && holding.is_none() {
+            return Err(PortError::Unsupported("the area is not on one monitor".into()));
         }
+        let monitor = holding.and_then(|i| {
+            let output = outputs.get(i)?;
+            Some(Shown { rect: rects[i], logical: (output.logical.x, output.logical.y), transform: output.transform })
+        });
         // The portal on a wlroots compositor passes on the same pixels a screenshot gets.
         let hdr_white = if self.hdr_tonemap.load(Ordering::Relaxed) {
             blocking::unblock(move || HdrWhite::following(area)).await
@@ -75,7 +82,7 @@ impl LinuxScreenStream {
             let next = cast.restore_token.take();
             let hdr_white = hdr_white.clone();
             // Connecting to PipeWire blocks (and so does dropping the frames), so it runs off the async worker.
-            match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, fps, hdr_white)).await {
+            match blocking::unblock(move || pipewire_frames::PipeWireFrames::start(cast, area, monitor, fps, hdr_white)).await {
                 Ok(frames) => break (frames, next),
                 Err(StartError::AreaOffStream(message)) => {
                     // The remembered screen is not the one the area is on: ask, unless the user just chose it.
@@ -114,16 +121,12 @@ impl ScreenStream for LinuxScreenStream {
     }
 }
 
-/// Whether `area`, cut to the monitors' bounding box, lies inside one monitor. A stream takes one
-/// monitor's pixels, so an area across two monitors, in the gap between them or off the desktop does
-/// not hold. No monitors give false.
-fn single_monitor_holds(area: PhysRect, monitors: &[PhysRect]) -> bool {
-    let Some(bounds) = monitors.iter().copied().reduce(PhysRect::union) else { return false };
-    let Some(cut) = area.intersection(bounds) else { return false };
-    if cut.width == 0 || cut.height == 0 {
-        return false;
-    }
-    monitors.iter().any(|m| m.x <= cut.x && m.y <= cut.y && cut.right() <= m.right() && cut.bottom() <= m.bottom())
+/// The index of the monitor that holds `area`, cut to the monitors' bounding box. A stream takes one
+/// monitor's pixels, so no monitor holds an area across two of them, in the gap between them or off the
+/// desktop.
+fn holding_monitor(area: PhysRect, monitors: &[PhysRect]) -> Option<usize> {
+    let cut = area.intersection(monitors.iter().copied().reduce(PhysRect::union)?)?;
+    monitors.iter().position(|m| m.x <= cut.x && m.y <= cut.y && cut.right() <= m.right() && cut.bottom() <= m.bottom())
 }
 
 /// The area with width and height rounded down to even numbers, because 4:2:0 encoders need them.
@@ -175,33 +178,34 @@ mod tests {
     }
 
     #[test]
-    fn an_area_inside_one_monitor_holds() {
+    fn the_monitor_an_area_is_on_holds_it() {
         let two = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
-        assert!(single_monitor_holds(rect(100, 100, 800, 600), &two));
+        assert_eq!(holding_monitor(rect(100, 100, 800, 600), &two), Some(0));
+        assert_eq!(holding_monitor(rect(1920, 100, 800, 600), &two), Some(1));
     }
 
     #[test]
     fn an_area_across_two_monitors_does_not_hold() {
         let two = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
-        assert!(!single_monitor_holds(rect(1800, 100, 400, 600), &two));
+        assert_eq!(holding_monitor(rect(1800, 100, 400, 600), &two), None);
     }
 
     #[test]
     fn an_area_off_the_edge_of_one_monitor_holds_on_its_part() {
-        assert!(single_monitor_holds(rect(1500, 0, 1000, 500), &[rect(0, 0, 1920, 1080)]));
+        assert_eq!(holding_monitor(rect(1500, 0, 1000, 500), &[rect(0, 0, 1920, 1080)]), Some(0));
     }
 
     #[test]
     fn an_area_in_the_gap_between_monitors_does_not_hold() {
         let apart = [rect(0, 0, 1920, 1080), rect(2000, 0, 1920, 1080)];
-        assert!(!single_monitor_holds(rect(1930, 100, 50, 50), &apart));
+        assert_eq!(holding_monitor(rect(1930, 100, 50, 50), &apart), None);
     }
 
     #[test]
     fn an_area_off_the_desktop_does_not_hold() {
         let two = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
-        assert!(!single_monitor_holds(rect(-500, -500, 100, 100), &two));
-        assert!(!single_monitor_holds(rect(100, 100, 100, 100), &[]), "no monitors");
+        assert_eq!(holding_monitor(rect(-500, -500, 100, 100), &two), None);
+        assert_eq!(holding_monitor(rect(100, 100, 100, 100), &[]), None, "no monitors");
     }
 
     #[test]

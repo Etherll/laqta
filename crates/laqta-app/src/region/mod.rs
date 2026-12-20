@@ -15,20 +15,22 @@ use std::sync::Arc;
 
 use futures_channel::{mpsc, oneshot};
 use futures_lite::{StreamExt, future};
-use laqta_domain::capture::RegionCaptureOptions;
+use laqta_domain::capture::{CaptureOptions, FullScreenLayout, RegionCaptureOptions};
 use laqta_domain::region::{
-    HoverTarget, RegionCommand, RegionConfig, RegionInput, RegionOutcome, RegionState, SelectionAction, TextCommand,
+    HANDLE_SIZE, HoverTarget, RegionCommand, RegionConfig, RegionInput, RegionOutcome, RegionState, SelectionAction, TextCommand,
 };
 use laqta_domain::{Bitmap, Frame, MonitorId, PhysRect, PixelFormat};
-use laqta_imaging::compose_monitors;
-use laqta_ports::{AppError, BoxFuture, InputCallback, OcrResult, PortError, RegionView, Spawner, TextLayer, fallback_monitor};
+use laqta_imaging::{compose_monitors, compose_placed};
+use laqta_ports::{
+    AppError, BoxFuture, InputCallback, MonitorLayout, OcrResult, PortError, RegionView, Spawner, TextLayer, fallback_monitor,
+};
 
 use crate::dispatcher::Ports;
 use crate::task::compute;
 
 /// What a Region session returns. `rects` are desktop pixels. `image` covers the bounding box of
 /// `rects`; with several rects, pixels outside every rect are transparent. When the overlay sent an
-/// annotated crop of the selection, `image` is that crop.
+/// annotated crop of the selection, `image` is that crop. A `fullscreen` one can have another size than `rects`.
 #[derive(Clone, Debug)]
 pub struct Selection {
     pub rects: Vec<PhysRect>,
@@ -40,6 +42,8 @@ pub struct Selection {
     pub action: SelectionAction,
     /// A text capture ended with the selection's text already on the overlay, read or failed.
     pub text_shown: bool,
+    /// The whole screen was taken, so `image` can be joined at other places than `rects` (`joined_places`).
+    pub fullscreen: bool,
 }
 
 /// Picks an area for a tool that acts on it straight away (scrolling capture, OCR, QR; a recording
@@ -49,9 +53,9 @@ pub(crate) async fn pick(
     ports: &Ports,
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
-    options: &RegionCaptureOptions,
+    options: &CaptureOptions,
 ) -> Result<Selection, AppError> {
-    session(ports, frames, in_use, &picking(options), Kind::Capture).await
+    session(ports, frames, in_use, &picking(&options.region), options.full_screen_layout, Kind::Capture).await
 }
 
 /// As `pick`, for an area to record: the overlay's hint says what the area is for.
@@ -59,9 +63,9 @@ pub(crate) async fn pick_to_record(
     ports: &Ports,
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
-    options: &RegionCaptureOptions,
+    options: &CaptureOptions,
 ) -> Result<Selection, AppError> {
-    session(ports, frames, in_use, &picking(options), Kind::Record).await
+    session(ports, frames, in_use, &picking(&options.region), options.full_screen_layout, Kind::Record).await
 }
 
 fn picking(options: &RegionCaptureOptions) -> RegionCaptureOptions {
@@ -75,9 +79,9 @@ pub(crate) async fn select(
     ports: &Ports,
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
-    options: &RegionCaptureOptions,
+    options: &CaptureOptions,
 ) -> Result<Selection, AppError> {
-    session(ports, frames, in_use, options, Kind::Capture).await
+    session(ports, frames, in_use, &options.region, options.full_screen_layout, Kind::Capture).await
 }
 
 /// Text capture (ADR 031): the user selects an area, and its text is read and shown over it, to pick
@@ -89,11 +93,12 @@ pub(crate) async fn read_text(
     ports: &Ports,
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
-    options: &RegionCaptureOptions,
+    options: &CaptureOptions,
 ) -> Result<Option<Selection>, AppError> {
     // The text belongs to one settled selection, which a multi-region session never has.
-    let options = RegionCaptureOptions { show_tools_after_select: true, show_mode_bar: false, multi_region: false, ..options.clone() };
-    let selection = session(ports, frames, in_use, &options, Kind::Text).await?;
+    let region =
+        RegionCaptureOptions { show_tools_after_select: true, show_mode_bar: false, multi_region: false, ..options.region.clone() };
+    let selection = session(ports, frames, in_use, &region, options.full_screen_layout, Kind::Text).await?;
     Ok((!selection.text_shown).then_some(selection))
 }
 
@@ -151,18 +156,18 @@ pub(crate) async fn pick_color(
     ports: &Ports,
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
-    options: &RegionCaptureOptions,
+    options: &CaptureOptions,
 ) -> Result<Selection, AppError> {
-    let options = RegionCaptureOptions {
+    let region = RegionCaptureOptions {
         show_tools_after_select: false,
         show_mode_bar: false,
         show_magnifier: true,
         show_info: true,
         dim_alpha: 0,
         multi_region: false,
-        ..options.clone()
+        ..options.region.clone()
     };
-    session(ports, frames, in_use, &options, Kind::Point).await
+    session(ports, frames, in_use, &region, options.full_screen_layout, Kind::Point).await
 }
 
 /// The overlays that have a session open, by address. One overlay shows one session, so a request
@@ -197,6 +202,7 @@ async fn session(
     frames: Vec<Frame>,
     in_use: Option<&MonitorId>,
     options: &RegionCaptureOptions,
+    layout: FullScreenLayout,
     kind: Kind,
 ) -> Result<Selection, AppError> {
     // Held until the overlay closes (taken there), so the final crop does not keep the next request out.
@@ -210,6 +216,8 @@ async fn session(
     // Compose the desktop only after the overlay is up: the overlay paints the frames themselves,
     // and inputs queue in the channel until the composite is ready.
     let compose_frames = frames.clone();
+    let joined_frames = frames.clone();
+    let monitor_scales: Vec<(PhysRect, f32)> = frames.iter().map(|f| (frame_rect(f), f.monitor.scale)).collect();
     let mut state = RegionState::new(RegionConfig {
         bounds,
         start: start_point(&frames, in_use),
@@ -220,11 +228,12 @@ async fn session(
         min_size: options.min_size,
         magnifier_pixels: options.magnifier_pixels,
         info_text: options.info_text.clone(),
-        handle_size: handle_size(&frames),
-        grab_size: handle_size(&frames) * 2,
+        handle_size: HANDLE_SIZE,
+        grab_size: HANDLE_SIZE * 2,
         right_click: options.right_click,
         middle_click: options.middle_click,
         mode_bar: options.show_mode_bar,
+        monitor_scales,
     });
 
     let (tx, mut inputs) = mpsc::unbounded::<RegionInput>();
@@ -356,9 +365,15 @@ async fn session(
                 ports.overlay.close();
                 drop(open.take());
                 let annotate = state.annotate_requested();
-                return outcome_selection(ports.spawner.as_ref(), outcome, &composed, bounds, &monitors, state.cursor(), annotated)
-                    .await
-                    .map(|s| Selection { annotate, text_shown: matches!(text, Some(TextLayer::Read { .. } | TextLayer::Failed(_))), ..s });
+                let text_shown = matches!(text, Some(TextLayer::Read { .. } | TextLayer::Failed(_)));
+                let fullscreen = matches!(outcome, RegionOutcome::Fullscreen);
+                let selection = match outcome {
+                    RegionOutcome::Fullscreen => fullscreen_selection(ports, &joined_frames, layout, &composed, bounds).await,
+                    outcome => {
+                        outcome_selection(ports.spawner.as_ref(), outcome, &composed, bounds, &monitors, state.cursor(), annotated).await
+                    }
+                };
+                return selection.map(|s| Selection { annotate, text_shown, fullscreen, ..s });
             }
             // Crop on a change of the selection only: moving the pointer over it is not one. A move,
             // resize or new draw crops once it ends, not on every step; a click that changes nothing
@@ -454,15 +469,70 @@ pub(crate) async fn crop_frames(
     }
     let composed = compose(ports.spawner.as_ref(), frames).await?;
     let image = crop_on_pool(ports.spawner.as_ref(), &composed, bounds, rects.clone()).await?;
-    Ok(Selection { rects, target, image, annotate: false, action: SelectionAction::Default, text_shown: false })
+    Ok(Selection { rects, target, image, annotate: false, action: SelectionAction::Default, text_shown: false, fullscreen: false })
 }
 
-/// The side of a handle in physical pixels: `HANDLE_SIZE` display pixels at the largest monitor
-/// scale, so a handle is as easy to grab on a high-density display as on a plain one.
-fn handle_size(frames: &[Frame]) -> u32 {
-    let scale = frames.iter().map(|f| f.monitor.scale).fold(1.0_f32, f32::max);
-    let side = (laqta_domain::region::HANDLE_SIZE as f32 * scale).ceil();
-    if side.is_finite() { (side as u32).max(laqta_domain::region::HANDLE_SIZE) } else { laqta_domain::region::HANDLE_SIZE }
+/// The places that join frames into one full-screen picture when the layout moves them, in the order of
+/// the frames. None when the frames join as they are: they share one scale, or the layout keeps their pixel
+/// positions.
+pub(crate) async fn joined_places(ports: &Ports, frames: &[Frame], layout: FullScreenLayout) -> Option<Vec<PhysRect>> {
+    let scale = frames.first()?.monitor.scale;
+    if frames.iter().all(|f| f.monitor.scale == scale) {
+        return None;
+    }
+    let own: Vec<PhysRect> = frames.iter().map(frame_rect).collect();
+    let (layout, room) = match monitor_layouts(ports).await {
+        Some(layouts) => {
+            let room = frames
+                .iter()
+                .zip(&own)
+                .map(|(frame, rect)| layouts.iter().find(|l| l.monitor.id == frame.monitor.id).map_or(*rect, |l| l.room))
+                .collect::<Vec<_>>();
+            (layout, room)
+        }
+        // Without the monitor list the room is unknown, so the frames keep their pixel positions.
+        None => (FullScreenLayout::KeepPositions, own.clone()),
+    };
+    let places = laqta_domain::geometry::full_screen_places(&own, &room, layout);
+    (places != own).then_some(places)
+}
+
+/// The monitors as the platform lists them, read on the blocking pool. None when the list cannot be read.
+pub(crate) async fn monitor_layouts(ports: &Ports) -> Option<Vec<MonitorLayout>> {
+    let (tx, rx) = oneshot::channel();
+    let monitors = ports.monitors.clone();
+    ports
+        .spawner
+        .run_blocking(Box::new(move || {
+            let _ = tx.send(monitors.list());
+        }))
+        .await;
+    rx.await.ok()?.ok()
+}
+
+/// The selection of a full-screen capture. The frames join at their places when the layout moves them, and
+/// the composed desktop is cropped to the whole of it otherwise.
+async fn fullscreen_selection(
+    ports: &Ports,
+    frames: &[Frame],
+    layout: FullScreenLayout,
+    composed: &Bitmap,
+    bounds: PhysRect,
+) -> Result<Selection, AppError> {
+    let Some(places) = joined_places(ports, frames, layout).await else {
+        return whole_rect(ports.spawner.as_ref(), composed, bounds, bounds).await;
+    };
+    let frames = frames.to_vec();
+    let image = compute(ports.spawner.as_ref(), move || Ok(compose_placed(&frames, &places))).await?;
+    Ok(Selection {
+        rects: vec![bounds],
+        target: None,
+        image,
+        annotate: false,
+        action: SelectionAction::Default,
+        text_shown: false,
+        fullscreen: false,
+    })
 }
 
 /// The overlay's view of `state`. `pixel` is the RGB under the cursor, and `bounds` is the desktop
@@ -518,7 +588,7 @@ async fn outcome_selection(
                 Some(image) => image,
                 None => crop_on_pool(spawner, composed, bounds, rects.clone()).await?,
             };
-            Ok(Selection { rects, target, image, annotate: false, action, text_shown: false })
+            Ok(Selection { rects, target, image, annotate: false, action, text_shown: false, fullscreen: false })
         }
         RegionOutcome::Fullscreen => whole_rect(spawner, composed, bounds, bounds).await,
         RegionOutcome::ActiveMonitor => {
@@ -533,7 +603,7 @@ async fn outcome_selection(
 async fn whole_rect(spawner: &dyn Spawner, composed: &Bitmap, bounds: PhysRect, rect: PhysRect) -> Result<Selection, AppError> {
     let rects = vec![rect];
     let image = crop_on_pool(spawner, composed, bounds, rects.clone()).await?;
-    Ok(Selection { rects, target: None, image, annotate: false, action: SelectionAction::Default, text_shown: false })
+    Ok(Selection { rects, target: None, image, annotate: false, action: SelectionAction::Default, text_shown: false, fullscreen: false })
 }
 
 /// The rect of the monitor under `at`. A point in a gap of a non-rectangular layout falls back to the

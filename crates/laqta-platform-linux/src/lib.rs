@@ -75,7 +75,7 @@ pub fn ports_with_token(session: Session, restore_token: Option<String>, on_toke
         }
     };
     let monitors: Arc<dyn laqta_ports::Monitors> = match session {
-        Session::X11 => Arc::new(x11::monitors::X11Monitors),
+        Session::X11 => Arc::new(x11::monitors::X11Monitors::new()),
         Session::Wayland => Arc::new(wayland::monitors::WaylandMonitors),
     };
     LinuxPorts {

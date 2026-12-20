@@ -9,16 +9,16 @@ use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{block_on, poll_once};
-use laqta_domain::capture::{RegionCaptureOptions, RegionMouseAction};
+use laqta_domain::capture::{CaptureOptions, FullScreenLayout, RegionCaptureOptions, RegionMouseAction};
 use laqta_domain::region::{
     Button, HoverTarget, KeyMods, RegionCommand, RegionConfig, RegionInput, RegionKey, RegionState, SelectionAction, TargetKind,
     TextCommand,
 };
 use laqta_domain::{Bitmap, Frame, Monitor, MonitorId, PhysRect, PixelFormat};
-use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeHoverSource, FakeOverlay, InlineSpawner};
+use laqta_ports::fakes::{ClipboardBehaviour, FakeClipboard, FakeHoverSource, FakeMonitors, FakeOverlay, InlineSpawner};
 use laqta_ports::{AppError, BoxFuture, HoverSource, Ocr, OcrLine, OcrResult, PortError, RegionView, TextLayer};
 
-use super::{Selection, crop_frames, pick, pick_color, pick_to_record, pixel_at, pixel_in_frames, read_text, select, view};
+use super::{Selection, crop_frames, pixel_at, pixel_in_frames, view};
 use crate::dispatcher::Ports;
 
 /// The left monitor's pixel as the frame holds it (BGRA), and as the composed image holds it (RGBA).
@@ -67,6 +67,56 @@ fn options() -> RegionCaptureOptions {
     // The monitors are 4 px wide. The default minimum of 5 would turn every drag into a click. Most tests
     // end the session with the drag; the selected-mode tests turn the tools back on.
     RegionCaptureOptions { min_size: 2, show_tools_after_select: false, ..RegionCaptureOptions::default() }
+}
+
+/// The whole capture options around these region options, for the entry points that take both.
+fn capture(region: &RegionCaptureOptions) -> CaptureOptions {
+    CaptureOptions { region: region.clone(), ..CaptureOptions::default() }
+}
+
+async fn select(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::select(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick_to_record(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick_to_record(ports, frames, in_use, &capture(options)).await
+}
+
+async fn pick_color(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Selection, AppError> {
+    super::pick_color(ports, frames, in_use, &capture(options)).await
+}
+
+async fn read_text(
+    ports: &Ports,
+    frames: Vec<Frame>,
+    in_use: Option<&MonitorId>,
+    options: &RegionCaptureOptions,
+) -> Result<Option<Selection>, AppError> {
+    super::read_text(ports, frames, in_use, &capture(options)).await
 }
 
 fn test_ports(overlay: Arc<FakeOverlay>, hover: Arc<dyn HoverSource>) -> Ports {
@@ -335,17 +385,6 @@ fn moves_repaint_the_overlay() {
 }
 
 #[test]
-fn handles_grow_with_the_largest_display_scale() {
-    let mut frames = two_frames();
-    assert_eq!(super::handle_size(&frames), 8);
-    frames[1].monitor.scale = 1.5;
-    assert_eq!(super::handle_size(&frames), 12);
-    frames[0].monitor.scale = 0.5;
-    frames[1].monitor.scale = 0.75;
-    assert_eq!(super::handle_size(&frames), 8, "never smaller than at scale 1");
-}
-
-#[test]
 fn view_carries_the_magnifier_and_info_text_only_when_enabled() {
     let bounds = PhysRect { x: 0, y: 0, width: 8, height: 4 };
     let state = RegionState::new(RegionConfig {
@@ -359,6 +398,7 @@ fn view_carries_the_magnifier_and_info_text_only_when_enabled() {
         magnifier_pixels: 3,
         info_text: options().info_text,
         handle_size: laqta_domain::region::HANDLE_SIZE,
+        monitor_scales: Vec::new(),
         grab_size: laqta_domain::region::HANDLE_SIZE * 2,
         right_click: RegionMouseAction::RemoveShapeOrCancel,
         middle_click: RegionMouseAction::CancelCapture,
@@ -452,6 +492,75 @@ fn crop_frames_clears_the_gap_between_two_rects() {
         assert_eq!(pixel(&selection.image, 0, 0), LEFT);
         assert_eq!(pixel(&selection.image, 2, 0), CLEAR);
         assert_eq!(pixel(&selection.image, 6, 0), RIGHT);
+    });
+}
+
+/// A monitor at (`x`, `y`) in its own pixels, `width` by `height` px at `scale`.
+fn scaled_monitor(x: i32, y: i32, width: u32, height: u32, scale: f32) -> Monitor {
+    Monitor {
+        id: MonitorId(format!("monitor-{x}")),
+        name: format!("Monitor {x}"),
+        rect: PhysRect { x, y, width, height },
+        scale,
+        primary: x == 0,
+    }
+}
+
+/// A frame of `scaled_monitor` filled with one BGRA colour.
+fn scaled_frame(x: i32, y: i32, width: u32, height: u32, scale: f32, bgra: [u8; 4]) -> Frame {
+    let pixels: Vec<u8> = std::iter::repeat_n(bgra, (width * height) as usize).flatten().collect();
+    Frame {
+        monitor: scaled_monitor(x, y, width, height, scale),
+        image: Bitmap::new(width, height, PixelFormat::Bgra8, pixels.into()).unwrap(),
+    }
+}
+
+/// The mixed-scale example in miniature: a 16x9 monitor at scale 1, then a 32x18 one at scale 2 with a gap of 16 px.
+fn gap_frames() -> Vec<Frame> {
+    vec![scaled_frame(0, 0, 16, 9, 1.0, LEFT_BGRA), scaled_frame(32, 0, 32, 18, 2.0, RIGHT_BGRA)]
+}
+
+/// The monitor list for `gap_frames`: each monitor's logical rect and its room at the largest scale.
+fn gap_layouts() -> Vec<laqta_ports::MonitorLayout> {
+    vec![
+        laqta_ports::MonitorLayout {
+            monitor: scaled_monitor(0, 0, 16, 9, 1.0),
+            logical: laqta_ports::LogicalRect { x: 0.0, y: 0.0, width: 16.0, height: 9.0 },
+            room: PhysRect { x: 0, y: 0, width: 32, height: 18 },
+        },
+        laqta_ports::MonitorLayout {
+            monitor: scaled_monitor(32, 0, 32, 18, 2.0),
+            logical: laqta_ports::LogicalRect { x: 16.0, y: 0.0, width: 16.0, height: 9.0 },
+            room: PhysRect { x: 32, y: 0, width: 32, height: 18 },
+        },
+    ]
+}
+
+/// Ports whose monitor list reads `list`, for the tests of a full-screen capture.
+fn ports_listing(overlay: Arc<FakeOverlay>, list: Vec<laqta_ports::MonitorLayout>) -> Ports {
+    let monitors = FakeMonitors::default();
+    *monitors.list.lock().unwrap() = Ok(list);
+    Ports { overlay, hover: Arc::new(FakeHoverSource::unsupported()), monitors: Arc::new(monitors), ..Ports::fakes() }
+}
+
+#[test]
+fn a_region_across_the_gap_between_monitors_of_different_scales_is_transparent_in_the_gap() {
+    in_pool(|| {
+        let overlay = Arc::new(FakeOverlay::default());
+        let ports = test_ports(overlay.clone(), Arc::new(FakeHoverSource::unsupported()));
+        let opts = options();
+        let mut session = pin!(select(&ports, gap_frames(), None, &opts));
+        assert!(step(session.as_mut()).is_none());
+
+        drag(&overlay, (8, 4), (39, 11));
+        let selection = step(session.as_mut()).expect("the drag confirms").unwrap();
+
+        assert_eq!(selection.rects, vec![PhysRect { x: 8, y: 4, width: 32, height: 8 }]);
+        assert_eq!((selection.image.width(), selection.image.height()), (32, 8));
+        assert_eq!(pixel(&selection.image, 0, 0), LEFT, "the first monitor");
+        assert_eq!(pixel(&selection.image, 8, 0), CLEAR, "the gap between the monitors");
+        assert_eq!(pixel(&selection.image, 4, 6), CLEAR, "below the first monitor");
+        assert_eq!(pixel(&selection.image, 24, 0), RIGHT, "the second monitor");
     });
 }
 
@@ -704,6 +813,31 @@ fn an_annotated_crop_does_not_change_a_session_that_ends_without_a_selection() {
 }
 
 #[test]
+fn the_overlay_fullscreen_command_joins_monitors_of_different_scales_like_print_screen() {
+    // The same three images that the Capture entire screen action saves in the dispatcher tests.
+    let cases = [
+        (FullScreenLayout::MatchSizes, (64, 18), LEFT),
+        (FullScreenLayout::KeepPositions, (64, 18), CLEAR),
+        (FullScreenLayout::SideBySide, (48, 18), RIGHT),
+    ];
+    in_pool(|| {
+        for (layout, size, at_20_5) in cases {
+            let overlay = Arc::new(FakeOverlay::default());
+            let ports = ports_listing(overlay.clone(), gap_layouts());
+            let opts = CaptureOptions { region: options(), full_screen_layout: layout, ..CaptureOptions::default() };
+            let mut session = pin!(super::select(&ports, gap_frames(), None, &opts));
+            assert!(step(session.as_mut()).is_none());
+
+            overlay.send(RegionInput::Command(RegionCommand::Fullscreen));
+            let selection = step(session.as_mut()).expect("Fullscreen confirms").unwrap();
+
+            assert_eq!((selection.image.width(), selection.image.height()), size, "{layout:?}");
+            assert_eq!(pixel(&selection.image, 20, 5), at_20_5, "{layout:?}");
+        }
+    });
+}
+
+#[test]
 fn the_selection_image_is_sent_once_per_distinct_selected_rect() {
     in_pool(|| {
         let overlay = Arc::new(FakeOverlay::default());
@@ -845,6 +979,7 @@ fn view_carries_the_selection_and_the_tools() {
         magnifier_pixels: 3,
         info_text: options().info_text,
         handle_size: laqta_domain::region::HANDLE_SIZE,
+        monitor_scales: Vec::new(),
         grab_size: laqta_domain::region::HANDLE_SIZE * 2,
         right_click: RegionMouseAction::RemoveShapeOrCancel,
         middle_click: RegionMouseAction::CancelCapture,

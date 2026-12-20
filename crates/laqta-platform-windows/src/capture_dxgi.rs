@@ -1,7 +1,8 @@
 //! DXGI Desktop Duplication stills. One D3D11 device per adapter, so on hybrid-GPU laptops each
 //! output is duplicated on the adapter that owns it. Frames never include the cursor. SDR outputs
 //! are read as 8-bit BGRA. HDR outputs (scRGB) are duplicated as FP16 and tonemapped to sRGB, with
-//! the 8-bit duplication as the fallback when the driver refuses FP16.
+//! the 8-bit duplication as the fallback when the driver refuses FP16. A turned output is taken
+//! through Windows.Graphics.Capture instead, since duplication returns it unturned.
 
 use std::mem::size_of;
 use std::time::{Duration, Instant};
@@ -19,8 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
@@ -30,6 +31,7 @@ use windows::core::{Error, Interface, Result};
 
 use crate::capture_gdi::monitor_from_handle;
 use crate::hdr::{tonemap_frame, wants_fp16 as is_hdr_colour_space};
+use crate::wgc::still;
 
 /// How long to wait for a frame whose `LastPresentTime` is set.
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(500);
@@ -54,6 +56,9 @@ pub(crate) struct Captured {
     /// For each frame, the SDR white scale of its output when that output shows an HDR desktop.
     /// Windows often draws the pointer into an HDR desktop itself, so duplication can hold it.
     pub(crate) hdr_white: Vec<Option<f32>>,
+    /// For each frame, whether Windows.Graphics.Capture took it because its output is turned. Such a frame
+    /// has no pointer in it and was not duplicated.
+    pub(crate) through_wgc: Vec<bool>,
 }
 
 /// With `hdr_tonemap` false, an HDR output is duplicated in 8 bits, so Windows makes the SDR image
@@ -65,6 +70,7 @@ pub(crate) fn capture(hdr_tonemap: bool) -> Result<Captured> {
         let mut frames = Vec::new();
         let mut pointer_visible = false;
         let mut hdr_whites = Vec::new();
+        let mut through_wgc = Vec::new();
         let mut adapter_index = 0;
         while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
             adapter_index += 1;
@@ -81,23 +87,32 @@ pub(crate) fn capture(hdr_tonemap: bool) -> Result<Captured> {
                 if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
-                // Duplication returns rotated outputs unrotated; GDI handles them correctly.
-                if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
-                    return Err(E_FAIL.into());
-                }
                 let monitor = monitor_from_handle(desc.Monitor).ok_or_else(|| Error::from(E_FAIL))?;
                 let white = output_wants_fp16(&output).then(|| sdr_white_scale(&monitor.name));
                 let hdr_white = white.filter(|_| hdr_tonemap);
+                // Duplication returns a turned output unturned, so Windows.Graphics.Capture takes that one. A
+                // failure there fails the whole capture, as a failed duplication does.
+                if is_turned(desc.Rotation) {
+                    let frame = still::capture_monitor(&monitor, hdr_white).map_err(|e| {
+                        tracing::info!(monitor = %monitor.name, "turned monitor through Windows.Graphics.Capture failed ({e})");
+                        Error::from(E_FAIL)
+                    })?;
+                    frames.push(frame);
+                    hdr_whites.push(white);
+                    through_wgc.push(true);
+                    continue;
+                }
                 let (image, pointer) = duplicate(&output.cast::<IDXGIOutput1>()?, &device, &context, hdr_white, &monitor.name)?;
                 pointer_visible |= pointer;
                 frames.push(Frame { monitor, image });
                 hdr_whites.push(white);
+                through_wgc.push(false);
             }
         }
         if frames.is_empty() {
             return Err(E_FAIL.into());
         }
-        Ok(Captured { frames, pointer_visible, hdr_white: hdr_whites })
+        Ok(Captured { frames, pointer_visible, hdr_white: hdr_whites, through_wgc })
     }
 }
 
@@ -138,6 +153,12 @@ fn output_wants_fp16(output: &IDXGIOutput) -> bool {
     };
     // SAFETY: a plain query on a live output.
     unsafe { output6.GetDesc1() }.is_ok_and(|desc| wants_fp16(desc.ColorSpace))
+}
+
+/// Whether an output with this rotation is turned. Duplication returns such an output unturned, so it
+/// is taken through Windows.Graphics.Capture instead.
+fn is_turned(rotation: DXGI_MODE_ROTATION) -> bool {
+    rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED
 }
 
 /// SDR white in scRGB units for the monitor named `device`: `SDRWhiteLevel / 1000`, since 1000 is
@@ -403,5 +424,25 @@ unsafe fn read_staging(
         }
         context.Unmap(texture, 0);
         Ok(px)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270};
+
+    use super::*;
+
+    #[test]
+    fn a_turned_output_is_taken_through_windows_graphics_capture() {
+        assert!(is_turned(DXGI_MODE_ROTATION_ROTATE90));
+        assert!(is_turned(DXGI_MODE_ROTATION_ROTATE180));
+        assert!(is_turned(DXGI_MODE_ROTATION_ROTATE270));
+    }
+
+    #[test]
+    fn an_unturned_output_stays_on_duplication() {
+        assert!(!is_turned(DXGI_MODE_ROTATION_IDENTITY));
+        assert!(!is_turned(DXGI_MODE_ROTATION_UNSPECIFIED));
     }
 }
