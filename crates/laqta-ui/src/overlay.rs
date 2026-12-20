@@ -17,10 +17,11 @@ use laqta_editor::EditorInput;
 use laqta_ports::{InputCallback, RegionView};
 
 use crate::mark_chrome::pointer_style;
+use crate::placement::is_wayland;
 use crate::presenters::capture_pointer::{self, Route};
 use crate::presenters::capture_toolbar as bar;
 use crate::presenters::mark_pointer::Pointer;
-use crate::presenters::monitor_placement::{Slot, chrome_owner, overlay_size};
+use crate::presenters::monitor_placement::{Placed, Slot, chrome_owner, overlay_size, pixel_in_window, pixel_under};
 use crate::runtime::UiState;
 
 #[derive(Default)]
@@ -51,7 +52,7 @@ impl OverlayWindows {
 
 struct MonitorImage {
     rect: PhysRect,
-    /// Where the desktop puts the monitor, on Wayland.
+    /// Where the desktop puts the monitor, where all monitors share one logical space.
     logical: Option<laqta_ports::LogicalRect>,
     image: Arc<RenderImage>,
     bitmap: Bitmap,
@@ -152,17 +153,13 @@ fn match_displays(frames: &[Frame], cx: &App) -> Vec<Slot> {
     crate::presenters::monitor_placement::pair(&keyed, &screens)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-}
-
 /// `images` holds `render_images(&frames)`, converted before the command reached the GPUI thread.
 pub(crate) fn show(frames: Vec<Frame>, images: Vec<Option<Arc<RenderImage>>>, view: RegionView, on_input: InputCallback, cx: &mut App) {
     close(cx);
     // A frame whose image didn't convert is left out together with its display, so the two stay paired.
-    // Only a Wayland overlay is resized to its monitor once it is open (`OverlayView::render`).
-    let layouts = if is_wayland() { crate::placement::layouts(cx) } else { Vec::new() };
+    // On Windows and X11 a window's own place and scale say which pixel is under the pointer.
+    let one_space = is_wayland() || cfg!(target_os = "macos");
+    let layouts = if one_space { crate::placement::layouts(cx) } else { Vec::new() };
     let logical = |f: &Frame| layouts.iter().find(|l| l.monitor.id == f.monitor.id).map(|l| l.logical);
     let (monitors, slots): (Vec<MonitorImage>, Vec<Slot>) = frames
         .iter()
@@ -457,9 +454,20 @@ impl OverlayView {
     }
 
     fn to_phys(&self, pos: gpui::Point<Pixels>, window: &Window, cx: &App) -> (i32, i32) {
-        let s = window.scale_factor();
-        let r = self.model.read(cx).monitors[self.index].rect;
-        (r.x + (f32::from(pos.x) * s).round() as i32, r.y + (f32::from(pos.y) * s).round() as i32)
+        let (x, y, scale) = (f32::from(pos.x), f32::from(pos.y), window.scale_factor());
+        let monitors = &self.model.read(cx).monitors;
+        let own = &monitors[self.index];
+        let in_one_space = || {
+            let from = own.logical?;
+            // This window knows its own scale exactly; a monitor's rounded logical size only nearly gives it.
+            let placed = |(i, m): (usize, &MonitorImage)| {
+                let placed = Placed::new(m.rect, m.logical?);
+                Some(if i == self.index { Placed { scale, ..placed } } else { placed })
+            };
+            let placed: Vec<Placed> = monitors.iter().enumerate().filter_map(placed).collect();
+            pixel_under(from.x + x, from.y + y, &placed)
+        };
+        in_one_space().unwrap_or_else(|| pixel_in_window(own.rect, scale, x, y))
     }
 }
 

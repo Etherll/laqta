@@ -10,6 +10,11 @@ use laqta_ports::MonitorLayout;
 use crate::presenters::monitor_placement::{DisplayKey, Rect, Screen};
 use crate::runtime::UiState;
 
+/// Whether this is a Wayland session.
+pub(crate) fn is_wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
 /// A monitor as `screens` reads it: its pixel rect, its scale and the key of its display.
 pub(crate) type Keyed = (PhysRect, f32, Option<DisplayKey>);
 
@@ -22,6 +27,12 @@ pub(crate) fn key_of(id: &MonitorId, cx: &App) -> Option<DisplayKey> {
 pub(crate) fn display_of(id: &MonitorId, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
     let key = key_of(id, cx)?;
     cx.displays().into_iter().find(|d| key.names(u64::from(d.id()), uuid(d.as_ref())))
+}
+
+/// The monitor GPUI shows as this display, found by its key. `None` on X11, where GPUI has one display for all.
+pub(crate) fn monitor_of(display: &dyn PlatformDisplay, cx: &App) -> Option<MonitorLayout> {
+    let (id, uuid) = (u64::from(display.id()), uuid(display));
+    layouts(cx).into_iter().find(|l| key_of(&l.monitor.id, cx).is_some_and(|key| key.names(id, uuid)))
 }
 
 /// The monitors as the desktop lays them out, read fresh. Empty when they cannot be read.

@@ -12,6 +12,7 @@ use gpui_component::ActiveTheme as _;
 use laqta_domain::workflow::{ToastClickAction, ToastPlacement};
 use laqta_ports::Toast;
 
+use crate::placement::is_wayland;
 use crate::runtime::UiState;
 
 const MARGIN: f32 = 16.0;
@@ -209,10 +210,6 @@ impl Render for AdminOffer {
                     )),
             )
     }
-}
-
-fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(target_os = "linux")]
