@@ -1044,6 +1044,22 @@ fn the_countdown_is_closed_before_the_stream_opens() {
 }
 
 #[test]
+fn the_hdr_setting_reaches_the_stream_before_it_opens() {
+    in_pool(|| {
+        for on in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let h = harness(tmp.path(), |s| {
+                custom_region(s);
+                s.defaults.capture.hdr_tonemap = on;
+            });
+            start(&h, Action::ScreenRecorderCustomRegion).unwrap();
+            assert_eq!(*h.stream.hdr_tonemap.lock().unwrap(), [on]);
+            assert_eq!(h.stream.opened.lock().unwrap().len(), 1);
+        }
+    });
+}
+
+#[test]
 fn recording_started_carries_the_border_and_bar_settings_of_the_task() {
     in_pool(|| {
         let border_and_hide = |seen: &[TaskEvent]| {

@@ -5094,6 +5094,7 @@ dependencies = [
  "atspi 0.30.0",
  "blocking",
  "futures-lite",
+ "image",
  "ksni",
  "laqta-domain",
  "laqta-ports",
@@ -5105,6 +5106,7 @@ dependencies = [
  "swayipc",
  "tracing",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "x11rb 0.14.0",
 ]
